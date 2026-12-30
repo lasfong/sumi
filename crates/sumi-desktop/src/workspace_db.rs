@@ -10,9 +10,10 @@ use sumi_core::scanner::qmv_universe::{
 
 use crate::error::{DesktopError, DesktopResult};
 
-const WORKSPACE_SCHEMA_VERSION: i32 = 7;
+const WORKSPACE_SCHEMA_VERSION: i32 = 8;
 const QMV_WORKSTATION_MIGRATION_KEY: &str = "qmv_workstation_v1_migrated";
 const QMV_WORKSTATION_V46_TEMPLATES_MIGRATION_KEY: &str = "qmv_workstation_v46_templates_migrated";
+pub const WORKSPACE_SETTINGS_FIELD_TS_KV_KEY: &str = "workspace_settings_field_ts_v1";
 
 fn qmv_prefixed_ticker(symbol: &str) -> String {
     match symbol {
@@ -282,6 +283,46 @@ pub struct SavedLayoutRecord {
     pub updated_at_ms: i64,
 }
 
+fn deserialize_removed_tickers_flex<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    let mut out = std::collections::BTreeMap::new();
+    match opt {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (k, v) in map {
+                let norm = normalize_watchlist_item(&k);
+                if norm.is_empty() {
+                    continue;
+                }
+                let ts = v
+                    .as_i64()
+                    .or_else(|| v.as_f64().map(|f| f as i64))
+                    .unwrap_or(1);
+                if ts > 0 {
+                    out.insert(norm, ts);
+                }
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    let norm = normalize_watchlist_item(s);
+                    if !norm.is_empty() {
+                        out.insert(norm, i64::MAX / 4);
+                    }
+                }
+            }
+        }
+        Some(_) => {}
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchlistGroup {
@@ -291,6 +332,15 @@ pub struct WatchlistGroup {
     pub sort_order: i32,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub item_added_at_ms: std::collections::BTreeMap<String, i64>,
+    #[serde(
+        default,
+        alias = "removedTickersMap",
+        deserialize_with = "deserialize_removed_tickers_flex",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub removed_tickers: std::collections::BTreeMap<String, i64>,
 }
 
 /// Normalizes a watchlist entry: preserves Unicode casing for `###SECTION:...` headers,
@@ -334,6 +384,21 @@ pub struct PriceAlertRecord {
     pub last_fired_bar_ts: Option<i64>,
     pub created_at_ms: i64,
     pub triggered_at_ms: Option<i64>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl PriceAlertRecord {
+    /// Effective causal modification timestamp (`[P0-10a]`), falling back cleanly to
+    /// `triggered_at_ms.unwrap_or(created_at_ms)` for pre-Wave-D legacy records (`updated_at_ms <= 0`).
+    #[must_use]
+    pub fn effective_updated_at_ms(&self) -> i64 {
+        if self.updated_at_ms > 0 {
+            self.updated_at_ms
+        } else {
+            self.triggered_at_ms.unwrap_or(self.created_at_ms)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,6 +648,7 @@ impl WorkspaceStore {
                 watchlist_id TEXT NOT NULL,
                 ticker       TEXT NOT NULL,
                 sort_order   INTEGER NOT NULL DEFAULT 0,
+                added_at_ms  INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (watchlist_id, ticker),
                 FOREIGN KEY (watchlist_id) REFERENCES watchlists(id) ON DELETE CASCADE
             );
@@ -599,7 +665,8 @@ impl WorkspaceStore {
                 message         TEXT NOT NULL,
                 status          TEXT NOT NULL DEFAULT 'armed',
                 created_at_ms   INTEGER NOT NULL,
-                triggered_at_ms INTEGER
+                triggered_at_ms INTEGER,
+                updated_at_ms   INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_alerts_ticker ON price_alerts (ticker);
 
@@ -696,7 +763,7 @@ impl WorkspaceStore {
             "#,
         )?;
 
-        // Idempotent additive columns for existing v1–v4 tables
+        // Idempotent additive columns for existing v1–v8 tables
         for ddl in [
             "ALTER TABLE price_alerts ADD COLUMN alert_kind TEXT NOT NULL DEFAULT 'price'",
             "ALTER TABLE price_alerts ADD COLUMN interval TEXT",
@@ -705,11 +772,21 @@ impl WorkspaceStore {
             "ALTER TABLE price_alerts ADD COLUMN frequency TEXT NOT NULL DEFAULT 'once'",
             "ALTER TABLE price_alerts ADD COLUMN cooldown_bars INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE price_alerts ADD COLUMN last_fired_bar_ts INTEGER",
+            "ALTER TABLE price_alerts ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE journal_annotations ADD COLUMN checklist_json TEXT",
             "ALTER TABLE watchlists ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE watchlist_items ADD COLUMN added_at_ms INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(ddl, []);
         }
+        let _ = conn.execute(
+            "UPDATE price_alerts SET updated_at_ms = COALESCE(triggered_at_ms, created_at_ms) WHERE updated_at_ms <= 0",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE watchlist_items SET added_at_ms = 1 WHERE added_at_ms <= 0",
+            [],
+        );
 
         conn.pragma_update(None, "user_version", WORKSPACE_SCHEMA_VERSION)?;
         Ok(())
@@ -778,7 +855,7 @@ impl WorkspaceStore {
             )?;
             for (idx, ticker) in tickers.iter().enumerate() {
                 tx.execute(
-                    "INSERT INTO watchlist_items (watchlist_id, ticker, sort_order) VALUES (?1, ?2, ?3)",
+                    "INSERT INTO watchlist_items (watchlist_id, ticker, sort_order, added_at_ms) VALUES (?1, ?2, ?3, 1)",
                     params![id, ticker, idx as i32],
                 )?;
             }
@@ -810,7 +887,96 @@ impl WorkspaceStore {
             .conn
             .lock()
             .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let prev_row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT value_json, updated_at_ms FROM kv_store WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let prev_ts = prev_row.as_ref().map_or(0, |(_, ts)| *ts);
+        let now_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .max(prev_ts.saturating_add(1));
+
+        if key == "workspace_settings"
+            && let Some(new_obj) = value.as_object()
+        {
+            let prev_settings_val = prev_row
+                .as_ref()
+                .and_then(|(raw, _)| serde_json::from_str::<Value>(raw).ok());
+            let prev_settings_obj = prev_settings_val.as_ref().and_then(Value::as_object);
+            let existing_field_ts_val: Option<Value> = conn
+                .query_row(
+                    "SELECT value_json FROM kv_store WHERE key = ?1",
+                    params![WORKSPACE_SETTINGS_FIELD_TS_KV_KEY],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            let mut field_ts_map = existing_field_ts_val
+                .and_then(|v| match v {
+                    Value::Object(m) => Some(m),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if let Some(inline_map) = new_obj
+                .get("settingsFieldUpdatedAtMs")
+                .and_then(Value::as_object)
+            {
+                for (k, v) in inline_map {
+                    if let Some(ts) = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)) {
+                        let cur = field_ts_map.get(k).and_then(Value::as_i64).unwrap_or(0);
+                        if ts > cur {
+                            field_ts_map.insert(k.clone(), Value::Number(ts.into()));
+                        }
+                    }
+                }
+            }
+            for (fld_k, fld_v) in new_obj {
+                if matches!(
+                    fld_k.as_str(),
+                    "settingsFieldUpdatedAtMs"
+                        | "symbolPlanNotes"
+                        | "symbolPlanNoteTombstones"
+                        | "settingsVersion"
+                ) {
+                    continue;
+                }
+                match prev_settings_obj {
+                    Some(prev_obj) => {
+                        if prev_obj.get(fld_k) != Some(fld_v) {
+                            field_ts_map.insert(fld_k.clone(), Value::Number(now_ms.into()));
+                        } else if !field_ts_map.contains_key(fld_k) {
+                            let init_ts = if fld_v.is_null() {
+                                0_i64
+                            } else {
+                                prev_ts.max(1)
+                            };
+                            field_ts_map.insert(fld_k.clone(), Value::Number(init_ts.into()));
+                        }
+                    }
+                    None => {
+                        if !field_ts_map.contains_key(fld_k) {
+                            let init_ts = if fld_v.is_null() { 0_i64 } else { now_ms };
+                            field_ts_map.insert(fld_k.clone(), Value::Number(init_ts.into()));
+                        }
+                    }
+                }
+            }
+            let ts_json = serde_json::to_string(&Value::Object(field_ts_map))?;
+            conn.execute(
+                r#"
+                INSERT INTO kv_store (key, value_json, updated_at_ms)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![WORKSPACE_SETTINGS_FIELD_TS_KV_KEY, ts_json, now_ms],
+            )?;
+        }
+
         let json = serde_json::to_string(value)?;
         conn.execute(
             r#"
@@ -1370,19 +1536,47 @@ impl WorkspaceStore {
             .collect::<Result<_, _>>()?;
 
         let mut item_stmt = conn.prepare(
-            "SELECT ticker FROM watchlist_items WHERE watchlist_id = ?1 ORDER BY sort_order ASC, ticker ASC",
+            "SELECT ticker, added_at_ms FROM watchlist_items WHERE watchlist_id = ?1 ORDER BY sort_order ASC, ticker ASC",
+        )?;
+        let mut tomb_stmt = conn.prepare(
+            "SELECT entity_key, deleted_at_ms FROM sync_tombstones WHERE entity_kind = 'watchlist_item' AND entity_key LIKE ?1",
         )?;
         let mut out = Vec::with_capacity(groups.len());
         for (id, name, sort_order, updated_at_ms) in groups {
-            let tickers: Vec<String> = item_stmt
-                .query_map(params![&id], |r| r.get(0))?
+            let pairs: Vec<(String, i64)> = item_stmt
+                .query_map(params![&id], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?;
+            let mut tickers = Vec::with_capacity(pairs.len());
+            let mut item_added_at_ms = std::collections::BTreeMap::new();
+            for (tk, added_ts) in pairs {
+                if added_ts > 0 {
+                    item_added_at_ms.insert(tk.clone(), added_ts);
+                }
+                tickers.push(tk);
+            }
+            let prefix = format!("{id}::");
+            let mut removed_tickers = std::collections::BTreeMap::new();
+            let tomb_rows: Vec<(String, i64)> = tomb_stmt
+                .query_map(params![format!("{prefix}%")], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (ek, del_ts) in tomb_rows {
+                if let Some(rest) = ek.strip_prefix(&prefix) {
+                    let norm = normalize_watchlist_item(rest);
+                    if !norm.is_empty() && del_ts > 0 {
+                        removed_tickers.insert(norm, del_ts);
+                    }
+                }
+            }
             out.push(WatchlistGroup {
                 id,
                 name,
                 tickers,
                 sort_order,
                 updated_at_ms,
+                item_added_at_ms,
+                removed_tickers,
             });
         }
         Ok(out)
@@ -1409,6 +1603,8 @@ impl WorkspaceStore {
             tickers: Vec::new(),
             sort_order: next_order,
             updated_at_ms: now_ms,
+            item_added_at_ms: std::collections::BTreeMap::new(),
+            removed_tickers: std::collections::BTreeMap::new(),
         })
     }
 
@@ -1436,16 +1632,35 @@ impl WorkspaceStore {
             .lock()
             .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
         let normalized = normalize_watchlist_item(ticker);
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let tomb_key = format!("{watchlist_id}::{normalized}");
+        let prev_wl_ts: i64 = conn
+            .query_row(
+                "SELECT updated_at_ms FROM watchlists WHERE id = ?1",
+                params![watchlist_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let now_ms = Self::next_causal_ts_locked(&conn, "watchlist_item", &tomb_key)
+            .max(prev_wl_ts.saturating_add(1));
         let next_order: i32 = conn.query_row(
             "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM watchlist_items WHERE watchlist_id = ?1",
             params![watchlist_id],
             |r| r.get(0),
         )?;
         conn.execute(
-            "INSERT OR IGNORE INTO watchlist_items (watchlist_id, ticker, sort_order) VALUES (?1, ?2, ?3)",
-            params![watchlist_id, normalized, next_order],
+            r#"
+            INSERT INTO watchlist_items (watchlist_id, ticker, sort_order, added_at_ms)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(watchlist_id, ticker) DO UPDATE SET
+                added_at_ms = MAX(watchlist_items.added_at_ms, excluded.added_at_ms)
+            "#,
+            params![watchlist_id, &normalized, next_order, now_ms],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_kind = 'watchlist_item' AND entity_key = ?1 AND deleted_at_ms < ?2",
+            params![&tomb_key, now_ms],
+        );
         conn.execute(
             "UPDATE watchlists SET updated_at_ms = MAX(updated_at_ms, ?2) WHERE id = ?1",
             params![watchlist_id, now_ms],
@@ -1459,11 +1674,41 @@ impl WorkspaceStore {
             .lock()
             .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
         let normalized = normalize_watchlist_item(ticker);
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let prev_wl_ts: i64 = conn
+            .query_row(
+                "SELECT updated_at_ms FROM watchlists WHERE id = ?1",
+                params![watchlist_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let prev_item_ts: i64 = conn
+            .query_row(
+                "SELECT added_at_ms FROM watchlist_items WHERE watchlist_id = ?1 AND ticker = ?2",
+                params![watchlist_id, &normalized],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let now_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .max(prev_wl_ts.saturating_add(1))
+            .max(prev_item_ts.saturating_add(1));
         conn.execute(
             "DELETE FROM watchlist_items WHERE watchlist_id = ?1 AND ticker = ?2",
-            params![watchlist_id, normalized],
+            params![watchlist_id, &normalized],
         )?;
+        if !is_ephemeral_blind_ticker(&normalized) {
+            let _ = conn.execute(
+                r#"
+                INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                VALUES ('watchlist_item', ?1, ?2)
+                ON CONFLICT(entity_kind, entity_key) DO UPDATE SET
+                    deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
+                "#,
+                params![format!("{watchlist_id}::{normalized}"), now_ms],
+            );
+        }
         conn.execute(
             "UPDATE watchlists SET updated_at_ms = MAX(updated_at_ms, ?2) WHERE id = ?1",
             params![watchlist_id, now_ms],
@@ -1484,7 +1729,7 @@ impl WorkspaceStore {
             .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
-            "UPDATE watchlists SET name = ?2, updated_at_ms = MAX(updated_at_ms, ?3) WHERE id = ?1",
+            "UPDATE watchlists SET name = ?2, updated_at_ms = MAX(updated_at_ms + 1, ?3) WHERE id = ?1",
             params![id, clean, now_ms],
         )?;
         Ok(())
@@ -1499,22 +1744,64 @@ impl WorkspaceStore {
             .conn
             .lock()
             .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
         let tx = conn.transaction()?;
+        let prev_wl_ts: i64 = tx
+            .query_row(
+                "SELECT updated_at_ms FROM watchlists WHERE id = ?1",
+                params![watchlist_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let prev_items: std::collections::HashMap<String, i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT ticker, added_at_ms FROM watchlist_items WHERE watchlist_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![watchlist_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            rows.filter_map(Result::ok).collect()
+        };
+        let max_prev_item_ts = prev_items.values().copied().max().unwrap_or(0);
+        let now_ms = chrono::Utc::now()
+            .timestamp_millis()
+            .max(prev_wl_ts.saturating_add(1))
+            .max(max_prev_item_ts.saturating_add(1));
+
         tx.execute(
             "DELETE FROM watchlist_items WHERE watchlist_id = ?1",
             params![watchlist_id],
         )?;
+        let mut kept = std::collections::HashSet::new();
         for (idx, raw) in tickers.iter().enumerate() {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let normalized = normalize_watchlist_item(trimmed);
+            let item_ts = prev_items
+                .get(&normalized)
+                .copied()
+                .filter(|&t| t > 0)
+                .unwrap_or(now_ms);
             tx.execute(
-                "INSERT OR IGNORE INTO watchlist_items (watchlist_id, ticker, sort_order) VALUES (?1, ?2, ?3)",
-                params![watchlist_id, normalized, idx as i32],
+                "INSERT OR IGNORE INTO watchlist_items (watchlist_id, ticker, sort_order, added_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![watchlist_id, &normalized, idx as i32, item_ts],
             )?;
+            kept.insert(normalized);
+        }
+        for old_tk in prev_items.keys() {
+            if !kept.contains(old_tk) && !is_ephemeral_blind_ticker(old_tk) {
+                let _ = tx.execute(
+                    r#"
+                    INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                    VALUES ('watchlist_item', ?1, ?2)
+                    ON CONFLICT(entity_kind, entity_key) DO UPDATE SET
+                        deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
+                    "#,
+                    params![format!("{watchlist_id}::{old_tk}"), now_ms],
+                );
+            }
         }
         tx.execute(
             "UPDATE watchlists SET updated_at_ms = MAX(updated_at_ms, ?2) WHERE id = ?1",
@@ -1665,8 +1952,15 @@ impl WorkspaceStore {
                 }
                 n
             }
+            "watchlist_item" => match entity_key.split_once("::") {
+                Some((wl_id, raw_tk)) => conn.execute(
+                    "DELETE FROM watchlist_items WHERE watchlist_id = ?1 AND ticker = ?2 AND added_at_ms <= ?3",
+                    params![wl_id, normalize_watchlist_item(raw_tk), deleted_at_ms],
+                )?,
+                None => 0,
+            },
             "alert" => conn.execute(
-                "DELETE FROM price_alerts WHERE id = ?1 AND COALESCE(triggered_at_ms, created_at_ms) <= ?2",
+                "DELETE FROM price_alerts WHERE id = ?1 AND CASE WHEN updated_at_ms > 0 THEN updated_at_ms ELSE COALESCE(triggered_at_ms, created_at_ms) END <= ?2",
                 params![entity_key, deleted_at_ms],
             )?,
             "indicator_template" => conn.execute(
@@ -1701,7 +1995,7 @@ impl WorkspaceStore {
             r#"
             SELECT id, ticker, alert_kind, condition, target_price, interval, params_json,
                    sound_enabled, message, status, frequency, cooldown_bars, last_fired_bar_ts,
-                   created_at_ms, triggered_at_ms
+                   created_at_ms, triggered_at_ms, updated_at_ms
             FROM price_alerts
             ORDER BY created_at_ms DESC
             "#,
@@ -1710,6 +2004,14 @@ impl WorkspaceStore {
             .query_map([], |r| {
                 let params_raw: Option<String> = r.get(6)?;
                 let params_json = params_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                let created_at_ms: i64 = r.get(13)?;
+                let triggered_at_ms: Option<i64> = r.get(14)?;
+                let raw_upd: i64 = r.get::<_, Option<i64>>(15)?.unwrap_or(0);
+                let updated_at_ms = if raw_upd > 0 {
+                    raw_upd
+                } else {
+                    triggered_at_ms.unwrap_or(created_at_ms)
+                };
                 Ok(PriceAlertRecord {
                     id: r.get(0)?,
                     ticker: r.get(1)?,
@@ -1728,8 +2030,9 @@ impl WorkspaceStore {
                         .unwrap_or_else(default_alert_frequency),
                     cooldown_bars: r.get::<_, Option<i32>>(11)?.unwrap_or(0),
                     last_fired_bar_ts: r.get(12)?,
-                    created_at_ms: r.get(13)?,
-                    triggered_at_ms: r.get(14)?,
+                    created_at_ms,
+                    triggered_at_ms,
+                    updated_at_ms,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1756,13 +2059,31 @@ impl WorkspaceStore {
         } else {
             alert.frequency.trim()
         };
+        let prev_updated_at_ms: Option<i64> = conn
+            .query_row(
+                "SELECT CASE WHEN updated_at_ms > 0 THEN updated_at_ms ELSE COALESCE(triggered_at_ms, created_at_ms) END FROM price_alerts WHERE id = ?1",
+                params![&alert.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let now_ms = Self::next_causal_ts_locked(&conn, "alert", &alert.id);
+        let eff_updated_at_ms = match prev_updated_at_ms {
+            Some(prev) => now_ms.max(prev.saturating_add(1)).max(alert.updated_at_ms),
+            None => {
+                if alert.updated_at_ms > 0 {
+                    alert.updated_at_ms.max(alert.created_at_ms)
+                } else {
+                    now_ms.max(alert.effective_updated_at_ms())
+                }
+            }
+        };
         conn.execute(
             r#"
             INSERT INTO price_alerts (
                 id, ticker, alert_kind, condition, target_price, interval, params_json,
                 sound_enabled, message, status, frequency, cooldown_bars, last_fired_bar_ts,
-                created_at_ms, triggered_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                created_at_ms, triggered_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             ON CONFLICT(id) DO UPDATE SET
                 alert_kind = excluded.alert_kind,
                 condition = excluded.condition,
@@ -1775,7 +2096,8 @@ impl WorkspaceStore {
                 frequency = excluded.frequency,
                 cooldown_bars = excluded.cooldown_bars,
                 last_fired_bar_ts = excluded.last_fired_bar_ts,
-                triggered_at_ms = excluded.triggered_at_ms
+                triggered_at_ms = excluded.triggered_at_ms,
+                updated_at_ms = excluded.updated_at_ms
             "#,
             params![
                 alert.id,
@@ -1793,9 +2115,82 @@ impl WorkspaceStore {
                 alert.last_fired_bar_ts,
                 alert.created_at_ms,
                 alert.triggered_at_ms,
+                eff_updated_at_ms,
             ],
         )?;
         Ok(())
+    }
+
+    /// Upserts a remote synced `PriceAlertRecord` preserving its exact `effective_updated_at_ms()`
+    /// and enforcing strict `>` LWW (`excluded.updated_at_ms > local_effective_updated_at_ms`) so
+    /// stale peer snapshots (`T1 == T1`) NEVER overwrite local price/status edits (`[P0-10a]`).
+    pub fn upsert_alert_from_sync(&self, alert: &PriceAlertRecord) -> DesktopResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let params_str = alert
+            .params_json
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let kind = if alert.alert_kind.trim().is_empty() {
+            "price"
+        } else {
+            alert.alert_kind.trim()
+        };
+        let freq = if alert.frequency.trim().is_empty() {
+            "once"
+        } else {
+            alert.frequency.trim()
+        };
+        let eff_updated_at_ms = alert.effective_updated_at_ms();
+        let affected = conn.execute(
+            r#"
+            INSERT INTO price_alerts (
+                id, ticker, alert_kind, condition, target_price, interval, params_json,
+                sound_enabled, message, status, frequency, cooldown_bars, last_fired_bar_ts,
+                created_at_ms, triggered_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            ON CONFLICT(id) DO UPDATE SET
+                alert_kind = excluded.alert_kind,
+                condition = excluded.condition,
+                target_price = excluded.target_price,
+                interval = excluded.interval,
+                params_json = excluded.params_json,
+                sound_enabled = excluded.sound_enabled,
+                message = excluded.message,
+                status = excluded.status,
+                frequency = excluded.frequency,
+                cooldown_bars = excluded.cooldown_bars,
+                last_fired_bar_ts = excluded.last_fired_bar_ts,
+                triggered_at_ms = excluded.triggered_at_ms,
+                updated_at_ms = excluded.updated_at_ms
+            WHERE excluded.updated_at_ms > CASE
+                WHEN price_alerts.updated_at_ms > 0 THEN price_alerts.updated_at_ms
+                ELSE COALESCE(price_alerts.triggered_at_ms, price_alerts.created_at_ms)
+            END
+            "#,
+            params![
+                alert.id,
+                alert.ticker.trim().to_ascii_uppercase(),
+                kind,
+                alert.condition,
+                alert.target_price,
+                alert.interval,
+                params_str,
+                i64::from(alert.sound_enabled),
+                alert.message,
+                alert.status,
+                freq,
+                alert.cooldown_bars.clamp(0, 500),
+                alert.last_fired_bar_ts,
+                alert.created_at_ms,
+                alert.triggered_at_ms,
+                eff_updated_at_ms,
+            ],
+        )?;
+        Ok(affected > 0)
     }
 
     pub fn set_alert_status(
@@ -1808,9 +2203,21 @@ impl WorkspaceStore {
             .conn
             .lock()
             .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let prev_updated_at_ms: i64 = conn
+            .query_row(
+                "SELECT CASE WHEN updated_at_ms > 0 THEN updated_at_ms ELSE COALESCE(triggered_at_ms, created_at_ms) END FROM price_alerts WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let next_updated_at_ms = now_ms
+            .max(prev_updated_at_ms.saturating_add(1))
+            .max(triggered_at_ms.unwrap_or(0));
         conn.execute(
-            "UPDATE price_alerts SET status = ?2, triggered_at_ms = COALESCE(?3, triggered_at_ms) WHERE id = ?1",
-            params![id, status, triggered_at_ms],
+            "UPDATE price_alerts SET status = ?2, triggered_at_ms = COALESCE(?3, triggered_at_ms), updated_at_ms = ?4 WHERE id = ?1",
+            params![id, status, triggered_at_ms, next_updated_at_ms],
         )?;
         Ok(())
     }
@@ -1827,10 +2234,27 @@ impl WorkspaceStore {
             .conn
             .lock()
             .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let prev_updated_at_ms: i64 = conn
+            .query_row(
+                "SELECT CASE WHEN updated_at_ms > 0 THEN updated_at_ms ELSE COALESCE(triggered_at_ms, created_at_ms) END FROM price_alerts WHERE id = ?1",
+                params![&alert.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| alert.effective_updated_at_ms());
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let next_updated_at_ms = now_ms
+            .max(prev_updated_at_ms.saturating_add(1))
+            .max(alert.effective_updated_at_ms().saturating_add(1));
         conn.execute(
-            "UPDATE price_alerts SET status = ?2, triggered_at_ms = ?3, last_fired_bar_ts = ?4 WHERE id = ?1",
-            params![&alert.id, next_status, now_ms, bar_timestamp_ms],
+            "UPDATE price_alerts SET status = ?2, triggered_at_ms = ?3, last_fired_bar_ts = ?4, updated_at_ms = ?5 WHERE id = ?1",
+            params![
+                &alert.id,
+                next_status,
+                now_ms,
+                bar_timestamp_ms,
+                next_updated_at_ms
+            ],
         )?;
         let log = AlertTriggerLogRecord {
             id: format!("alog_{}_{}", now_ms, uuid::Uuid::new_v4().simple()),
@@ -2145,6 +2569,151 @@ impl WorkspaceStore {
         Ok(rows)
     }
 
+    pub fn list_all_nukida_audits(
+        &self,
+        limit: usize,
+    ) -> DesktopResult<Vec<sumi_core::journal::NukidaFactorAuditRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT trade_id, ticker, entry_trigger, internal_factors_mask, external_factors_mask,
+                   mfe_max_r_before_sl, realized_r, net_pnl, is_rule_violation_quarantined,
+                   violation_reason, updated_at_ms
+            FROM nukida_journal_audits
+            ORDER BY updated_at_ms DESC, ticker ASC, trade_id ASC
+            LIMIT ?1
+            "#,
+        )?;
+        let mut rows = stmt
+            .query_map(params![limit.clamp(1, 500) as i64], |r| {
+                let trig_raw: String = r.get(2)?;
+                let entry_trigger = match trig_raw.as_str() {
+                    "early" => sumi_core::journal::NukidaEntryTriggerKind::Early,
+                    "limit_retest" => sumi_core::journal::NukidaEntryTriggerKind::LimitRetest,
+                    _ => sumi_core::journal::NukidaEntryTriggerKind::MarketClose,
+                };
+                Ok(sumi_core::journal::NukidaFactorAuditRecord {
+                    trade_id: r.get::<_, i64>(0)?.max(0) as u64,
+                    ticker: r.get(1)?,
+                    entry_trigger,
+                    internal_factors_mask: (r.get::<_, i64>(3)? & 0x7F) as u8,
+                    external_factors_mask: (r.get::<_, i64>(4)? & 0x3F) as u8,
+                    mfe_max_r_before_sl: r.get(5)?,
+                    realized_r: r.get(6)?,
+                    net_pnl: r.get(7)?,
+                    is_rule_violation_quarantined: r.get::<_, i64>(8)? != 0,
+                    violation_reason: r.get(9)?,
+                    updated_at_ms: r.get(10)?,
+                }
+                .sanitized())
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.retain(|rec| !is_ephemeral_blind_ticker(&rec.ticker));
+        rows.sort_by(|a, b| {
+            a.ticker
+                .cmp(&b.ticker)
+                .then_with(|| a.trade_id.cmp(&b.trade_id))
+        });
+        Ok(rows)
+    }
+
+    pub fn upsert_nukida_audit_with_ts(
+        &self,
+        raw: &sumi_core::journal::NukidaFactorAuditRecord,
+    ) -> DesktopResult<bool> {
+        let mut rec = raw.clone().sanitized();
+        rec.ticker = rec.ticker.trim().to_ascii_uppercase();
+        if rec.ticker.is_empty() || is_ephemeral_blind_ticker(&rec.ticker) {
+            return Ok(false);
+        }
+        let trig_str = match rec.entry_trigger {
+            sumi_core::journal::NukidaEntryTriggerKind::Early => "early",
+            sumi_core::journal::NukidaEntryTriggerKind::MarketClose => "market_close",
+            sumi_core::journal::NukidaEntryTriggerKind::LimitRetest => "limit_retest",
+        };
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let affected = conn.execute(
+            r#"
+            INSERT INTO nukida_journal_audits (
+                ticker, trade_id, entry_trigger, internal_factors_mask, external_factors_mask,
+                mfe_max_r_before_sl, realized_r, net_pnl, is_rule_violation_quarantined,
+                violation_reason, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(ticker, trade_id) DO UPDATE SET
+                entry_trigger = excluded.entry_trigger,
+                internal_factors_mask = excluded.internal_factors_mask,
+                external_factors_mask = excluded.external_factors_mask,
+                mfe_max_r_before_sl = excluded.mfe_max_r_before_sl,
+                realized_r = excluded.realized_r,
+                net_pnl = excluded.net_pnl,
+                is_rule_violation_quarantined = excluded.is_rule_violation_quarantined,
+                violation_reason = excluded.violation_reason,
+                updated_at_ms = excluded.updated_at_ms
+            WHERE excluded.updated_at_ms > nukida_journal_audits.updated_at_ms
+            "#,
+            params![
+                &rec.ticker,
+                rec.trade_id as i64,
+                trig_str,
+                i64::from(rec.internal_factors_mask),
+                i64::from(rec.external_factors_mask),
+                rec.mfe_max_r_before_sl,
+                rec.realized_r,
+                rec.net_pnl,
+                i64::from(rec.is_rule_violation_quarantined),
+                &rec.violation_reason,
+                rec.updated_at_ms,
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn upsert_dojo_static_sample_from_sync(
+        &self,
+        sample: &sumi_core::dojo::DojoStaticSampleTag,
+    ) -> DesktopResult<bool> {
+        if sample.id.trim().is_empty() {
+            return Ok(false);
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let affected = conn.execute(
+            r#"
+            INSERT INTO dojo_static_samples (
+                id, alias_or_ticker, cursor_bar_index, pattern_tag, entry_mode, estimated_rr, note, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                alias_or_ticker = excluded.alias_or_ticker,
+                cursor_bar_index = excluded.cursor_bar_index,
+                pattern_tag = excluded.pattern_tag,
+                entry_mode = excluded.entry_mode,
+                estimated_rr = excluded.estimated_rr,
+                note = excluded.note,
+                created_at_ms = excluded.created_at_ms
+            WHERE excluded.created_at_ms >= dojo_static_samples.created_at_ms
+            "#,
+            params![
+                sample.id.trim(),
+                &sample.alias_or_ticker,
+                sample.cursor_bar_index as i64,
+                &sample.pattern_tag,
+                &sample.entry_mode,
+                sample.estimated_rr,
+                &sample.note,
+                sample.created_at_ms,
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
     pub fn save_dojo_static_sample(
         &self,
         sample: &sumi_core::dojo::DojoStaticSampleTag,
@@ -2344,7 +2913,7 @@ impl WorkspaceStore {
                 )?;
                 for (idx, ticker) in tickers.iter().enumerate() {
                     tx.execute(
-                        "INSERT INTO watchlist_items (watchlist_id, ticker, sort_order) VALUES (?1, ?2, ?3)",
+                        "INSERT INTO watchlist_items (watchlist_id, ticker, sort_order, added_at_ms) VALUES (?1, ?2, ?3, 1)",
                         params![id, ticker, idx as i32],
                     )?;
                 }
@@ -2907,13 +3476,96 @@ impl WorkspaceStore {
                 continue;
             }
             let normalized = normalize_watchlist_item(trimmed);
+            let item_ts = group
+                .item_added_at_ms
+                .get(&normalized)
+                .copied()
+                .filter(|&t| t > 0)
+                .unwrap_or_else(|| updated_at_ms.max(1));
             tx.execute(
-                "INSERT OR IGNORE INTO watchlist_items (watchlist_id, ticker, sort_order) VALUES (?1, ?2, ?3)",
-                params![&group.id, normalized, idx as i32],
+                "INSERT OR IGNORE INTO watchlist_items (watchlist_id, ticker, sort_order, added_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![&group.id, normalized, idx as i32, item_ts],
             )?;
+        }
+        for (removed_tk, del_ts) in &group.removed_tickers {
+            let norm = normalize_watchlist_item(removed_tk);
+            if !norm.is_empty() && *del_ts > 0 && !is_ephemeral_blind_ticker(&norm) {
+                let _ = tx.execute(
+                    r#"
+                    INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                    VALUES ('watchlist_item', ?1, ?2)
+                    ON CONFLICT(entity_kind, entity_key) DO UPDATE SET
+                        deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
+                    "#,
+                    params![format!("{}::{norm}", group.id), del_ts],
+                );
+            }
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Writes a fine-grained merged `WatchlistGroup` unconditionally (`[P1-15]` Wave D) so
+    /// concurrent offline ticker additions across `Mac <-> Windows PC` converge to the exact union.
+    pub fn upsert_watchlist_merged(&self, group: &WatchlistGroup) -> DesktopResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            r#"
+            INSERT INTO watchlists (id, name, sort_order, updated_at_ms)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                sort_order = excluded.sort_order,
+                updated_at_ms = MAX(watchlists.updated_at_ms, excluded.updated_at_ms)
+            "#,
+            params![
+                &group.id,
+                &group.name,
+                group.sort_order,
+                group.updated_at_ms
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM watchlist_items WHERE watchlist_id = ?1",
+            params![&group.id],
+        )?;
+        for (idx, ticker) in group.tickers.iter().enumerate() {
+            let trimmed = ticker.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = normalize_watchlist_item(trimmed);
+            let item_ts = group
+                .item_added_at_ms
+                .get(&normalized)
+                .copied()
+                .filter(|&t| t > 0)
+                .unwrap_or_else(|| group.updated_at_ms.max(1));
+            tx.execute(
+                "INSERT OR IGNORE INTO watchlist_items (watchlist_id, ticker, sort_order, added_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![&group.id, normalized, idx as i32, item_ts],
+            )?;
+        }
+        for (removed_tk, del_ts) in &group.removed_tickers {
+            let norm = normalize_watchlist_item(removed_tk);
+            if !norm.is_empty() && *del_ts > 0 && !is_ephemeral_blind_ticker(&norm) {
+                let _ = tx.execute(
+                    r#"
+                    INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                    VALUES ('watchlist_item', ?1, ?2)
+                    ON CONFLICT(entity_kind, entity_key) DO UPDATE SET
+                        deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
+                    "#,
+                    params![format!("{}::{norm}", group.id), del_ts],
+                );
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_tombstones(&self) -> DesktopResult<Vec<SyncTombstoneRecord>> {
@@ -3219,6 +3871,7 @@ mod tests {
                 last_fired_bar_ts: None,
                 created_at_ms: 1_700_000_000_000,
                 triggered_at_ms: None,
+                updated_at_ms: 0,
             })
             .unwrap();
         assert_eq!(store.list_alerts().unwrap().len(), 1);

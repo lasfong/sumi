@@ -71,6 +71,7 @@ export const ReplayControlBar: React.FC<{
         estimatedRr: 2.5,
         note: `Mẫu tĩnh Dojo tại phiên #${replay.cursorIndex + 1}`,
       })
+      useWorkspaceStore.getState().scheduleCloudAutoPush()
       pushToast('success', `Đã lưu mẫu thống kê tĩnh Dojo (${saved.aliasOrTicker} · nến #${saved.cursorBarIndex + 1})`)
     } catch (err) {
       pushToast('error', String(err))

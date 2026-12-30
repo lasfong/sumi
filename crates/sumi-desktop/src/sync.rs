@@ -27,10 +27,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sumi_agent_memory::{
-    AgentLessonRecord, CompanionChatMessageDto, CompanionRoutineSyncPayloadV1,
-    ForwardShadowEntryDto, LearnedSkillSyncEntryDto, SumiAgentMemoryStore,
-    contains_secret_sync_token, default_agent_brain_dir, verify_forward_entry_integrity,
+    AgentLessonRecord, CompanionChatMessageDto, CompanionChatSessionSyncDto,
+    CompanionRoutineSyncPayloadV1, ForwardShadowEntryDto, LearnedSkillSyncEntryDto,
+    SumiAgentMemoryStore, contains_secret_sync_token, default_agent_brain_dir,
+    verify_forward_entry_integrity,
 };
+use sumi_core::dojo::DojoStaticSampleTag;
+use sumi_core::journal::NukidaFactorAuditRecord;
 use sumi_data::{
     open_url_in_system_browser, sha256_bytes_hex, sha256_file_hex, sqlite_backup_atomic,
     sumi_config_dir, sumi_data_dir, write_private_file_0600, yumeko_config_dir,
@@ -43,7 +46,8 @@ use crate::vault::{read_vault_json_readonly, write_vault_json};
 use crate::workspace_db::{
     IndicatorTemplateRecord, JournalAnnotationRecord, KvRecord, PaneIndicatorsRecord,
     PriceAlertRecord, SavedDrawingRecord, SavedLayoutRecord, SavedReplaySessionRecord,
-    SavedScreenRecord, SymbolFlagRecord, SyncTombstoneRecord, WatchlistGroup, WorkspaceStore,
+    SavedScreenRecord, SymbolFlagRecord, SyncTombstoneRecord, WORKSPACE_SETTINGS_FIELD_TS_KV_KEY,
+    WatchlistGroup, WorkspaceStore, is_ephemeral_blind_ticker, normalize_watchlist_item,
 };
 
 pub const SUMI_WORKSPACE_BUNDLE_SCHEMA_V1: &str = "sumi_workspace_bundle_v1";
@@ -83,6 +87,8 @@ pub struct SyncConfig {
     pub last_synced_at_ms: Option<i64>,
     #[serde(default)]
     pub last_synced_sha256: Option<String>,
+    #[serde(default)]
+    pub last_pulled_revision_seq: i64,
 }
 
 impl Default for SyncConfig {
@@ -93,6 +99,7 @@ impl Default for SyncConfig {
             auto_sync_on_launch: false,
             last_synced_at_ms: None,
             last_synced_sha256: None,
+            last_pulled_revision_seq: 0,
         }
     }
 }
@@ -160,7 +167,7 @@ pub fn canonical_sha256_value(val: &Value) -> DesktopResult<String> {
     Ok(sha256_bytes_hex(&bytes))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SumiWorkspacePayloadV1 {
     pub kv_entries: Vec<KvRecord>,
@@ -183,12 +190,45 @@ pub struct SumiWorkspacePayloadV1 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_lessons: Vec<AgentLessonRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_chat_sessions: Vec<CompanionChatSessionSyncDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_companion_chat: Vec<CompanionChatMessageDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_trader_profile_md: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub learned_skills: Vec<LearnedSkillSyncEntryDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dojo_static_samples: Vec<DojoStaticSampleTag>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nukida_journal_audits: Vec<NukidaFactorAuditRecord>,
     pub tombstones: Vec<SyncTombstoneRecord>,
+}
+
+impl SumiWorkspacePayloadV1 {
+    #[must_use]
+    pub fn is_auxiliary_shard_empty(&self) -> bool {
+        self.kv_entries.is_empty()
+            && self.watchlists.is_empty()
+            && self.layouts.is_empty()
+            && self.pane_indicators.is_empty()
+            && self.indicator_templates.is_empty()
+            && self.drawings.is_empty()
+            && self.alerts.is_empty()
+            && self.journal_annotations.is_empty()
+            && self.replay_sessions.is_empty()
+            && self.saved_screens.is_empty()
+            && self.symbol_flags.is_empty()
+            && self.forward_shadow_scorecard.is_empty()
+            && self.companion_routine_sync.is_none()
+            && self.agent_lessons.is_empty()
+            && self.companion_chat_sessions.is_empty()
+            && self.recent_companion_chat.is_empty()
+            && self.custom_trader_profile_md.is_none()
+            && self.learned_skills.is_empty()
+            && self.dojo_static_samples.is_empty()
+            && self.nukida_journal_audits.is_empty()
+            && self.tombstones.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -267,18 +307,92 @@ fn is_secret_kv_key(key: &str) -> bool {
         || lower.contains("oauth")
 }
 
+fn is_ephemeral_blind_kv_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    upper.starts_with("PAPER_BROKER:MÃ ẨN")
+        || upper.starts_with("PAPER_BROKER:MA AN")
+        || upper.contains(":MÃ ẨN #")
+        || upper.contains(":MA AN #")
+}
+
+pub const DORAEMI_SHARD_KEY_AI_MEMORY: &str = "workspace:ai_memory";
+pub const DORAEMI_SHARD_KEY_SCORECARD_RECENT: &str = "workspace:scorecard_recent";
+pub const DORAEMI_SHARD_KEY_REPLAY: &str = "workspace:replay";
+pub const DORAEMI_SHARD_KEY_CORE: &str = "workspace:core";
+pub const DORAEMI_SHARD_KEY_LEGACY_DEFAULT: &str = "workspace:default";
+/// Safe per-shard canonical JSON byte limit (`450 KB`), well below Doraemi's `512 KB` hard ceiling (`[P0-10b]`).
+pub const DORAEMI_SHARD_SAFE_MAX_BYTES: usize = 450 * 1024;
+const AI_MEMORY_CHAT_MAX_BYTES: usize = 220 * 1024;
+const REPLAY_SESSIONS_MAX_COUNT: usize = 20;
+const REPLAY_SESSIONS_MAX_BYTES: usize = 250 * 1024;
+const DOJO_SAMPLES_MAX_COUNT: usize = 100;
+const DOJO_SAMPLES_MAX_BYTES: usize = 180 * 1024;
+const SCORECARD_RECENT_MAX_COUNT: usize = 240;
+const NUKIDA_AUDITS_MAX_COUNT: usize = 120;
+
+/// Returns the exact canonical JSON byte length that Doraemi validates against `MAX_SYNC_ITEM_PAYLOAD_BYTES` (`512 KB`).
+pub fn canonical_bundle_wire_bytes(bundle: &SumiWorkspaceBundleV1) -> DesktopResult<usize> {
+    let val = serde_json::to_value(bundle)?;
+    let canon = canonicalize_json(&val);
+    Ok(serde_json::to_vec(&canon)?.len())
+}
+
+fn seal_bundle_from_payload(
+    device_id: &str,
+    exported_at_ms: i64,
+    payload: SumiWorkspacePayloadV1,
+) -> DesktopResult<SumiWorkspaceBundleV1> {
+    let payload_val = serde_json::to_value(&payload)?;
+    let payload_sha256 = canonical_sha256_value(&payload_val)?;
+    Ok(SumiWorkspaceBundleV1 {
+        schema_version: SUMI_WORKSPACE_BUNDLE_SCHEMA_V1.to_owned(),
+        device_id: device_id.to_owned(),
+        exported_at_ms,
+        payload_sha256,
+        payload,
+        raw_payload_snapshot: None,
+    })
+}
+
+fn select_bounded_forward_scorecard(
+    entries: Vec<ForwardShadowEntryDto>,
+    max_keep: usize,
+) -> Vec<ForwardShadowEntryDto> {
+    let (mut open_entries, mut settled_entries): (Vec<_>, Vec<_>) =
+        entries.into_iter().partition(|e| {
+            !e.status_stage.starts_with("COMPLETED") && !e.status_stage.starts_with("EXPIRED")
+        });
+    let cmp_newest = |a: &ForwardShadowEntryDto, b: &ForwardShadowEntryDto| {
+        b.seal_date
+            .cmp(&a.seal_date)
+            .then_with(|| b.sealed_at_ms.cmp(&a.sealed_at_ms))
+            .then_with(|| b.entry_id.cmp(&a.entry_id))
+    };
+    open_entries.sort_by(cmp_newest);
+    settled_entries.sort_by(cmp_newest);
+    open_entries.extend(settled_entries);
+    open_entries.truncate(max_keep);
+    open_entries.sort_by(|a, b| {
+        a.seal_date
+            .cmp(&b.seal_date)
+            .then_with(|| a.entry_id.cmp(&b.entry_id))
+    });
+    open_entries
+}
+
 impl SumiWorkspaceBundleV1 {
     pub fn build_from_store(store: &WorkspaceStore, device_id: &str) -> DesktopResult<Self> {
-        // Filter out any secret/ephemeral keys so credentials never enter sync bundles.
+        // Filter out secret and ephemeral blind-drill broker KV keys so credentials & temporary aliases never enter sync bundles.
         let kv_entries: Vec<KvRecord> = store
             .list_all_kv()?
             .into_iter()
-            .filter(|kv| !is_secret_kv_key(&kv.key))
+            .filter(|kv| !is_secret_kv_key(&kv.key) && !is_ephemeral_blind_kv_key(&kv.key))
             .collect();
 
         let mut forward_shadow_scorecard = Vec::new();
         let mut companion_routine_sync = None;
         let mut agent_lessons = Vec::new();
+        let mut companion_chat_sessions = Vec::new();
         let mut recent_companion_chat = Vec::new();
         let mut custom_trader_profile_md = None;
         let mut learned_skills = Vec::new();
@@ -298,7 +412,12 @@ impl SumiWorkspaceBundleV1 {
                 if let Ok(lessons) = mem.export_agent_lessons_for_sync(200) {
                     agent_lessons = lessons;
                 }
-                if let Ok(chat) = mem.export_recent_companion_chat_for_sync(60) {
+                if let Ok(sessions) = mem.export_companion_chat_sessions_for_sync(200) {
+                    companion_chat_sessions = sessions;
+                }
+                if let Ok(chat) = mem
+                    .export_recent_companion_chat_for_sync_budgeted(240, AI_MEMORY_CHAT_MAX_BYTES)
+                {
                     recent_companion_chat = chat;
                 }
                 if let Ok(profile_opt) = mem.export_custom_trader_profile_for_sync() {
@@ -316,30 +435,301 @@ impl SumiWorkspaceBundleV1 {
             layouts: store.list_layouts()?,
             pane_indicators: store.list_all_pane_indicators()?,
             indicator_templates: store.list_indicator_templates()?,
-            drawings: store.list_all_drawings()?,
-            alerts: store.list_alerts()?,
-            journal_annotations: store.list_all_journal_annotations()?,
-            replay_sessions: store.list_replay_sessions()?,
+            drawings: store
+                .list_all_drawings()?
+                .into_iter()
+                .filter(|d| !is_ephemeral_blind_ticker(&d.ticker))
+                .collect(),
+            alerts: store
+                .list_alerts()?
+                .into_iter()
+                .filter(|a| !is_ephemeral_blind_ticker(&a.ticker))
+                .collect(),
+            journal_annotations: store
+                .list_all_journal_annotations()?
+                .into_iter()
+                .filter(|j| !is_ephemeral_blind_ticker(&j.ticker))
+                .collect(),
+            replay_sessions: store
+                .list_replay_sessions()?
+                .into_iter()
+                .filter(|r| !is_ephemeral_blind_ticker(&r.ticker))
+                .collect(),
             saved_screens: store.list_saved_screens()?,
-            symbol_flags: store.list_symbol_flags()?,
+            symbol_flags: store
+                .list_symbol_flags()?
+                .into_iter()
+                .filter(|f| !is_ephemeral_blind_ticker(&f.ticker))
+                .collect(),
             forward_shadow_scorecard,
             companion_routine_sync,
             agent_lessons,
+            companion_chat_sessions,
             recent_companion_chat,
             custom_trader_profile_md,
             learned_skills,
-            tombstones: store.list_tombstones()?,
+            dojo_static_samples: store.list_dojo_static_samples(DOJO_SAMPLES_MAX_COUNT)?,
+            nukida_journal_audits: store.list_all_nukida_audits(NUKIDA_AUDITS_MAX_COUNT)?,
+            tombstones: store
+                .list_tombstones()?
+                .into_iter()
+                .filter(|t| !t.entity_key.to_ascii_uppercase().contains("MÃ ẨN #"))
+                .collect(),
         };
-        let payload_val = serde_json::to_value(&payload)?;
-        let payload_sha256 = canonical_sha256_value(&payload_val)?;
-        Ok(Self {
-            schema_version: SUMI_WORKSPACE_BUNDLE_SCHEMA_V1.to_owned(),
-            device_id: device_id.to_owned(),
-            exported_at_ms: Utc::now().timestamp_millis(),
-            payload_sha256,
-            payload,
-            raw_payload_snapshot: None,
-        })
+        seal_bundle_from_payload(device_id, Utc::now().timestamp_millis(), payload)
+    }
+
+    /// Builds the 4 bounded `< 450 KB` `SumiWorkspaceBundleV1` Doraemi shards (`[P0-10b]` Wave D)
+    /// in strict push order:
+    /// 1. `"workspace:ai_memory"`
+    /// 2. `"workspace:scorecard_recent"`
+    /// 3. `"workspace:replay"`
+    /// 4. `"workspace:core"` (**ALWAYS LAST** so it always receives `max(revision_seq)` on Doraemi
+    ///    for 100% backward compatibility with older single-bundle clients!).
+    pub fn build_doraemi_shards_from_store(
+        store: &WorkspaceStore,
+        device_id: &str,
+    ) -> DesktopResult<Vec<(String, Self)>> {
+        let now_ms = Utc::now().timestamp_millis();
+
+        let mut forward_shadow_scorecard = Vec::new();
+        let mut companion_routine_sync = None;
+        let mut agent_lessons = Vec::new();
+        let mut companion_chat_sessions = Vec::new();
+        let mut recent_companion_chat = Vec::new();
+        let mut custom_trader_profile_md = None;
+        let mut learned_skills = Vec::new();
+        if let Some(data_dir) = store.path().parent() {
+            let brain_dir = default_agent_brain_dir(Some(data_dir));
+            if let Ok(Some(mem)) = SumiAgentMemoryStore::open_existing_readonly(&brain_dir) {
+                if let Ok(entries) = mem.export_forward_shadow_scorecard_for_sync() {
+                    forward_shadow_scorecard =
+                        select_bounded_forward_scorecard(entries, SCORECARD_RECENT_MAX_COUNT);
+                }
+                if let Ok(rt) = mem.export_companion_routine_sync_payload()
+                    && (!rt.recent_checklists.is_empty()
+                        || !rt.reminders.is_empty()
+                        || rt.prefs.as_ref().is_some_and(|p| p.updated_at_ms > 0))
+                {
+                    companion_routine_sync = Some(rt);
+                }
+                if let Ok(lessons) = mem.export_agent_lessons_for_sync(200) {
+                    agent_lessons = lessons;
+                }
+                if let Ok(sessions) = mem.export_companion_chat_sessions_for_sync(200) {
+                    companion_chat_sessions = sessions;
+                }
+                if let Ok(chat) = mem
+                    .export_recent_companion_chat_for_sync_budgeted(240, AI_MEMORY_CHAT_MAX_BYTES)
+                {
+                    recent_companion_chat = chat;
+                }
+                if let Ok(profile_opt) = mem.export_custom_trader_profile_for_sync() {
+                    custom_trader_profile_md = profile_opt.filter(|md| md.len() <= 48 * 1024);
+                }
+                if let Ok(skills) = mem.export_learned_skills_for_sync() {
+                    learned_skills = skills
+                        .into_iter()
+                        .filter(|s| s.markdown.len() <= 48 * 1024)
+                        .collect();
+                }
+            }
+        }
+
+        // Shard 1: `"workspace:ai_memory"` (`< 450 KB`)
+        let mut ai_payload = SumiWorkspacePayloadV1 {
+            agent_lessons,
+            companion_chat_sessions,
+            recent_companion_chat,
+            custom_trader_profile_md,
+            learned_skills,
+            ..SumiWorkspacePayloadV1::default()
+        };
+        let mut ai_bundle = seal_bundle_from_payload(device_id, now_ms, ai_payload.clone())?;
+        while canonical_bundle_wire_bytes(&ai_bundle)? >= DORAEMI_SHARD_SAFE_MAX_BYTES {
+            if !ai_payload.agent_lessons.is_empty() {
+                // Keep newest lessons by `resolved_date`, drop oldest
+                let oldest_idx = ai_payload
+                    .agent_lessons
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        a.resolved_date
+                            .cmp(&b.resolved_date)
+                            .then_with(|| a.lesson_id.cmp(&b.lesson_id))
+                    })
+                    .map_or(0, |(idx, _)| idx);
+                ai_payload.agent_lessons.remove(oldest_idx);
+            } else if !ai_payload.recent_companion_chat.is_empty() {
+                ai_payload.recent_companion_chat.remove(0);
+            } else if ai_payload.custom_trader_profile_md.is_some() {
+                ai_payload.custom_trader_profile_md = None;
+            } else if !ai_payload.learned_skills.is_empty() {
+                ai_payload.learned_skills.pop();
+            } else if !ai_payload.companion_chat_sessions.is_empty() {
+                ai_payload.companion_chat_sessions.pop();
+            } else {
+                break;
+            }
+            ai_bundle = seal_bundle_from_payload(device_id, now_ms, ai_payload.clone())?;
+        }
+
+        // Shard 2: `"workspace:scorecard_recent"` (`<= 240` scorecard + `<= 120` Nukida, `< 450 KB`)
+        let mut sc_payload = SumiWorkspacePayloadV1 {
+            forward_shadow_scorecard,
+            nukida_journal_audits: store.list_all_nukida_audits(NUKIDA_AUDITS_MAX_COUNT)?,
+            ..SumiWorkspacePayloadV1::default()
+        };
+        let mut sc_bundle = seal_bundle_from_payload(device_id, now_ms, sc_payload.clone())?;
+        while canonical_bundle_wire_bytes(&sc_bundle)? >= DORAEMI_SHARD_SAFE_MAX_BYTES {
+            if !sc_payload.forward_shadow_scorecard.is_empty() {
+                let drop_idx = sc_payload
+                    .forward_shadow_scorecard
+                    .iter()
+                    .position(|e| {
+                        e.status_stage.starts_with("COMPLETED")
+                            || e.status_stage.starts_with("EXPIRED")
+                    })
+                    .unwrap_or(0);
+                sc_payload.forward_shadow_scorecard.remove(drop_idx);
+            } else if !sc_payload.nukida_journal_audits.is_empty() {
+                let oldest_idx = sc_payload
+                    .nukida_journal_audits
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, r)| r.updated_at_ms)
+                    .map_or(0, |(idx, _)| idx);
+                sc_payload.nukida_journal_audits.remove(oldest_idx);
+            } else {
+                break;
+            }
+            sc_bundle = seal_bundle_from_payload(device_id, now_ms, sc_payload.clone())?;
+        }
+
+        // Shard 3: `"workspace:replay"` (`<= 20` sessions `< 250 KB` + `<= 100` Dojo static samples `< 180 KB`, `< 450 KB`)
+        let mut replay_sessions: Vec<SavedReplaySessionRecord> = store
+            .list_replay_sessions()?
+            .into_iter()
+            .filter(|r| !is_ephemeral_blind_ticker(&r.ticker))
+            .collect();
+        replay_sessions.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
+        replay_sessions.truncate(REPLAY_SESSIONS_MAX_COUNT);
+        while serde_json::to_vec(&replay_sessions)?.len() > REPLAY_SESSIONS_MAX_BYTES {
+            if let Some(heavy_old) = replay_sessions
+                .iter_mut()
+                .rev()
+                .find(|r| r.broker_snapshot_json.is_some())
+            {
+                heavy_old.broker_snapshot_json = None;
+            } else if !replay_sessions.is_empty() {
+                replay_sessions.pop();
+            } else {
+                break;
+            }
+        }
+        let mut dojo_static_samples = store.list_dojo_static_samples(DOJO_SAMPLES_MAX_COUNT)?;
+        while serde_json::to_vec(&dojo_static_samples)?.len() > DOJO_SAMPLES_MAX_BYTES
+            && !dojo_static_samples.is_empty()
+        {
+            dojo_static_samples.pop();
+        }
+        let mut rep_payload = SumiWorkspacePayloadV1 {
+            replay_sessions,
+            dojo_static_samples,
+            ..SumiWorkspacePayloadV1::default()
+        };
+        let mut rep_bundle = seal_bundle_from_payload(device_id, now_ms, rep_payload.clone())?;
+        while canonical_bundle_wire_bytes(&rep_bundle)? >= DORAEMI_SHARD_SAFE_MAX_BYTES {
+            if !rep_payload.replay_sessions.is_empty() {
+                rep_payload.replay_sessions.pop();
+            } else if !rep_payload.dojo_static_samples.is_empty() {
+                rep_payload.dojo_static_samples.pop();
+            } else {
+                break;
+            }
+            rep_bundle = seal_bundle_from_payload(device_id, now_ms, rep_payload.clone())?;
+        }
+
+        // Shard 4: `"workspace:core"` (`< 450 KB` — ALWAYS LAST!)
+        let kv_entries: Vec<KvRecord> = store
+            .list_all_kv()?
+            .into_iter()
+            .filter(|kv| !is_secret_kv_key(&kv.key) && !is_ephemeral_blind_kv_key(&kv.key))
+            .collect();
+        let mut core_payload = SumiWorkspacePayloadV1 {
+            kv_entries,
+            watchlists: store.list_watchlists()?,
+            layouts: store.list_layouts()?,
+            pane_indicators: store.list_all_pane_indicators()?,
+            indicator_templates: store.list_indicator_templates()?,
+            drawings: store
+                .list_all_drawings()?
+                .into_iter()
+                .filter(|d| !is_ephemeral_blind_ticker(&d.ticker))
+                .collect(),
+            alerts: store
+                .list_alerts()?
+                .into_iter()
+                .filter(|a| !is_ephemeral_blind_ticker(&a.ticker))
+                .collect(),
+            journal_annotations: store
+                .list_all_journal_annotations()?
+                .into_iter()
+                .filter(|j| !is_ephemeral_blind_ticker(&j.ticker))
+                .collect(),
+            saved_screens: store.list_saved_screens()?,
+            symbol_flags: store
+                .list_symbol_flags()?
+                .into_iter()
+                .filter(|f| !is_ephemeral_blind_ticker(&f.ticker))
+                .collect(),
+            companion_routine_sync,
+            tombstones: store
+                .list_tombstones()?
+                .into_iter()
+                .filter(|t| !t.entity_key.to_ascii_uppercase().contains("MÃ ẨN #"))
+                .collect(),
+            ..SumiWorkspacePayloadV1::default()
+        };
+        let mut core_bundle = seal_bundle_from_payload(device_id, now_ms, core_payload.clone())?;
+        while canonical_bundle_wire_bytes(&core_bundle)? >= DORAEMI_SHARD_SAFE_MAX_BYTES {
+            // 1. Shed heavy temporary `paper_broker:*` KV snapshots first (oldest first), NEVER dropping `workspace_settings`!
+            if let Some((drop_idx, _)) = core_payload
+                .kv_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, kv)| kv.key.starts_with("paper_broker:"))
+                .min_by_key(|(_, kv)| kv.updated_at_ms)
+            {
+                core_payload.kv_entries.remove(drop_idx);
+            } else if core_payload.tombstones.len() > 200 {
+                if let Some((drop_idx, _)) = core_payload
+                    .tombstones
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, t)| t.deleted_at_ms)
+                {
+                    core_payload.tombstones.remove(drop_idx);
+                }
+            } else if let Some((drop_idx, _)) = core_payload
+                .drawings
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, d)| d.updated_at_ms)
+            {
+                core_payload.drawings.remove(drop_idx);
+            } else {
+                break;
+            }
+            core_bundle = seal_bundle_from_payload(device_id, now_ms, core_payload.clone())?;
+        }
+
+        Ok(vec![
+            (DORAEMI_SHARD_KEY_AI_MEMORY.to_owned(), ai_bundle),
+            (DORAEMI_SHARD_KEY_SCORECARD_RECENT.to_owned(), sc_bundle),
+            (DORAEMI_SHARD_KEY_REPLAY.to_owned(), rep_bundle),
+            (DORAEMI_SHARD_KEY_CORE.to_owned(), core_bundle),
+        ])
     }
 
     /// Fail-closed SHA-256 verification (both raw JSON envelope + struct parity AND per-entry
@@ -420,9 +810,15 @@ pub struct WorkspaceMergeReport {
     #[serde(default)]
     pub merged_agent_lessons: usize,
     #[serde(default)]
+    pub merged_companion_chat_sessions: usize,
+    #[serde(default)]
     pub merged_companion_chat: usize,
     #[serde(default)]
     pub merged_learned_skills: usize,
+    #[serde(default)]
+    pub merged_dojo_samples: usize,
+    #[serde(default)]
+    pub merged_nukida_audits: usize,
     pub applied_tombstones: usize,
 }
 
@@ -1484,25 +1880,163 @@ fn bare_plan_note_symbol(raw_key: &str) -> String {
         .to_owned()
 }
 
-/// Performs per-symbol LWW + delete-tombstone merging on `workspace_settings.symbolPlanNotes`
-/// (`SymbolPlanNoteV1`) while preserving top-level `workspace_settings` LWW for layout/theme fields.
-fn merge_workspace_settings_with_plan_notes_lww(
+const PROTECTED_WORKSPACE_SETTINGS_KEYS: &[&str] =
+    &["userActualCapitalVnd", "screenerLastFilter", "rrgScope"];
+
+fn extract_workspace_settings_field_timestamps(
+    sidecar_opt: Option<&Value>,
+    settings_obj: &serde_json::Map<String, Value>,
+    row_ts: i64,
+) -> HashMap<String, i64> {
+    let mut out = HashMap::new();
+    for m in [
+        sidecar_opt.and_then(Value::as_object),
+        settings_obj
+            .get("settingsFieldUpdatedAtMs")
+            .and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for (k, v) in m {
+            if let Some(ts) = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)) {
+                let cur = out.entry(k.clone()).or_insert(0);
+                if ts > *cur {
+                    *cur = ts;
+                }
+            }
+        }
+    }
+    for (k, v) in settings_obj {
+        if matches!(
+            k.as_str(),
+            "settingsFieldUpdatedAtMs"
+                | "symbolPlanNotes"
+                | "symbolPlanNoteTombstones"
+                | "settingsVersion"
+        ) {
+            continue;
+        }
+        out.entry(k.clone()).or_insert_with(|| {
+            if v.is_null()
+                && (PROTECTED_WORKSPACE_SETTINGS_KEYS.contains(&k.as_str())
+                    || k == "preBlindDrillState")
+            {
+                0
+            } else {
+                row_ts.max(1)
+            }
+        });
+    }
+    out
+}
+
+/// Performs fine-grained per-field LWW merging on `workspace_settings` (`[P1-15]` Wave D) plus
+/// per-symbol LWW + delete-tombstone merging on `workspace_settings.symbolPlanNotes`
+/// (`SymbolPlanNoteV1`), guaranteeing that benign ticker clicks (`panes`) on one workstation
+/// NEVER wipe out or revert `userActualCapitalVnd`, `screenerLastFilter`, `rrgScope`, or tactical
+/// chart plan notes configured on a peer device.
+fn merge_workspace_settings_per_field_lww(
     local_val: &Value,
     local_ts: i64,
+    local_field_ts_opt: Option<&Value>,
     incoming_val: &Value,
     incoming_ts: i64,
-) -> (Value, i64) {
+    incoming_field_ts_opt: Option<&Value>,
+) -> (Value, Value, i64) {
     let merged_ts = incoming_ts.max(local_ts);
     let incoming_is_newer = incoming_ts >= local_ts;
-    let mut base = if incoming_is_newer {
-        incoming_val.clone()
-    } else {
-        local_val.clone()
-    };
     let (Some(local_obj), Some(incoming_obj)) = (local_val.as_object(), incoming_val.as_object())
     else {
-        return (base, merged_ts);
+        let fallback = if incoming_is_newer {
+            incoming_val.clone()
+        } else {
+            local_val.clone()
+        };
+        return (fallback, Value::Object(serde_json::Map::new()), merged_ts);
     };
+
+    let local_ft =
+        extract_workspace_settings_field_timestamps(local_field_ts_opt, local_obj, local_ts);
+    let incoming_ft = extract_workspace_settings_field_timestamps(
+        incoming_field_ts_opt,
+        incoming_obj,
+        incoming_ts,
+    );
+
+    let mut merged_obj = if incoming_is_newer {
+        incoming_obj.clone()
+    } else {
+        local_obj.clone()
+    };
+    let mut merged_ft_json = serde_json::Map::new();
+
+    let mut all_keys: std::collections::BTreeSet<String> = local_obj
+        .keys()
+        .chain(incoming_obj.keys())
+        .cloned()
+        .collect();
+    all_keys.remove("symbolPlanNotes");
+    all_keys.remove("symbolPlanNoteTombstones");
+    all_keys.remove("settingsFieldUpdatedAtMs");
+
+    for k in all_keys {
+        if k == "settingsVersion" {
+            let lv = local_obj.get(&k).and_then(Value::as_i64).unwrap_or(0);
+            let rv = incoming_obj.get(&k).and_then(Value::as_i64).unwrap_or(0);
+            if rv >= lv {
+                if let Some(v) = incoming_obj.get(&k) {
+                    merged_obj.insert(k, v.clone());
+                }
+            } else if let Some(v) = local_obj.get(&k) {
+                merged_obj.insert(k, v.clone());
+            }
+            continue;
+        }
+        let l_val = local_obj.get(&k);
+        let r_val = incoming_obj.get(&k);
+        let l_ts = local_ft.get(&k).copied().unwrap_or(0);
+        let r_ts = incoming_ft.get(&k).copied().unwrap_or(0);
+        let is_protected = PROTECTED_WORKSPACE_SETTINGS_KEYS.contains(&k.as_str());
+
+        let (win_val, win_ts) = match (l_val, r_val) {
+            (Some(lv), Some(rv)) => {
+                if r_ts > l_ts {
+                    (rv.clone(), r_ts)
+                } else if l_ts > r_ts {
+                    (lv.clone(), l_ts)
+                } else if is_protected && rv.is_null() && !lv.is_null() {
+                    (lv.clone(), l_ts.max(1))
+                } else if is_protected && lv.is_null() && !rv.is_null() {
+                    (rv.clone(), r_ts.max(1))
+                } else if incoming_is_newer {
+                    (rv.clone(), r_ts)
+                } else {
+                    (lv.clone(), l_ts)
+                }
+            }
+            (Some(lv), None) => {
+                // Incoming snapshot omitted this field (e.g. older version or partial update): preserve local!
+                (lv.clone(), l_ts)
+            }
+            (None, Some(rv)) => (rv.clone(), r_ts),
+            (None, None) => continue,
+        };
+        merged_obj.insert(k.clone(), win_val);
+        merged_ft_json.insert(k, Value::Number(win_ts.into()));
+    }
+
+    // Preserve inline `settingsFieldUpdatedAtMs` ONLY if one of the input objects already carried it
+    if local_obj.contains_key("settingsFieldUpdatedAtMs")
+        || incoming_obj.contains_key("settingsFieldUpdatedAtMs")
+    {
+        merged_obj.insert(
+            "settingsFieldUpdatedAtMs".to_owned(),
+            Value::Object(merged_ft_json.clone()),
+        );
+    } else {
+        merged_obj.remove("settingsFieldUpdatedAtMs");
+    }
 
     let mut tombstones: HashMap<String, i64> = HashMap::new();
     for obj in [local_obj, incoming_obj] {
@@ -1574,37 +2108,161 @@ fn merge_workspace_settings_with_plan_notes_lww(
         }
     }
 
-    if let Some(base_obj) = base.as_object_mut() {
-        if !best_notes.is_empty()
-            || local_obj.contains_key("symbolPlanNotes")
-            || incoming_obj.contains_key("symbolPlanNotes")
-        {
-            let mut notes_json = serde_json::Map::new();
-            let mut sorted_notes: Vec<_> = best_notes.into_values().collect();
-            sorted_notes.sort_by(|a, b| a.0.cmp(&b.0));
-            for (canon_key, note_val, _, _) in sorted_notes {
-                notes_json.insert(canon_key, note_val);
-            }
-            base_obj.insert("symbolPlanNotes".to_owned(), Value::Object(notes_json));
+    if !best_notes.is_empty()
+        || local_obj.contains_key("symbolPlanNotes")
+        || incoming_obj.contains_key("symbolPlanNotes")
+    {
+        let mut notes_json = serde_json::Map::new();
+        let mut sorted_notes: Vec<_> = best_notes.into_values().collect();
+        sorted_notes.sort_by(|a, b| a.0.cmp(&b.0));
+        for (canon_key, note_val, _, _) in sorted_notes {
+            notes_json.insert(canon_key, note_val);
         }
-        if !tombstones.is_empty()
-            || local_obj.contains_key("symbolPlanNoteTombstones")
-            || incoming_obj.contains_key("symbolPlanNoteTombstones")
+        merged_obj.insert("symbolPlanNotes".to_owned(), Value::Object(notes_json));
+    }
+    if !tombstones.is_empty()
+        || local_obj.contains_key("symbolPlanNoteTombstones")
+        || incoming_obj.contains_key("symbolPlanNoteTombstones")
+    {
+        let mut sorted_tombs: Vec<_> = tombstones.into_iter().collect();
+        sorted_tombs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        sorted_tombs.truncate(128);
+        let mut tombs_json = serde_json::Map::new();
+        for (bare, ts) in sorted_tombs {
+            tombs_json.insert(bare, Value::Number(ts.into()));
+        }
+        merged_obj.insert(
+            "symbolPlanNoteTombstones".to_owned(),
+            Value::Object(tombs_json),
+        );
+    }
+    (
+        Value::Object(merged_obj),
+        Value::Object(merged_ft_json),
+        merged_ts,
+    )
+}
+
+/// Fine-grained OR-Set / Tombstone-aware watchlist ticker merger (`[P1-15]` Wave D):
+/// Preserves the ordering & metadata (`name`, `sort_order`) of the newer `WatchlistGroup` while
+/// appending any concurrent offline symbol additions from the peer device, strictly excluding
+/// symbols deleted via `watchlist_item` tombstones or `removed_tickers` (`removedTickersMap`).
+fn merge_watchlist_groups_fine_grained(
+    local: &WatchlistGroup,
+    remote: &WatchlistGroup,
+    tomb_map: &HashMap<(String, String), i64>,
+) -> WatchlistGroup {
+    let (primary, secondary) = if remote.updated_at_ms >= local.updated_at_ms {
+        (remote, local)
+    } else {
+        (local, remote)
+    };
+
+    let mut del_map: BTreeMap<String, i64> = BTreeMap::new();
+    let prefix = format!("{}::", primary.id);
+    for ((kind, ek), &del_ts) in tomb_map {
+        if kind == "watchlist_item"
+            && let Some(raw_tk) = ek.strip_prefix(&prefix)
         {
-            let mut sorted_tombs: Vec<_> = tombstones.into_iter().collect();
-            sorted_tombs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            sorted_tombs.truncate(128);
-            let mut tombs_json = serde_json::Map::new();
-            for (bare, ts) in sorted_tombs {
-                tombs_json.insert(bare, Value::Number(ts.into()));
+            let norm = normalize_watchlist_item(raw_tk);
+            if !norm.is_empty() {
+                let entry = del_map.entry(norm).or_insert(0);
+                if del_ts > *entry {
+                    *entry = del_ts;
+                }
             }
-            base_obj.insert(
-                "symbolPlanNoteTombstones".to_owned(),
-                Value::Object(tombs_json),
-            );
         }
     }
-    (base, merged_ts)
+    for src in [&local.removed_tickers, &remote.removed_tickers] {
+        for (raw_tk, &del_ts) in src {
+            let norm = normalize_watchlist_item(raw_tk);
+            if !norm.is_empty() && del_ts > 0 {
+                let entry = del_map.entry(norm).or_insert(0);
+                if del_ts > *entry {
+                    *entry = del_ts;
+                }
+            }
+        }
+    }
+
+    let eff_added_ts = |wl: &WatchlistGroup, norm_tk: &str| -> i64 {
+        wl.item_added_at_ms
+            .get(norm_tk)
+            .copied()
+            .filter(|&t| t > 0)
+            .unwrap_or_else(|| wl.updated_at_ms.max(1))
+    };
+
+    let secondary_norm_set: std::collections::HashSet<String> = secondary
+        .tickers
+        .iter()
+        .map(|s| normalize_watchlist_item(s))
+        .collect();
+
+    let mut seen = std::collections::HashSet::new();
+    let mut merged_tickers = Vec::new();
+    let mut merged_added_at = BTreeMap::new();
+
+    for raw_tk in &primary.tickers {
+        let norm = normalize_watchlist_item(raw_tk);
+        if norm.is_empty() || is_ephemeral_blind_ticker(&norm) || seen.contains(&norm) {
+            continue;
+        }
+        let mut item_ts = eff_added_ts(primary, &norm);
+        if secondary_norm_set.contains(&norm) {
+            item_ts = item_ts.max(eff_added_ts(secondary, &norm));
+        }
+        if del_map.get(&norm).is_some_and(|&del_ts| del_ts >= item_ts) {
+            continue;
+        }
+        seen.insert(norm.clone());
+        merged_added_at.insert(norm.clone(), item_ts);
+        merged_tickers.push(norm);
+    }
+
+    for raw_tk in &secondary.tickers {
+        let norm = normalize_watchlist_item(raw_tk);
+        if norm.is_empty() || is_ephemeral_blind_ticker(&norm) || seen.contains(&norm) {
+            continue;
+        }
+        let item_ts = eff_added_ts(secondary, &norm);
+        if del_map.get(&norm).is_some_and(|&del_ts| del_ts >= item_ts) {
+            continue;
+        }
+        seen.insert(norm.clone());
+        merged_added_at.insert(norm.clone(), item_ts);
+        merged_tickers.push(norm);
+    }
+
+    // Prune deletion tombstones older than a surviving re-added ticker
+    del_map.retain(|tk, del_ts| {
+        merged_added_at
+            .get(tk)
+            .is_none_or(|&added_ts| *del_ts >= added_ts)
+    });
+
+    let primary_norm_tickers: Vec<String> = primary
+        .tickers
+        .iter()
+        .map(|s| normalize_watchlist_item(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let max_ts = local.updated_at_ms.max(remote.updated_at_ms);
+    let merged_updated_at_ms = if merged_tickers != primary_norm_tickers {
+        max_ts.saturating_add(1)
+    } else {
+        max_ts
+    };
+
+    WatchlistGroup {
+        id: primary.id.clone(),
+        name: primary.name.clone(),
+        tickers: merged_tickers,
+        sort_order: primary.sort_order,
+        updated_at_ms: merged_updated_at_ms,
+        item_added_at_ms: merged_added_at,
+        removed_tickers: del_map,
+    }
 }
 
 /// Merges an incoming verified `SumiWorkspaceBundleV1` into `workspace` using per-record
@@ -1614,48 +2272,81 @@ pub fn merge_bundle_into_store(
     bundle: &SumiWorkspaceBundleV1,
     data_dir: &Path,
 ) -> DesktopResult<WorkspaceMergeReport> {
-    bundle.verify_integrity()?;
+    merge_shards_into_store(workspace, std::slice::from_ref(bundle), data_dir)
+}
+
+/// Merges 1..=N verified `SumiWorkspaceBundleV1` shards sequentially (`revision_seq ASC`),
+/// capturing a single rotating `pre_sync` backup up-front and uniting tombstones across all shards
+/// so multi-shard Doraemi cloud pulls (`[P0-10b]`) are atomic, fast, and resurrection-proof.
+pub fn merge_shards_into_store(
+    workspace: &WorkspaceStore,
+    shards: &[SumiWorkspaceBundleV1],
+    data_dir: &Path,
+) -> DesktopResult<WorkspaceMergeReport> {
+    if shards.is_empty() {
+        return Ok(WorkspaceMergeReport::default());
+    }
+    for shard in shards {
+        shard.verify_integrity()?;
+    }
     let backup_path = create_rotating_pre_sync_backup(workspace, data_dir)?;
+    let last_shard = shards.last().unwrap();
 
     let mut report = WorkspaceMergeReport {
-        bundle_sha256: bundle.payload_sha256.clone(),
-        source_device_id: bundle.device_id.clone(),
+        bundle_sha256: last_shard.payload_sha256.clone(),
+        source_device_id: last_shard.device_id.clone(),
         backup_path: backup_path.map(|p| p.display().to_string()),
         ..WorkspaceMergeReport::default()
     };
 
-    // 1. Merge tombstones first (taking max deleted_at_ms per entity)
+    // 1. Collect & persist the union of tombstones across ALL shards + local DB up-front
     let mut tomb_map: HashMap<(String, String), i64> = HashMap::new();
     for t in workspace.list_tombstones()? {
         tomb_map.insert((t.entity_kind, t.entity_key), t.deleted_at_ms);
     }
-    for t in &bundle.payload.tombstones {
-        workspace.upsert_tombstone(t)?;
-        let entry = tomb_map
-            .entry((t.entity_kind.clone(), t.entity_key.clone()))
-            .or_insert(0);
-        if t.deleted_at_ms > *entry {
-            *entry = t.deleted_at_ms;
+    for shard in shards {
+        for t in &shard.payload.tombstones {
+            workspace.upsert_tombstone(t)?;
+            let entry = tomb_map
+                .entry((t.entity_kind.clone(), t.entity_key.clone()))
+                .or_insert(0);
+            if t.deleted_at_ms > *entry {
+                *entry = t.deleted_at_ms;
+            }
+        }
+        for wl in &shard.payload.watchlists {
+            for (tk, &del_ts) in &wl.removed_tickers {
+                let norm = normalize_watchlist_item(tk);
+                if !norm.is_empty() && del_ts > 0 && !is_ephemeral_blind_ticker(&norm) {
+                    let t_rec = SyncTombstoneRecord {
+                        entity_kind: "watchlist_item".to_owned(),
+                        entity_key: format!("{}::{norm}", wl.id),
+                        deleted_at_ms: del_ts,
+                    };
+                    workspace.upsert_tombstone(&t_rec)?;
+                    let entry = tomb_map
+                        .entry((t_rec.entity_kind, t_rec.entity_key))
+                        .or_insert(0);
+                    if del_ts > *entry {
+                        *entry = del_ts;
+                    }
+                }
+            }
         }
     }
-
-    let is_tombstoned = |kind: &str, key: &str, record_ts: i64| -> bool {
-        tomb_map
-            .get(&(kind.to_owned(), key.to_owned()))
-            .is_some_and(|&del_ts| del_ts >= record_ts)
-    };
 
     // Apply incoming tombstones to delete stale local records cleanly WITHOUT re-stamping
     // `sync_tombstones.deleted_at_ms = now_ms` (`M-02`), so `Delete -> Recreate` sequences
     // on the same key preserve their original tombstone timestamp and never clobber newer recreations.
     for ((kind, key), del_ts) in &tomb_map {
         if kind == "watchlist" {
-            let recreated_newer_in_bundle = bundle
-                .payload
-                .watchlists
-                .iter()
-                .any(|w| w.id == *key && w.updated_at_ms > *del_ts);
-            if recreated_newer_in_bundle {
+            let recreated_newer_in_shards = shards.iter().any(|b| {
+                b.payload
+                    .watchlists
+                    .iter()
+                    .any(|w| w.id == *key && w.updated_at_ms > *del_ts)
+            });
+            if recreated_newer_in_shards {
                 continue;
             }
         }
@@ -1665,201 +2356,350 @@ pub fn merge_bundle_into_store(
         }
     }
 
-    // 2. Merge KV entries (excluding secrets), applying per-symbol LWW + delete tombstones on
-    // `workspace_settings.symbolPlanNotes` so benign ticker clicks (`kv_store.updated_at_ms`) on
-    // one workstation never drop or overwrite tactical chart plan notes authored on a peer device.
-    let mut local_ws_settings_entry = workspace
-        .list_all_kv()?
-        .into_iter()
-        .find(|r| r.key == "workspace_settings");
-    for kv in &bundle.payload.kv_entries {
-        if is_secret_kv_key(&kv.key) {
-            continue;
-        }
-        if kv.key == "workspace_settings"
-            && let Some(ref local_rec) = local_ws_settings_entry
-        {
-            let (merged_val, merged_ts) = merge_workspace_settings_with_plan_notes_lww(
-                &local_rec.value,
-                local_rec.updated_at_ms,
-                &kv.value,
-                kv.updated_at_ms,
-            );
-            workspace.set_kv_with_ts(&kv.key, &merged_val, merged_ts)?;
-            local_ws_settings_entry = Some(crate::workspace_db::KvRecord {
-                key: kv.key.clone(),
-                value: merged_val,
-                updated_at_ms: merged_ts,
-            });
+    let is_tombstoned = |kind: &str, key: &str, record_ts: i64| -> bool {
+        tomb_map
+            .get(&(kind.to_owned(), key.to_owned()))
+            .is_some_and(|&del_ts| del_ts >= record_ts)
+    };
+
+    for bundle in shards {
+        // 2. Merge KV entries (excluding secrets & ephemeral blind keys), applying fine-grained
+        // per-field LWW + `symbolPlanNotes` LWW on `workspace_settings` (`[P1-15]`).
+        let all_local_kv = workspace.list_all_kv()?;
+        let mut local_ws_settings_entry = all_local_kv
+            .iter()
+            .find(|r| r.key == "workspace_settings")
+            .cloned();
+        let mut local_ws_field_ts_entry = all_local_kv
+            .iter()
+            .find(|r| r.key == WORKSPACE_SETTINGS_FIELD_TS_KV_KEY)
+            .cloned();
+        let incoming_ws_field_ts_val = bundle
+            .payload
+            .kv_entries
+            .iter()
+            .find(|r| r.key == WORKSPACE_SETTINGS_FIELD_TS_KV_KEY)
+            .map(|r| r.value.clone());
+
+        for kv in &bundle.payload.kv_entries {
+            if is_secret_kv_key(&kv.key) || is_ephemeral_blind_kv_key(&kv.key) {
+                continue;
+            }
+            if kv.key == WORKSPACE_SETTINGS_FIELD_TS_KV_KEY {
+                // Handled atomically alongside `"workspace_settings"` (or merged by max per key if standalone)
+                if bundle
+                    .payload
+                    .kv_entries
+                    .iter()
+                    .any(|r| r.key == "workspace_settings")
+                {
+                    continue;
+                }
+                if let (Some(local_ft), Some(inc_ft_obj)) = (
+                    local_ws_field_ts_entry
+                        .as_ref()
+                        .and_then(|r| r.value.as_object()),
+                    kv.value.as_object(),
+                ) {
+                    let mut merged_ft = local_ft.clone();
+                    for (fk, fv) in inc_ft_obj {
+                        if let Some(ts) = fv.as_i64() {
+                            let cur = merged_ft.get(fk).and_then(Value::as_i64).unwrap_or(0);
+                            if ts > cur {
+                                merged_ft.insert(fk.clone(), Value::Number(ts.into()));
+                            }
+                        }
+                    }
+                    let next_ts = local_ws_field_ts_entry
+                        .as_ref()
+                        .map_or(kv.updated_at_ms, |r| r.updated_at_ms.max(kv.updated_at_ms));
+                    let next_val = Value::Object(merged_ft);
+                    workspace.set_kv_with_ts(&kv.key, &next_val, next_ts)?;
+                    local_ws_field_ts_entry = Some(KvRecord {
+                        key: kv.key.clone(),
+                        value: next_val,
+                        updated_at_ms: next_ts,
+                    });
+                } else {
+                    workspace.set_kv_with_ts(&kv.key, &kv.value, kv.updated_at_ms)?;
+                    local_ws_field_ts_entry = Some(kv.clone());
+                }
+                continue;
+            }
+            if kv.key == "workspace_settings" {
+                if let Some(ref local_rec) = local_ws_settings_entry {
+                    let (merged_val, merged_ft_val, merged_ts) =
+                        merge_workspace_settings_per_field_lww(
+                            &local_rec.value,
+                            local_rec.updated_at_ms,
+                            local_ws_field_ts_entry.as_ref().map(|r| &r.value),
+                            &kv.value,
+                            kv.updated_at_ms,
+                            incoming_ws_field_ts_val.as_ref(),
+                        );
+                    workspace.set_kv_with_ts(&kv.key, &merged_val, merged_ts)?;
+                    workspace.set_kv_with_ts(
+                        WORKSPACE_SETTINGS_FIELD_TS_KV_KEY,
+                        &merged_ft_val,
+                        merged_ts,
+                    )?;
+                    local_ws_settings_entry = Some(KvRecord {
+                        key: kv.key.clone(),
+                        value: merged_val,
+                        updated_at_ms: merged_ts,
+                    });
+                    local_ws_field_ts_entry = Some(KvRecord {
+                        key: WORKSPACE_SETTINGS_FIELD_TS_KV_KEY.to_owned(),
+                        value: merged_ft_val,
+                        updated_at_ms: merged_ts,
+                    });
+                } else {
+                    workspace.set_kv_with_ts(&kv.key, &kv.value, kv.updated_at_ms)?;
+                    if let Some(ref inc_ft) = incoming_ws_field_ts_val {
+                        workspace.set_kv_with_ts(
+                            WORKSPACE_SETTINGS_FIELD_TS_KV_KEY,
+                            inc_ft,
+                            kv.updated_at_ms,
+                        )?;
+                    } else if let Some(obj) = kv.value.as_object() {
+                        let derived = extract_workspace_settings_field_timestamps(
+                            None,
+                            obj,
+                            kv.updated_at_ms,
+                        );
+                        let mut ft_map = serde_json::Map::new();
+                        for (fk, fts) in derived {
+                            ft_map.insert(fk, Value::Number(fts.into()));
+                        }
+                        workspace.set_kv_with_ts(
+                            WORKSPACE_SETTINGS_FIELD_TS_KV_KEY,
+                            &Value::Object(ft_map),
+                            kv.updated_at_ms,
+                        )?;
+                    }
+                    local_ws_settings_entry = Some(kv.clone());
+                }
+                report.merged_kv += 1;
+                continue;
+            }
+            workspace.set_kv_with_ts(&kv.key, &kv.value, kv.updated_at_ms)?;
             report.merged_kv += 1;
-            continue;
         }
-        workspace.set_kv_with_ts(&kv.key, &kv.value, kv.updated_at_ms)?;
-        report.merged_kv += 1;
-    }
 
-    // 3. Merge Watchlists (strict per-watchlist LWW using `wl.updated_at_ms`, NEVER `bundle.exported_at_ms`!)
-    let existing_watchlists: HashMap<String, i64> = workspace
-        .list_watchlists()?
-        .into_iter()
-        .map(|w| (w.id, w.updated_at_ms))
-        .collect();
-    for wl in &bundle.payload.watchlists {
-        if is_tombstoned("watchlist", &wl.id, wl.updated_at_ms) {
-            continue;
+        // 3. Merge Watchlists (fine-grained per-ticker union + tombstones `[P1-15]`)
+        let mut existing_watchlists: HashMap<String, WatchlistGroup> = workspace
+            .list_watchlists()?
+            .into_iter()
+            .map(|w| (w.id.clone(), w))
+            .collect();
+        for wl in &bundle.payload.watchlists {
+            if is_tombstoned("watchlist", &wl.id, wl.updated_at_ms) {
+                continue;
+            }
+            if let Some(local_wl) = existing_watchlists.get(&wl.id) {
+                let merged_wl = merge_watchlist_groups_fine_grained(local_wl, wl, &tomb_map);
+                let changed = merged_wl.tickers != local_wl.tickers
+                    || merged_wl.name != local_wl.name
+                    || merged_wl.sort_order != local_wl.sort_order
+                    || merged_wl.updated_at_ms > local_wl.updated_at_ms;
+                if changed {
+                    workspace.upsert_watchlist_merged(&merged_wl)?;
+                    existing_watchlists.insert(wl.id.clone(), merged_wl);
+                    report.merged_watchlists += 1;
+                }
+            } else if workspace.upsert_watchlist_full(wl, wl.updated_at_ms)? {
+                existing_watchlists.insert(wl.id.clone(), wl.clone());
+                report.merged_watchlists += 1;
+            }
         }
-        let local_ts = existing_watchlists.get(&wl.id).copied();
-        if local_ts.is_none_or(|lt| wl.updated_at_ms >= lt)
-            && workspace.upsert_watchlist_full(wl, wl.updated_at_ms)?
+
+        // 4. Merge Layouts
+        for lay in &bundle.payload.layouts {
+            if is_tombstoned("layout", &lay.id, lay.updated_at_ms) {
+                continue;
+            }
+            workspace.save_layout_with_ts(lay)?;
+            report.merged_layouts += 1;
+        }
+
+        // 5. Merge Pane Indicators
+        for pi in &bundle.payload.pane_indicators {
+            workspace.save_pane_indicators_with_ts(
+                &pi.slot_id,
+                &pi.indicators,
+                pi.updated_at_ms,
+            )?;
+            report.merged_pane_indicators += 1;
+        }
+
+        // 6. Merge Indicator Templates
+        for tpl in &bundle.payload.indicator_templates {
+            if is_tombstoned("indicator_template", &tpl.id, tpl.updated_at_ms) {
+                continue;
+            }
+            workspace.save_indicator_template_with_ts(tpl)?;
+            report.merged_templates += 1;
+        }
+
+        // 7. Merge Drawings (LWW per `(ticker, id)`, excluding ephemeral blind tickers)
+        let existing_drawings: HashMap<(String, String), i64> = workspace
+            .list_all_drawings()?
+            .into_iter()
+            .map(|d| ((d.ticker, d.id), d.updated_at_ms))
+            .collect();
+        for d in &bundle.payload.drawings {
+            if is_ephemeral_blind_ticker(&d.ticker) {
+                continue;
+            }
+            let t_key = format!("{}::{}", d.ticker.trim().to_ascii_uppercase(), d.id);
+            if is_tombstoned("drawing", &t_key, d.updated_at_ms) {
+                continue;
+            }
+            let local_ts = existing_drawings
+                .get(&(d.ticker.trim().to_ascii_uppercase(), d.id.clone()))
+                .copied()
+                .unwrap_or(i64::MIN);
+            if d.updated_at_ms >= local_ts {
+                workspace.upsert_drawing(d.clone())?;
+                report.merged_drawings += 1;
+            }
+        }
+
+        // 8. Merge Alerts (STRICT `>` LWW on `effective_updated_at_ms()` so unedited peer snapshots
+        //    `T1 == T1` NEVER overwrite local alert edits `[P0-10a]`!)
+        let mut existing_alerts: HashMap<String, i64> = workspace
+            .list_alerts()?
+            .into_iter()
+            .map(|a| (a.id.clone(), a.effective_updated_at_ms()))
+            .collect();
+        for a in &bundle.payload.alerts {
+            if is_ephemeral_blind_ticker(&a.ticker) {
+                continue;
+            }
+            let remote_ts = a.effective_updated_at_ms();
+            if is_tombstoned("alert", &a.id, remote_ts) {
+                continue;
+            }
+            let should_apply = match existing_alerts.get(&a.id) {
+                None => true,
+                Some(&local_ts) => remote_ts > local_ts,
+            };
+            if should_apply && workspace.upsert_alert_from_sync(a)? {
+                existing_alerts.insert(a.id.clone(), remote_ts);
+                report.merged_alerts += 1;
+            }
+        }
+
+        // 9. Merge Journal Annotations & Nukida Journal Audits (`[P1-15]`)
+        for j in &bundle.payload.journal_annotations {
+            if is_ephemeral_blind_ticker(&j.ticker) {
+                continue;
+            }
+            workspace.upsert_journal_annotation_with_ts(j)?;
+            report.merged_journal += 1;
+        }
+        for nk in &bundle.payload.nukida_journal_audits {
+            if workspace.upsert_nukida_audit_with_ts(nk)? {
+                report.merged_nukida_audits += 1;
+            }
+        }
+
+        // 10. Merge Replay Sessions & Dojo Static Samples (`[P1-15]`)
+        for r in &bundle.payload.replay_sessions {
+            if is_ephemeral_blind_ticker(&r.ticker)
+                || is_tombstoned("replay_session", &r.id, r.updated_at_ms)
+            {
+                continue;
+            }
+            workspace.save_replay_session_with_ts(r)?;
+            report.merged_replay_sessions += 1;
+        }
+        for smp in &bundle.payload.dojo_static_samples {
+            if is_tombstoned("dojo_static_sample", &smp.id, smp.created_at_ms) {
+                continue;
+            }
+            if workspace.upsert_dojo_static_sample_from_sync(smp)? {
+                report.merged_dojo_samples += 1;
+            }
+        }
+
+        // 11. Merge Saved Screener Presets (Wave 4)
+        for sc in &bundle.payload.saved_screens {
+            if is_tombstoned("saved_screen", &sc.id, sc.updated_at_ms) {
+                continue;
+            }
+            workspace.save_screen_with_ts(sc)?;
+            report.merged_saved_screens += 1;
+        }
+
+        // 12. Merge Symbol Color Flags (Wave 5)
+        for fl in &bundle.payload.symbol_flags {
+            if is_ephemeral_blind_ticker(&fl.ticker)
+                || is_tombstoned("symbol_flag", &fl.ticker, fl.updated_at_ms)
+            {
+                continue;
+            }
+            workspace.set_symbol_flag_with_ts(fl)?;
+            report.merged_symbol_flags += 1;
+        }
+
+        // 13. Merge Immutable SHA-256 Forward Shadow Scorecard (`Chặng 4B`, 60-Session Burn-In Ledger)
+        if !bundle.payload.forward_shadow_scorecard.is_empty() {
+            let brain_dir = default_agent_brain_dir(Some(data_dir));
+            let mem = SumiAgentMemoryStore::open(&brain_dir, None)
+                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            report.merged_forward_scorecard += mem
+                .merge_forward_shadow_entries_immutable(&bundle.payload.forward_shadow_scorecard)
+                .map_err(|e| DesktopError::Validation(e.to_string()))?;
+        }
+
+        // 14. Merge Lightweight Companion Routine Sync (`Sumi v3.4.0` Wave 3 — 0 raw broker transactions)
+        if let Some(routine_sync) = &bundle.payload.companion_routine_sync {
+            let brain_dir = default_agent_brain_dir(Some(data_dir));
+            let mem = SumiAgentMemoryStore::open(&brain_dir, None)
+                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            report.merged_companion_routine += mem
+                .merge_companion_routine_sync_payload(routine_sync)
+                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        }
+
+        // 15. Merge `Sumi v4.4 / v4.6` Additive Agent Memory Sync (`Mac <-> Windows PC`: lessons, chat messages, renamed session titles `[✎]`, profile, learned skills)
+        if !bundle.payload.agent_lessons.is_empty()
+            || !bundle.payload.companion_chat_sessions.is_empty()
+            || !bundle.payload.recent_companion_chat.is_empty()
+            || bundle.payload.custom_trader_profile_md.is_some()
+            || !bundle.payload.learned_skills.is_empty()
         {
-            report.merged_watchlists += 1;
-        }
-    }
-
-    // 4. Merge Layouts
-    for lay in &bundle.payload.layouts {
-        if is_tombstoned("layout", &lay.id, lay.updated_at_ms) {
-            continue;
-        }
-        workspace.save_layout_with_ts(lay)?;
-        report.merged_layouts += 1;
-    }
-
-    // 5. Merge Pane Indicators
-    for pi in &bundle.payload.pane_indicators {
-        workspace.save_pane_indicators_with_ts(&pi.slot_id, &pi.indicators, pi.updated_at_ms)?;
-        report.merged_pane_indicators += 1;
-    }
-
-    // 6. Merge Indicator Templates
-    for tpl in &bundle.payload.indicator_templates {
-        if is_tombstoned("indicator_template", &tpl.id, tpl.updated_at_ms) {
-            continue;
-        }
-        workspace.save_indicator_template_with_ts(tpl)?;
-        report.merged_templates += 1;
-    }
-
-    // 7. Merge Drawings (LWW per `(ticker, id)`)
-    let existing_drawings: HashMap<(String, String), i64> = workspace
-        .list_all_drawings()?
-        .into_iter()
-        .map(|d| ((d.ticker, d.id), d.updated_at_ms))
-        .collect();
-    for d in &bundle.payload.drawings {
-        let t_key = format!("{}::{}", d.ticker.trim().to_ascii_uppercase(), d.id);
-        if is_tombstoned("drawing", &t_key, d.updated_at_ms) {
-            continue;
-        }
-        let local_ts = existing_drawings
-            .get(&(d.ticker.trim().to_ascii_uppercase(), d.id.clone()))
-            .copied()
-            .unwrap_or(i64::MIN);
-        if d.updated_at_ms >= local_ts {
-            workspace.upsert_drawing(d.clone())?;
-            report.merged_drawings += 1;
-        }
-    }
-
-    // 8. Merge Alerts
-    let existing_alerts: HashMap<String, i64> = workspace
-        .list_alerts()?
-        .into_iter()
-        .map(|a| (a.id, a.triggered_at_ms.unwrap_or(a.created_at_ms)))
-        .collect();
-    for a in &bundle.payload.alerts {
-        let a_ts = a.triggered_at_ms.unwrap_or(a.created_at_ms);
-        if is_tombstoned("alert", &a.id, a_ts) {
-            continue;
-        }
-        let local_ts = existing_alerts.get(&a.id).copied().unwrap_or(i64::MIN);
-        if a_ts >= local_ts {
-            workspace.upsert_alert(a)?;
-            report.merged_alerts += 1;
-        }
-    }
-
-    // 9. Merge Journal Annotations
-    for j in &bundle.payload.journal_annotations {
-        workspace.upsert_journal_annotation_with_ts(j)?;
-        report.merged_journal += 1;
-    }
-
-    // 10. Merge Replay Sessions
-    for r in &bundle.payload.replay_sessions {
-        if is_tombstoned("replay_session", &r.id, r.updated_at_ms) {
-            continue;
-        }
-        workspace.save_replay_session_with_ts(r)?;
-        report.merged_replay_sessions += 1;
-    }
-
-    // 11. Merge Saved Screener Presets (Wave 4)
-    for sc in &bundle.payload.saved_screens {
-        if is_tombstoned("saved_screen", &sc.id, sc.updated_at_ms) {
-            continue;
-        }
-        workspace.save_screen_with_ts(sc)?;
-        report.merged_saved_screens += 1;
-    }
-
-    // 12. Merge Symbol Color Flags (Wave 5)
-    for fl in &bundle.payload.symbol_flags {
-        if is_tombstoned("symbol_flag", &fl.ticker, fl.updated_at_ms) {
-            continue;
-        }
-        workspace.set_symbol_flag_with_ts(fl)?;
-        report.merged_symbol_flags += 1;
-    }
-
-    // 13. Merge Immutable SHA-256 Forward Shadow Scorecard (`Chặng 4B`, 60-Session Burn-In Ledger)
-    if !bundle.payload.forward_shadow_scorecard.is_empty() {
-        let brain_dir = default_agent_brain_dir(Some(data_dir));
-        let mem = SumiAgentMemoryStore::open(&brain_dir, None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        report.merged_forward_scorecard = mem
-            .merge_forward_shadow_entries_immutable(&bundle.payload.forward_shadow_scorecard)
-            .map_err(|e| DesktopError::Validation(e.to_string()))?;
-    }
-
-    // 14. Merge Lightweight Companion Routine Sync (`Sumi v3.4.0` Wave 3 — 0 raw broker transactions)
-    if let Some(routine_sync) = &bundle.payload.companion_routine_sync {
-        let brain_dir = default_agent_brain_dir(Some(data_dir));
-        let mem = SumiAgentMemoryStore::open(&brain_dir, None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        report.merged_companion_routine = mem
-            .merge_companion_routine_sync_payload(routine_sync)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-    }
-
-    // 15. Merge `Sumi v4.4` Additive Agent Memory Sync (`Mac <-> Windows PC`: lessons, recent chat, profile, learned skills)
-    if !bundle.payload.agent_lessons.is_empty()
-        || !bundle.payload.recent_companion_chat.is_empty()
-        || bundle.payload.custom_trader_profile_md.is_some()
-        || !bundle.payload.learned_skills.is_empty()
-    {
-        let brain_dir = default_agent_brain_dir(Some(data_dir));
-        let mem = SumiAgentMemoryStore::open(&brain_dir, None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        if !bundle.payload.agent_lessons.is_empty() {
-            report.merged_agent_lessons = mem
-                .merge_agent_lessons_for_sync(&bundle.payload.agent_lessons)
+            let brain_dir = default_agent_brain_dir(Some(data_dir));
+            let mem = SumiAgentMemoryStore::open(&brain_dir, None)
                 .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            if !bundle.payload.agent_lessons.is_empty() {
+                report.merged_agent_lessons += mem
+                    .merge_agent_lessons_for_sync(&bundle.payload.agent_lessons)
+                    .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            }
+            if !bundle.payload.recent_companion_chat.is_empty() {
+                report.merged_companion_chat += mem
+                    .merge_recent_companion_chat_for_sync(&bundle.payload.recent_companion_chat)
+                    .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            }
+            // Merge `companion_chat_sessions` AFTER `recent_companion_chat` so explicit `[✎]` renamed
+            // titles (`updated_at_ms > message_ts`) always override auto-derived first-prompt titles!
+            if !bundle.payload.companion_chat_sessions.is_empty() {
+                report.merged_companion_chat_sessions += mem
+                    .merge_companion_chat_sessions_for_sync(&bundle.payload.companion_chat_sessions)
+                    .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            }
+            if let Some(ref custom_md) = bundle.payload.custom_trader_profile_md {
+                let _ = mem.merge_custom_trader_profile_for_sync(custom_md);
+            }
+            if !bundle.payload.learned_skills.is_empty() {
+                report.merged_learned_skills += mem
+                    .merge_learned_skills_for_sync(&bundle.payload.learned_skills)
+                    .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            }
+            mem.checkpoint_wal_passive();
         }
-        if !bundle.payload.recent_companion_chat.is_empty() {
-            report.merged_companion_chat = mem
-                .merge_recent_companion_chat_for_sync(&bundle.payload.recent_companion_chat)
-                .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        }
-        if let Some(ref custom_md) = bundle.payload.custom_trader_profile_md {
-            let _ = mem.merge_custom_trader_profile_for_sync(custom_md);
-        }
-        if !bundle.payload.learned_skills.is_empty() {
-            report.merged_learned_skills = mem
-                .merge_learned_skills_for_sync(&bundle.payload.learned_skills)
-                .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        }
-        mem.checkpoint_wal_passive();
     }
 
     workspace.checkpoint_wal_passive();
@@ -2962,29 +3802,43 @@ impl DoraemiSyncTransport {
         Ok(h)
     }
 
-    /// Probes `GET /sync/v1/status` on Doraemi to inspect remote head revision.
-    pub async fn probe_status(&self) -> DesktopResult<Value> {
+    /// Probes `GET /sync/v1/status` on Doraemi (`< 1 KB`) returning status code on HTTP failure.
+    async fn probe_status_raw(&self) -> Result<Value, (Option<StatusCode>, DesktopError)> {
         let url = format!("{}/sync/v1/status", self.base_url);
+        let headers = self.auth_headers().map_err(|e| (None, e))?;
         let resp = self
             .http
             .get(&url)
-            .headers(self.auth_headers()?)
+            .headers(headers)
             .send()
             .await
-            .map_err(|e| DesktopError::Internal(format!("doraemi_sync_status_error: {e}")))?;
+            .map_err(|e| {
+                (
+                    None,
+                    DesktopError::Internal(format!("doraemi_sync_status_error: {e}")),
+                )
+            })?;
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            .map_err(|e| (Some(status), DesktopError::Internal(e.to_string())))?;
         if !status.is_success() {
-            return Err(DesktopError::Internal(format!(
-                "Doraemi /sync/v1/status HTTP {}: {}",
-                status.as_u16(),
-                text.chars().take(200).collect::<String>()
-            )));
+            return Err((
+                Some(status),
+                DesktopError::Internal(format!(
+                    "Doraemi /sync/v1/status HTTP {}: {}",
+                    status.as_u16(),
+                    text.chars().take(200).collect::<String>()
+                )),
+            ));
         }
-        Ok(serde_json::from_str(&text)?)
+        serde_json::from_str(&text).map_err(|e| (Some(status), DesktopError::from(e)))
+    }
+
+    /// Probes `GET /sync/v1/status` on Doraemi to inspect remote head revision.
+    pub async fn probe_status(&self) -> DesktopResult<Value> {
+        self.probe_status_raw().await.map_err(|(_, e)| e)
     }
 
     async fn push_items_raw(
@@ -3075,7 +3929,7 @@ impl DoraemiSyncTransport {
         &self,
         since_seq: i64,
     ) -> Result<Value, (Option<StatusCode>, DesktopError)> {
-        self.pull_by_entity_kind_raw(since_seq, 20, DORAEMI_SUMI_WORKSPACE_ENTITY_KIND)
+        self.pull_by_entity_kind_raw(since_seq, 100, DORAEMI_SUMI_WORKSPACE_ENTITY_KIND)
             .await
     }
 
@@ -3084,6 +3938,14 @@ impl DoraemiSyncTransport {
         since_seq: i64,
     ) -> Result<Value, (Option<StatusCode>, DesktopError)> {
         self.pull_by_entity_kind_raw(since_seq, 30, DORAEMI_WEEKLY_SCENARIO_PLAN_ENTITY_KIND)
+            .await
+    }
+
+    async fn pull_kt01_verdicts_raw(
+        &self,
+        since_seq: i64,
+    ) -> Result<Value, (Option<StatusCode>, DesktopError)> {
+        self.pull_by_entity_kind_raw(since_seq, 50, DORAEMI_SUMI_KT01_VERDICT_ENTITY_KIND)
             .await
     }
 
@@ -3254,29 +4116,137 @@ fn collect_recent_kt01_verdict_sync_items(data_dir: &Path, limit: usize) -> Vec<
     out
 }
 
-fn extract_latest_verified_remote_bundle(
-    pull_resp: &Value,
-) -> DesktopResult<Option<SumiWorkspaceBundleV1>> {
-    let items = pull_resp
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut latest_bundle: Option<SumiWorkspaceBundleV1> = None;
-    let mut latest_seq = -1_i64;
-    for item in &items {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoraemiRemoteSyncCheckDto {
+    pub configured: bool,
+    pub ready_for_cloud_sync: bool,
+    pub remote_head_revision_seq: i64,
+    pub local_last_revision_seq: i64,
+    pub needs_pull: bool,
+    pub checked_at_ms: i64,
+}
+
+/// Global single-flight mutex serializing `doraemi_cloud_push_workspace_and_verdicts` and
+/// `doraemi_cloud_pull_workspace` so background `2.5s` auto-push, startup `+600ms` auto-pull,
+/// and manual button clicks never collide (`[UX-01]` Wave D).
+pub fn doraemi_cloud_op_mutex() -> &'static tokio::sync::Mutex<()> {
+    static CLOUD_OP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    CLOUD_OP_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Lightweight `< 1 KB` check against `GET /sync/v1/status` (`5s` timeout, automatic `401` token
+/// refresh, graceful fast-path when Doraemi is unconfigured) for `0-Click` launch & polling (`[UX-01]`).
+pub async fn doraemi_check_remote_sync_status(
+    config_dir: &Path,
+    explicit_cred_paths: Option<(&Path, &Path)>,
+) -> DesktopResult<DoraemiRemoteSyncCheckDto> {
+    let cfg = load_sync_config(config_dir);
+    let local_last_revision_seq = cfg.last_pulled_revision_seq;
+    let now_ms = Utc::now().timestamp_millis();
+
+    let (def_sumi, def_yumeko) = default_credential_paths();
+    let (sumi_p, yumeko_p) = explicit_cred_paths.unwrap_or((&def_sumi, &def_yumeko));
+    if resolve_doraemi_session_with_paths(sumi_p, yumeko_p).is_none() {
+        return Ok(DoraemiRemoteSyncCheckDto {
+            configured: false,
+            ready_for_cloud_sync: false,
+            remote_head_revision_seq: 0,
+            local_last_revision_seq,
+            needs_pull: false,
+            checked_at_ms: now_ms,
+        });
+    }
+
+    let mut session = ensure_fresh_doraemi_session(explicit_cred_paths, false).await?;
+    let transport = DoraemiSyncTransport::new(
+        &session.creds.base_url,
+        &session.creds.access_token,
+        Duration::from_secs(5),
+    )?;
+    let status_json = match transport.probe_status_raw().await {
+        Ok(v) => v,
+        Err((Some(StatusCode::UNAUTHORIZED), _))
+            if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
+        {
+            let failed_at = session.creds.access_token.clone();
+            session = ensure_fresh_doraemi_session_with_failed_token(
+                explicit_cred_paths,
+                true,
+                Some(&failed_at),
+            )
+            .await?;
+            let retry_tp = DoraemiSyncTransport::new(
+                &session.creds.base_url,
+                &session.creds.access_token,
+                Duration::from_secs(5),
+            )?;
+            retry_tp.probe_status_raw().await.map_err(|(_, e)| e)?
+        }
+        Err((_, e)) => return Err(e),
+    };
+    let remote_head_revision_seq = status_json
+        .get("head_revision_seq")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let needs_pull = remote_head_revision_seq > local_last_revision_seq;
+    Ok(DoraemiRemoteSyncCheckDto {
+        configured: true,
+        ready_for_cloud_sync: true,
+        remote_head_revision_seq,
+        local_last_revision_seq,
+        needs_pull,
+        checked_at_ms: Utc::now().timestamp_millis(),
+    })
+}
+
+fn shard_key_sort_rank(entity_key: &str) -> u8 {
+    match entity_key {
+        DORAEMI_SHARD_KEY_LEGACY_DEFAULT => 0,
+        DORAEMI_SHARD_KEY_AI_MEMORY => 1,
+        DORAEMI_SHARD_KEY_SCORECARD_RECENT => 2,
+        DORAEMI_SHARD_KEY_REPLAY => 3,
+        DORAEMI_SHARD_KEY_CORE => 5,
+        _ => 4,
+    }
+}
+
+/// Groups all `entity_kind == "sumi_workspace_bundle"` items by `entity_key`, selects the latest
+/// `revision_seq` per `entity_key` (`workspace:default` legacy + `workspace:ai_memory` +
+/// `workspace:scorecard_recent` + `workspace:replay` + `workspace:core`), verifies outer + inner
+/// `SHA-256` on every shard, and sorts ascending by `revision_seq` so newer 4-shard revisions
+/// always merge cleanly AFTER any legacy `workspace:default` revision (`[P0-10b]`).
+fn extract_ordered_verified_remote_shards(
+    items: &[Value],
+) -> DesktopResult<Vec<(String, i64, SumiWorkspaceBundleV1)>> {
+    let mut latest_by_key: HashMap<String, (i64, &Value)> = HashMap::new();
+    for item in items {
         if item.get("entity_kind").and_then(Value::as_str)
             != Some(DORAEMI_SUMI_WORKSPACE_ENTITY_KIND)
         {
             continue;
         }
+        let key = item
+            .get("entity_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DORAEMI_SHARD_KEY_LEGACY_DEFAULT)
+            .to_owned();
         let seq = item
             .get("revision_seq")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        if seq < latest_seq {
-            continue;
+        let replace = latest_by_key
+            .get(&key)
+            .is_none_or(|(prev_seq, _)| seq >= *prev_seq);
+        if replace {
+            latest_by_key.insert(key, (seq, item));
         }
+    }
+
+    let mut verified_shards = Vec::with_capacity(latest_by_key.len());
+    for (key, (seq, item)) in latest_by_key {
         let Some(payload_val) = item.get("payload_json") else {
             continue;
         };
@@ -3284,22 +4254,248 @@ fn extract_latest_verified_remote_bundle(
             let computed = canonical_sha256_value(payload_val)?;
             if computed != expected_sha.trim().to_ascii_lowercase() {
                 return Err(DesktopError::Validation(format!(
-                    "Lỗi toàn vẹn SHA-256 khi kéo gói Sumi từ Doraemi (expected {expected_sha}, computed {computed})"
+                    "Lỗi toàn vẹn SHA-256 khi kéo mảnh `{key}` từ Doraemi (expected {expected_sha}, computed {computed})"
                 )));
             }
         }
         let parsed: SumiWorkspaceBundleV1 = serde_json::from_value(payload_val.clone())?;
         parsed.verify_integrity()?;
-        latest_seq = seq;
-        latest_bundle = Some(parsed);
+        verified_shards.push((key, seq, parsed));
     }
-    Ok(latest_bundle)
+
+    verified_shards.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| shard_key_sort_rank(&a.0).cmp(&shard_key_sort_rank(&b.0)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    Ok(verified_shards)
 }
 
-/// Synchronizes (`Pull -> Verify SHA-256 -> Backup -> LWW + Tombstone Merge -> Export -> Push`)
-/// `SumiWorkspaceBundleV1` (plus up to 5 latest local `KT01` verdicts) with `Doraemi /sync/v1`
-/// so pushing from Machine B never overwrites unmerged edits pushed earlier by Machine A (`HIGH-01`).
+async fn pull_all_workspace_bundle_pages(
+    transport: &DoraemiSyncTransport,
+) -> Result<(i64, Vec<Value>), (Option<StatusCode>, DesktopError)> {
+    let mut cursor = 0_i64;
+    let mut head_seq = 0_i64;
+    let mut all_items = Vec::new();
+    for _ in 0..10 {
+        let resp = transport.pull_workspace_bundles_raw(cursor).await?;
+        head_seq = head_seq.max(
+            resp.get("head_revision_seq")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        );
+        if let Some(arr) = resp.get("items").and_then(Value::as_array) {
+            all_items.extend(arr.iter().cloned());
+        }
+        let has_more = resp
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next_seq = resp
+            .get("next_since_seq")
+            .and_then(Value::as_i64)
+            .unwrap_or(cursor);
+        if !has_more || next_seq <= cursor {
+            break;
+        }
+        cursor = next_seq;
+    }
+    Ok((head_seq, all_items))
+}
+
+fn is_valid_strict_iso_date(s: &str) -> bool {
+    s.len() == 10
+        && s.bytes().enumerate().all(|(idx, b)| {
+            matches!(idx, 4 | 7 if b == b'-') || (!matches!(idx, 4 | 7) && b.is_ascii_digit())
+        })
+}
+
+/// Caches pulled `entity_kind == "sumi_kt01_verdict"` JSON items into
+/// `<SUMI_DATA_DIR>/kt01_verdicts/<as_of>/<SYM>_<sha8>.json` (updating `<as_of>/manifest.json`)
+/// so `KT01` evidence bundles sync bidirectionally across `Mac <-> Windows PC` (`[P1-15]` Wave D).
+pub(crate) fn cache_pulled_kt01_verdicts_to_disk(
+    pull_resp: &Value,
+    data_dir: &Path,
+) -> DesktopResult<usize> {
+    let Some(items) = pull_resp.get("items").and_then(Value::as_array) else {
+        return Ok(0);
+    };
+    cache_pulled_kt01_verdict_items_slice(items, data_dir)
+}
+
+fn cache_pulled_kt01_verdict_items_slice(items: &[Value], data_dir: &Path) -> DesktopResult<usize> {
+    let verdicts_root = data_dir.join("kt01_verdicts");
+    let mut written = 0usize;
+    let mut touched_days: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for item in items {
+        if item.get("entity_kind").and_then(Value::as_str)
+            != Some(DORAEMI_SUMI_KT01_VERDICT_ENTITY_KIND)
+        {
+            continue;
+        }
+        let Some(payload_val) = item.get("payload_json").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let computed_sha = canonical_sha256_value(payload_val)?;
+        if let Some(expected_sha) = item.get("payload_sha256").and_then(Value::as_str)
+            && computed_sha != expected_sha.trim().to_ascii_lowercase()
+        {
+            continue;
+        }
+        let pretty_json = serde_json::to_string_pretty(payload_val)?;
+        if contains_secret_sync_token(&pretty_json) {
+            continue;
+        }
+
+        // Full `KT01GateVerdictV1` path (writes `.json` + `.md` + `manifest.json`)
+        if let Ok(full_verdict) =
+            serde_json::from_value::<sumi_yumeko_bridge::KT01GateVerdictV1>(payload_val.clone())
+            && is_valid_strict_iso_date(&full_verdict.as_of)
+            && !full_verdict.symbol.trim().is_empty()
+        {
+            let sha8: String = full_verdict.verdict_sha256.chars().take(8).collect();
+            let sym_clean: String = full_verdict
+                .symbol
+                .trim()
+                .to_ascii_uppercase()
+                .rsplit_once(':')
+                .map_or_else(
+                    || full_verdict.symbol.trim().to_ascii_uppercase(),
+                    |(_, b)| b.to_owned(),
+                )
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(24)
+                .collect();
+            if sym_clean.is_empty() || sha8.is_empty() {
+                continue;
+            }
+            let target_json = verdicts_root
+                .join(&full_verdict.as_of)
+                .join(format!("{sym_clean}_{sha8}.json"));
+            if !target_json.is_file()
+                && sumi_yumeko_bridge::export_kt01_verdict_to_disk(
+                    &full_verdict,
+                    Some(data_dir),
+                    false,
+                )
+                .is_ok()
+            {
+                written += 1;
+            }
+            continue;
+        }
+
+        // Compact / custom JSON verdict envelope path
+        let as_of = payload_val
+            .get("as_of")
+            .or_else(|| payload_val.get("asOf"))
+            .or_else(|| item.get("as_of"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_strict_iso_date(s));
+        let Some(as_of_ymd) = as_of else {
+            continue;
+        };
+        let raw_sym = payload_val
+            .get("symbol")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("UNKNOWN"));
+        let Some(sym_str) = raw_sym else {
+            continue;
+        };
+        if payload_val
+            .get("verdict")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            continue;
+        }
+        let sym_clean: String = sym_str
+            .to_ascii_uppercase()
+            .rsplit_once(':')
+            .map_or_else(|| sym_str.to_ascii_uppercase(), |(_, b)| b.to_owned())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(24)
+            .collect();
+        if sym_clean.is_empty() {
+            continue;
+        }
+
+        let day_dir = verdicts_root.join(as_of_ymd);
+        let mut already_exists = false;
+        if day_dir.is_dir()
+            && let Ok(rd) = fs::read_dir(&day_dir)
+        {
+            let sym_prefix = format!("{sym_clean}_");
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json")
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&sym_prefix))
+                    && let Ok(existing_raw) = fs::read_to_string(&p)
+                    && let Ok(existing_val) = serde_json::from_str::<Value>(&existing_raw)
+                    && canonical_sha256_value(&existing_val).ok().as_deref()
+                        == Some(computed_sha.as_str())
+                {
+                    already_exists = true;
+                    break;
+                }
+            }
+        }
+        if already_exists {
+            continue;
+        }
+
+        let sha_source = payload_val
+            .get("verdict_sha256")
+            .or_else(|| payload_val.get("verdictSha256"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit()))
+            .unwrap_or(computed_sha.as_str());
+        let sha8: String = sha_source.chars().take(8).collect();
+        fs::create_dir_all(&day_dir)?;
+        let out_file = day_dir.join(format!("{sym_clean}_{sha8}.json"));
+        write_private_file_0600(&out_file, pretty_json.as_bytes())?;
+        touched_days.insert(as_of_ymd.to_owned());
+        written += 1;
+    }
+
+    for day in touched_days {
+        let day_dir = verdicts_root.join(&day);
+        let _ = sumi_yumeko_bridge::evidence::write_or_update_export_manifest(&day_dir, &day);
+    }
+    Ok(written)
+}
+
+/// Synchronizes (`Pull -> Verify SHA-256 -> Backup -> LWW + Tombstone Merge -> Sharded Export -> Push`)
+/// 4 `< 450 KB` `SumiWorkspaceBundleV1` shards (`"workspace:ai_memory"`, `"workspace:scorecard_recent"`,
+/// `"workspace:replay"`, and `"workspace:core"` **ALWAYS LAST**) plus recent local `KT01` verdicts
+/// with `Doraemi /sync/v1`, serialized behind `doraemi_cloud_op_mutex()` (`[P0-10b]`, `[UX-01]`).
 pub async fn doraemi_cloud_push_workspace_and_verdicts(
+    workspace: &WorkspaceStore,
+    data_dir: &Path,
+    config_dir: &Path,
+    explicit_cred_paths: Option<(&Path, &Path)>,
+) -> DesktopResult<DoraemiCloudPushResultDto> {
+    let _op_guard = doraemi_cloud_op_mutex().lock().await;
+    doraemi_cloud_push_workspace_and_verdicts_locked(
+        workspace,
+        data_dir,
+        config_dir,
+        explicit_cred_paths,
+    )
+    .await
+}
+
+async fn doraemi_cloud_push_workspace_and_verdicts_locked(
     workspace: &WorkspaceStore,
     data_dir: &Path,
     config_dir: &Path,
@@ -3312,8 +4508,225 @@ pub async fn doraemi_cloud_push_workspace_and_verdicts(
         Duration::from_secs(20),
     )?;
 
-    // 1. Pull & merge any existing remote `sumi_workspace_bundle` FIRST so peer edits are never overwritten!
-    let pull_resp = match transport.pull_workspace_bundles_raw(0).await {
+    let mut pulled_and_merged_before_push = false;
+    let mut merge_report: Option<WorkspaceMergeReport> = None;
+
+    for attempt in 0..2_u8 {
+        // 1. Pull & merge ALL existing remote `sumi_workspace_bundle` shards FIRST so peer edits are never overwritten!
+        let (pull_head_seq, raw_pulled_items) = match pull_all_workspace_bundle_pages(&transport)
+            .await
+        {
+            Ok(v) => v,
+            Err((Some(StatusCode::UNAUTHORIZED), _))
+                if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
+            {
+                let failed_at = session.creds.access_token.clone();
+                session = ensure_fresh_doraemi_session_with_failed_token(
+                    explicit_cred_paths,
+                    true,
+                    Some(&failed_at),
+                )
+                .await?;
+                transport = DoraemiSyncTransport::new(
+                    &session.creds.base_url,
+                    &session.creds.access_token,
+                    Duration::from_secs(20),
+                )?;
+                pull_all_workspace_bundle_pages(&transport)
+                    .await
+                    .map_err(|(_, e)| e)?
+            }
+            Err((_, e)) => return Err(e),
+        };
+
+        let _ = cache_pulled_kt01_verdict_items_slice(&raw_pulled_items, data_dir);
+        let remote_shards = extract_ordered_verified_remote_shards(&raw_pulled_items)?;
+        let remote_existing_keys: std::collections::HashSet<String> =
+            remote_shards.iter().map(|(k, _, _)| k.clone()).collect();
+
+        if !remote_shards.is_empty() {
+            let pre_cfg = load_sync_config(config_dir);
+            let pre_local_shards: HashMap<String, String> =
+                SumiWorkspaceBundleV1::build_doraemi_shards_from_store(
+                    workspace,
+                    &pre_cfg.device_id,
+                )?
+                .into_iter()
+                .map(|(k, b)| (k, b.payload_sha256))
+                .collect();
+            let pre_local_monolith_sha =
+                if remote_existing_keys.contains(DORAEMI_SHARD_KEY_LEGACY_DEFAULT) {
+                    Some(
+                        SumiWorkspaceBundleV1::build_from_store(workspace, &pre_cfg.device_id)?
+                            .payload_sha256,
+                    )
+                } else {
+                    None
+                };
+            let differs_from_local = remote_shards.iter().any(|(key, _, rb)| {
+                if key == DORAEMI_SHARD_KEY_LEGACY_DEFAULT {
+                    pre_local_monolith_sha
+                        .as_deref()
+                        .is_none_or(|lsha| lsha != rb.payload_sha256)
+                } else {
+                    pre_local_shards
+                        .get(key)
+                        .is_none_or(|lsha| lsha != &rb.payload_sha256)
+                }
+            });
+            if differs_from_local {
+                let ordered_bundles: Vec<SumiWorkspaceBundleV1> =
+                    remote_shards.into_iter().map(|(_, _, b)| b).collect();
+                let rep = merge_shards_into_store(workspace, &ordered_bundles, data_dir)?;
+                merge_report = Some(rep);
+                pulled_and_merged_before_push = true;
+            }
+        }
+        if let Ok(plan_resp) = transport.pull_weekly_scenario_plans_raw(0).await {
+            let _ = cache_pulled_weekly_scenario_plans_to_disk(&plan_resp, data_dir);
+        }
+        if let Ok(verdict_resp) = transport.pull_kt01_verdicts_raw(0).await {
+            let _ = cache_pulled_kt01_verdicts_to_disk(&verdict_resp, data_dir);
+        }
+
+        // 2. Build merged canonical 4-shard workspace payload + recent KT01 verdicts, placing
+        //    `"workspace:core"` STRICTLY AT THE END OF `items` so it always receives `max(revision_seq)`!
+        let mut cfg = load_sync_config(config_dir);
+        let built_shards =
+            SumiWorkspaceBundleV1::build_doraemi_shards_from_store(workspace, &cfg.device_id)?;
+        let as_of_today = Utc::now().format("%Y-%m-%d").to_string();
+
+        let verdict_items = collect_recent_kt01_verdict_sync_items(data_dir, 10);
+        let verdicts_pushed = verdict_items.len();
+        let mut items = verdict_items;
+        let mut core_payload_sha256 = String::new();
+
+        for (shard_key, shard_bundle) in built_shards {
+            let is_core = shard_key == DORAEMI_SHARD_KEY_CORE;
+            if !is_core
+                && shard_bundle.payload.is_auxiliary_shard_empty()
+                && !remote_existing_keys.contains(&shard_key)
+            {
+                continue;
+            }
+            shard_bundle.verify_integrity()?;
+            let wire_bytes = canonical_bundle_wire_bytes(&shard_bundle)?;
+            if wire_bytes > 512 * 1024 {
+                return Err(DesktopError::Validation(format!(
+                    "Mảnh đồng bộ `{shard_key}` vượt trần 512 KB ({wire_bytes} bytes)"
+                )));
+            }
+            if is_core {
+                core_payload_sha256 = shard_bundle.payload_sha256.clone();
+            }
+            let payload_json = serde_json::to_value(&shard_bundle)?;
+            let bundle_envelope_sha = canonical_sha256_value(&payload_json)?;
+            items.push(serde_json::json!({
+                "entity_kind": DORAEMI_SUMI_WORKSPACE_ENTITY_KIND,
+                "entity_key": shard_key,
+                "as_of": &as_of_today,
+                "payload_json": payload_json,
+                "payload_sha256": bundle_envelope_sha,
+            }));
+        }
+
+        let push_attempt = transport
+            .push_items_raw(&cfg.device_id, items.clone())
+            .await;
+        let resp = match push_attempt {
+            Ok(v) => v,
+            Err((Some(StatusCode::CONFLICT), _)) if attempt == 0 => {
+                // Automatic 1-time CAS `409 Conflict` pull-merge-push retry (`[P0-10b]`)
+                continue;
+            }
+            Err((Some(StatusCode::UNAUTHORIZED), _))
+                if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
+            {
+                let failed_at = session.creds.access_token.clone();
+                session = ensure_fresh_doraemi_session_with_failed_token(
+                    explicit_cred_paths,
+                    true,
+                    Some(&failed_at),
+                )
+                .await?;
+                transport = DoraemiSyncTransport::new(
+                    &session.creds.base_url,
+                    &session.creds.access_token,
+                    Duration::from_secs(20),
+                )?;
+                match transport.push_items_raw(&cfg.device_id, items).await {
+                    Ok(v) => v,
+                    Err((Some(StatusCode::CONFLICT), _)) if attempt == 0 => continue,
+                    Err((_, e)) => return Err(e),
+                }
+            }
+            Err((_, e)) => return Err(e),
+        };
+
+        let head_revision_seq = resp
+            .get("head_revision_seq")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(pull_head_seq);
+        let now_ms = Utc::now().timestamp_millis();
+        cfg.last_synced_at_ms = Some(now_ms);
+        cfg.last_synced_sha256 = Some(core_payload_sha256.clone());
+        cfg.last_pulled_revision_seq = cfg.last_pulled_revision_seq.max(head_revision_seq);
+        save_sync_config(config_dir, &cfg)?;
+
+        return Ok(DoraemiCloudPushResultDto {
+            ok: resp.get("ok").and_then(Value::as_bool).unwrap_or(true),
+            base_url: session.creds.base_url,
+            borrowed_from_yumeko: session.borrowed_from_yumeko,
+            head_revision_seq,
+            inserted: resp.get("inserted").and_then(Value::as_u64).unwrap_or(0) as usize,
+            updated: resp.get("updated").and_then(Value::as_u64).unwrap_or(0) as usize,
+            skipped_identical: resp
+                .get("skipped_identical")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            verdicts_pushed,
+            pushed_sha256: core_payload_sha256,
+            synced_at_ms: now_ms,
+            pulled_and_merged_before_push,
+            merge_report,
+        });
+    }
+
+    Err(DesktopError::Internal(
+        "Doraemi /sync/v1/push vẫn xung đột phiên bản (409) sau khi tự động thử lại.".to_owned(),
+    ))
+}
+
+/// Pulls all latest `sumi_workspace_bundle` shards (`workspace:default` legacy + `workspace:ai_memory` +
+/// `workspace:scorecard_recent` + `workspace:replay` + `workspace:core`) plus `weekly_scenario_plan`
+/// and `sumi_kt01_verdict` items from `Doraemi /sync/v1/pull`, verifies canonical `SHA-256` on every
+/// shard, captures a single rotating `pre_sync` backup, merges sequentially in `revision_seq ASC`
+/// order, and updates `SyncConfig.last_pulled_revision_seq` (`[P0-10b]`, `[P1-15]`, `[UX-01]`).
+pub async fn doraemi_cloud_pull_workspace(
+    workspace: &WorkspaceStore,
+    data_dir: &Path,
+    config_dir: &Path,
+    explicit_cred_paths: Option<(&Path, &Path)>,
+) -> DesktopResult<DoraemiCloudPullResultDto> {
+    let _op_guard = doraemi_cloud_op_mutex().lock().await;
+    doraemi_cloud_pull_workspace_locked(workspace, data_dir, config_dir, explicit_cred_paths).await
+}
+
+async fn doraemi_cloud_pull_workspace_locked(
+    workspace: &WorkspaceStore,
+    data_dir: &Path,
+    config_dir: &Path,
+    explicit_cred_paths: Option<(&Path, &Path)>,
+) -> DesktopResult<DoraemiCloudPullResultDto> {
+    let mut session = ensure_fresh_doraemi_session(explicit_cred_paths, false).await?;
+    let mut transport = DoraemiSyncTransport::new(
+        &session.creds.base_url,
+        &session.creds.access_token,
+        Duration::from_secs(20),
+    )?;
+
+    let (mut head_revision_seq, items) = match pull_all_workspace_bundle_pages(&transport).await {
         Ok(v) => v,
         Err((Some(StatusCode::UNAUTHORIZED), _))
             if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
@@ -3330,210 +4743,66 @@ pub async fn doraemi_cloud_push_workspace_and_verdicts(
                 &session.creds.access_token,
                 Duration::from_secs(20),
             )?;
-            transport
-                .pull_workspace_bundles_raw(0)
+            pull_all_workspace_bundle_pages(&transport)
                 .await
                 .map_err(|(_, e)| e)?
         }
         Err((_, e)) => return Err(e),
     };
 
-    let mut pulled_and_merged_before_push = false;
-    let mut merge_report = None;
-    if let Some(remote_bundle) = extract_latest_verified_remote_bundle(&pull_resp)? {
-        let pre_cfg = load_sync_config(config_dir);
-        let pre_local = SumiWorkspaceBundleV1::build_from_store(workspace, &pre_cfg.device_id)?;
-        if remote_bundle.payload_sha256 != pre_local.payload_sha256 {
-            let rep = merge_bundle_into_store(workspace, &remote_bundle, data_dir)?;
-            merge_report = Some(rep);
-            pulled_and_merged_before_push = true;
-        }
-    }
-    if let Ok(plan_resp) = transport.pull_weekly_scenario_plans_raw(0).await {
-        let _ = cache_pulled_weekly_scenario_plans_to_disk(&plan_resp, data_dir);
-    }
-
-    // 2. Build merged canonical bundle & push atomically alongside recent KT01 verdicts
-    let mut cfg = load_sync_config(config_dir);
-    let bundle = SumiWorkspaceBundleV1::build_from_store(workspace, &cfg.device_id)?;
-    bundle.verify_integrity()?;
-    let payload_json = serde_json::to_value(&bundle)?;
-    let bundle_envelope_sha = canonical_sha256_value(&payload_json)?;
-
-    let mut items = vec![serde_json::json!({
-        "entity_kind": DORAEMI_SUMI_WORKSPACE_ENTITY_KIND,
-        "entity_key": "workspace:default",
-        "as_of": Utc::now().format("%Y-%m-%d").to_string(),
-        "payload_json": payload_json,
-        "payload_sha256": bundle_envelope_sha,
-    })];
-    let verdict_items = collect_recent_kt01_verdict_sync_items(data_dir, 5);
-    let verdicts_pushed = verdict_items.len();
-    items.extend(verdict_items);
-
-    let resp = match transport
-        .push_items_raw(&cfg.device_id, items.clone())
-        .await
-    {
-        Ok(v) => v,
-        Err((Some(StatusCode::UNAUTHORIZED), _))
-            if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
-        {
-            let failed_at = session.creds.access_token.clone();
-            session = ensure_fresh_doraemi_session_with_failed_token(
-                explicit_cred_paths,
-                true,
-                Some(&failed_at),
-            )
-            .await?;
-            let retry_transport = DoraemiSyncTransport::new(
-                &session.creds.base_url,
-                &session.creds.access_token,
-                Duration::from_secs(20),
-            )?;
-            retry_transport
-                .push_items_raw(&cfg.device_id, items)
-                .await
-                .map_err(|(_, e)| e)?
-        }
-        Err((_, e)) => return Err(e),
-    };
-
-    let now_ms = Utc::now().timestamp_millis();
-    cfg.last_synced_at_ms = Some(now_ms);
-    cfg.last_synced_sha256 = Some(bundle.payload_sha256.clone());
-    save_sync_config(config_dir, &cfg)?;
-
-    Ok(DoraemiCloudPushResultDto {
-        ok: resp.get("ok").and_then(Value::as_bool).unwrap_or(true),
-        base_url: session.creds.base_url,
-        borrowed_from_yumeko: session.borrowed_from_yumeko,
-        head_revision_seq: resp
-            .get("head_revision_seq")
-            .and_then(Value::as_i64)
-            .unwrap_or(0),
-        inserted: resp.get("inserted").and_then(Value::as_u64).unwrap_or(0) as usize,
-        updated: resp.get("updated").and_then(Value::as_u64).unwrap_or(0) as usize,
-        skipped_identical: resp
-            .get("skipped_identical")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize,
-        verdicts_pushed,
-        pushed_sha256: bundle.payload_sha256,
-        synced_at_ms: now_ms,
-        pulled_and_merged_before_push,
-        merge_report,
-    })
-}
-
-/// Pulls the latest `sumi_workspace_bundle` from `Doraemi /sync/v1/pull`, verifies canonical
-/// SHA-256 + `SumiWorkspaceBundleV1::verify_integrity()`, creates a rotating `.pre_sync.bak`,
-/// and performs LWW + Tombstone merge into `workspace`.
-pub async fn doraemi_cloud_pull_workspace(
-    workspace: &WorkspaceStore,
-    data_dir: &Path,
-    config_dir: &Path,
-    explicit_cred_paths: Option<(&Path, &Path)>,
-) -> DesktopResult<DoraemiCloudPullResultDto> {
-    let mut session = ensure_fresh_doraemi_session(explicit_cred_paths, false).await?;
-    let transport = DoraemiSyncTransport::new(
-        &session.creds.base_url,
-        &session.creds.access_token,
-        Duration::from_secs(20),
-    )?;
-
-    let resp = match transport.pull_workspace_bundles_raw(0).await {
-        Ok(v) => v,
-        Err((Some(StatusCode::UNAUTHORIZED), _))
-            if session.creds.refresh_token.is_some() && session.creds.client_id.is_some() =>
-        {
-            let failed_at = session.creds.access_token.clone();
-            session = ensure_fresh_doraemi_session_with_failed_token(
-                explicit_cred_paths,
-                true,
-                Some(&failed_at),
-            )
-            .await?;
-            let retry_transport = DoraemiSyncTransport::new(
-                &session.creds.base_url,
-                &session.creds.access_token,
-                Duration::from_secs(20),
-            )?;
-            retry_transport
-                .pull_workspace_bundles_raw(0)
-                .await
-                .map_err(|(_, e)| e)?
-        }
-        Err((_, e)) => return Err(e),
-    };
-
-    let head_revision_seq = resp
-        .get("head_revision_seq")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let items = resp
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
     let pulled_items = items.len();
-
-    let mut latest_bundle: Option<SumiWorkspaceBundleV1> = None;
-    let mut latest_seq = -1_i64;
-    for item in &items {
-        if item.get("entity_kind").and_then(Value::as_str)
-            != Some(DORAEMI_SUMI_WORKSPACE_ENTITY_KIND)
-        {
-            continue;
-        }
-        let seq = item
-            .get("revision_seq")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        if seq < latest_seq {
-            continue;
-        }
-        let Some(payload_val) = item.get("payload_json") else {
-            continue;
-        };
-        if let Some(expected_sha) = item.get("payload_sha256").and_then(Value::as_str) {
-            let computed = canonical_sha256_value(payload_val)?;
-            if computed != expected_sha.trim().to_ascii_lowercase() {
-                return Err(DesktopError::Validation(format!(
-                    "Lỗi toàn vẹn SHA-256 khi kéo gói Sumi từ Doraemi (expected {expected_sha}, computed {computed})"
-                )));
-            }
-        }
-        let parsed: SumiWorkspaceBundleV1 = serde_json::from_value(payload_val.clone())?;
-        parsed.verify_integrity()?;
-        latest_seq = seq;
-        latest_bundle = Some(parsed);
+    let _ = cache_pulled_kt01_verdict_items_slice(&items, data_dir);
+    let ordered_shards = extract_ordered_verified_remote_shards(&items)?;
+    for (_, seq, _) in &ordered_shards {
+        head_revision_seq = head_revision_seq.max(*seq);
     }
 
     let now_ms = Utc::now().timestamp_millis();
     let mut merge_report = None;
     let mut merged = false;
-    if let Some(bundle) = latest_bundle {
-        let rep = merge_bundle_into_store(workspace, &bundle, data_dir)?;
-        let mut cfg = load_sync_config(config_dir);
+    let mut cfg = load_sync_config(config_dir);
+    if !ordered_shards.is_empty() {
+        let bundles: Vec<SumiWorkspaceBundleV1> =
+            ordered_shards.into_iter().map(|(_, _, b)| b).collect();
+        let last_sha = bundles
+            .last()
+            .map(|b| b.payload_sha256.clone())
+            .unwrap_or_default();
+        let rep = merge_shards_into_store(workspace, &bundles, data_dir)?;
         cfg.last_synced_at_ms = Some(now_ms);
-        cfg.last_synced_sha256 = Some(bundle.payload_sha256);
-        save_sync_config(config_dir, &cfg)?;
+        cfg.last_synced_sha256 = Some(last_sha);
         merge_report = Some(rep);
         merged = true;
     }
 
-    // Also pull & cache SHA-256-verified `weekly_scenario_plan` revisions into `<SUMI_DATA_DIR>/weekly_scenario_plans/`
-    let active_transport = DoraemiSyncTransport::new(
+    // Also pull & cache SHA-256-verified `weekly_scenario_plan` and `sumi_kt01_verdict` revisions
+    if let Ok(tp) = DoraemiSyncTransport::new(
         &session.creds.base_url,
         &session.creds.access_token,
         Duration::from_secs(15),
-    );
-    if let Ok(tp) = active_transport
-        && let Ok(plan_resp) = tp.pull_weekly_scenario_plans_raw(0).await
-    {
-        let _ = cache_pulled_weekly_scenario_plans_to_disk(&plan_resp, data_dir);
+    ) {
+        if let Ok(plan_resp) = tp.pull_weekly_scenario_plans_raw(0).await {
+            head_revision_seq = head_revision_seq.max(
+                plan_resp
+                    .get("head_revision_seq")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            );
+            let _ = cache_pulled_weekly_scenario_plans_to_disk(&plan_resp, data_dir);
+        }
+        if let Ok(verdict_resp) = tp.pull_kt01_verdicts_raw(0).await {
+            head_revision_seq = head_revision_seq.max(
+                verdict_resp
+                    .get("head_revision_seq")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            );
+            let _ = cache_pulled_kt01_verdicts_to_disk(&verdict_resp, data_dir);
+        }
     }
+
+    cfg.last_pulled_revision_seq = cfg.last_pulled_revision_seq.max(head_revision_seq);
+    save_sync_config(config_dir, &cfg)?;
 
     Ok(DoraemiCloudPullResultDto {
         ok: true,
@@ -3944,6 +5213,8 @@ pub struct SyncStatusDto {
     pub auto_sync_on_launch: bool,
     pub last_synced_at_ms: Option<i64>,
     pub last_synced_sha256: Option<String>,
+    #[serde(default)]
+    pub last_pulled_revision_seq: i64,
     pub data_dir: String,
     pub config_dir: String,
     pub pre_sync_backup_count: usize,
@@ -3985,6 +5256,7 @@ pub fn get_sync_status(data_dir: &Path, config_dir: &Path) -> SyncStatusDto {
         auto_sync_on_launch: cfg.auto_sync_on_launch,
         last_synced_at_ms: cfg.last_synced_at_ms,
         last_synced_sha256: cfg.last_synced_sha256,
+        last_pulled_revision_seq: cfg.last_pulled_revision_seq,
         data_dir: data_dir.display().to_string(),
         config_dir: config_dir.display().to_string(),
         pre_sync_backup_count: snap_pre_sync_count + legacy_pre_sync_count,
@@ -5831,5 +7103,1042 @@ mod tests {
         assert_eq!(restore_rep.manifest_sha256, snap.manifest_sha256);
         assert_eq!(ws.list_drawings("HOSE:FPT").unwrap().len(), 8);
         assert_eq!(ws.list_layouts().unwrap().len(), 1);
+    }
+
+    async fn spawn_mock_doraemi_v46_server() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let stored_rows: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let push_batches_keys: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rows_clone = stored_rows.clone();
+        let batches_clone = push_batches_keys.clone();
+        let seq_counter = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let store = rows_clone.clone();
+                let batches = batches_clone.clone();
+                let seq_gen = seq_counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(131_072);
+                    let mut chunk = [0_u8; 16_384];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break None;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hdr_end) = header_end else {
+                        return;
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    let content_len = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < hdr_end + content_len {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let first = hdr_str.lines().next().unwrap_or("");
+                    let target = first.split_whitespace().nth(1).unwrap_or("/");
+                    let body_bytes = &buf[hdr_end..(hdr_end + content_len).min(buf.len())];
+
+                    let (status_line, resp_body) = if first.starts_with("GET /sync/v1/status") {
+                        let guard = store.lock().unwrap();
+                        let head_seq = guard
+                            .iter()
+                            .filter_map(|r| r.get("revision_seq").and_then(Value::as_i64))
+                            .max()
+                            .unwrap_or(0);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "ok": true,
+                                "schema_version": "yumeko_sync_v1",
+                                "owner_id": "owner_test",
+                                "head_revision_seq": head_seq,
+                                "total_entities": guard.len(),
+                                "counts_by_kind": {}
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("POST /sync/v1/push") {
+                        let parsed: Value = serde_json::from_slice(body_bytes)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        let items = parsed
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        // Enforce Doraemi's exact 512 KB per-item canonical payload ceiling!
+                        let mut oversize_err = None;
+                        for it in &items {
+                            if let Some(pj) = it.get("payload_json") {
+                                let canon_bytes =
+                                    serde_json::to_vec(&canonicalize_json(pj)).unwrap();
+                                if canon_bytes.len() > 512 * 1024 {
+                                    oversize_err = Some((
+                                        it.get("entity_key")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("unknown")
+                                            .to_owned(),
+                                        canon_bytes.len(),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((bad_key, bad_len)) = oversize_err {
+                            (
+                                "HTTP/1.1 413 Payload Too Large",
+                                json!({
+                                    "ok": false,
+                                    "error_code": "SYNC_ITEM_TOO_LARGE",
+                                    "message": format!("{bad_key} size {bad_len} > 524288")
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            let batch_keys: Vec<String> = items
+                                .iter()
+                                .map(|it| {
+                                    format!(
+                                        "{}:{}",
+                                        it["entity_kind"].as_str().unwrap_or(""),
+                                        it["entity_key"].as_str().unwrap_or("")
+                                    )
+                                })
+                                .collect();
+                            batches.lock().unwrap().push(batch_keys);
+
+                            let mut guard = store.lock().unwrap();
+                            let mut inserted = 0usize;
+                            let mut updated = 0usize;
+                            let mut skipped_identical = 0usize;
+                            for mut it in items {
+                                let kind = it["entity_kind"].as_str().unwrap_or("").to_owned();
+                                let key = it["entity_key"].as_str().unwrap_or("").to_owned();
+                                let sha = it["payload_sha256"].as_str().unwrap_or("").to_owned();
+                                if let Some(existing) = guard.iter_mut().find(|r| {
+                                    r["entity_kind"].as_str() == Some(kind.as_str())
+                                        && r["entity_key"].as_str() == Some(key.as_str())
+                                }) {
+                                    if existing["payload_sha256"].as_str() == Some(sha.as_str()) {
+                                        skipped_identical += 1;
+                                    } else {
+                                        let seq = seq_gen
+                                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                            + 1;
+                                        it["revision_seq"] = json!(seq);
+                                        *existing = it;
+                                        updated += 1;
+                                    }
+                                } else {
+                                    let seq = seq_gen
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                        + 1;
+                                    it["revision_seq"] = json!(seq);
+                                    guard.push(it);
+                                    inserted += 1;
+                                }
+                            }
+                            let head_seq = guard
+                                .iter()
+                                .filter_map(|r| r.get("revision_seq").and_then(Value::as_i64))
+                                .max()
+                                .unwrap_or(0);
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "ok": true,
+                                    "inserted": inserted,
+                                    "updated": updated,
+                                    "skipped_identical": skipped_identical,
+                                    "head_revision_seq": head_seq
+                                })
+                                .to_string(),
+                            )
+                        }
+                    } else if first.starts_with("GET /sync/v1/pull") {
+                        let parsed_u = url::Url::parse(&format!("http://127.0.0.1{target}")).ok();
+                        let mut kind_filter: Option<String> = None;
+                        let mut since_seq = 0_i64;
+                        if let Some(u) = parsed_u {
+                            for (k, v) in u.query_pairs() {
+                                if k == "entity_kind" {
+                                    kind_filter = Some(v.into_owned());
+                                } else if k == "since_seq" {
+                                    since_seq = v.parse::<i64>().unwrap_or(0);
+                                }
+                            }
+                        }
+                        let guard = store.lock().unwrap();
+                        let head_seq = guard
+                            .iter()
+                            .filter_map(|r| r.get("revision_seq").and_then(Value::as_i64))
+                            .max()
+                            .unwrap_or(0);
+                        let mut matching: Vec<Value> = guard
+                            .iter()
+                            .filter(|r| {
+                                let seq_ok =
+                                    r.get("revision_seq").and_then(Value::as_i64).unwrap_or(0)
+                                        > since_seq;
+                                let kind_ok = kind_filter.as_deref().is_none_or(|kf| {
+                                    r.get("entity_kind").and_then(Value::as_str) == Some(kf)
+                                });
+                                seq_ok && kind_ok
+                            })
+                            .cloned()
+                            .collect();
+                        matching.sort_by_key(|r| {
+                            r.get("revision_seq").and_then(Value::as_i64).unwrap_or(0)
+                        });
+                        let next_since = matching
+                            .last()
+                            .and_then(|r| r.get("revision_seq").and_then(Value::as_i64))
+                            .unwrap_or(since_seq);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "ok": true,
+                                "items": matching,
+                                "next_since_seq": next_since,
+                                "has_more": false,
+                                "head_revision_seq": head_seq
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base_url, stored_rows, push_batches_keys, srv)
+    }
+
+    #[test]
+    fn wave_d_p0_10a_alert_edit_and_pause_preserved_against_stale_peer_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mac_dir = tmp.path().join("mac_data");
+        let win_dir = tmp.path().join("win_data");
+        fs::create_dir_all(&mac_dir).unwrap();
+        fs::create_dir_all(&win_dir).unwrap();
+
+        // 0. Verify additive SQLite migration initializes `updated_at_ms = COALESCE(triggered_at_ms, created_at_ms)` on legacy DBs
+        let legacy_db_path = mac_dir.join("sumi_workspace.db");
+        {
+            let raw_conn = rusqlite::Connection::open(&legacy_db_path).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TABLE price_alerts (
+                        id TEXT PRIMARY KEY,
+                        ticker TEXT NOT NULL,
+                        alert_kind TEXT NOT NULL DEFAULT 'price',
+                        condition TEXT NOT NULL,
+                        target_price REAL NOT NULL,
+                        interval TEXT,
+                        params_json TEXT,
+                        sound_enabled INTEGER NOT NULL DEFAULT 1,
+                        message TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'armed',
+                        created_at_ms INTEGER NOT NULL,
+                        triggered_at_ms INTEGER
+                    );
+                    INSERT INTO price_alerts (id, ticker, condition, target_price, message, status, created_at_ms, triggered_at_ms)
+                    VALUES ('alert_fpt_t1', 'HOSE:FPT', 'cross_above', 140000.0, 'FPT vượt 140k', 'armed', 1767000000000, NULL);",
+                )
+                .unwrap();
+        }
+
+        let mac_ws = WorkspaceStore::open(&legacy_db_path).unwrap();
+        let win_ws = WorkspaceStore::open(win_dir.join("sumi_workspace.db")).unwrap();
+        let migrated_mac_alerts = mac_ws.list_alerts().unwrap();
+        assert_eq!(migrated_mac_alerts.len(), 1);
+        assert_eq!(migrated_mac_alerts[0].updated_at_ms, 1_767_000_000_000);
+        assert_eq!(
+            migrated_mac_alerts[0].effective_updated_at_ms(),
+            1_767_000_000_000
+        );
+
+        // 1. Sync initial alert `HOSE:FPT @ 140,000 (armed)` at `T1 = 1_767_000_000_000` to Windows
+        let initial_bundle = SumiWorkspaceBundleV1::build_from_store(&mac_ws, "mac-pro").unwrap();
+        merge_bundle_into_store(&win_ws, &initial_bundle, &win_dir).unwrap();
+        let win_alerts_t1 = win_ws.list_alerts().unwrap();
+        assert_eq!(win_alerts_t1.len(), 1);
+        assert!((win_alerts_t1[0].target_price - 140_000.0).abs() < 1e-6);
+        assert_eq!(win_alerts_t1[0].status, "armed");
+
+        // Capture a stale snapshot from Windows at `T1` (including simulating a legacy pre-Wave-D
+        // Windows client where `updated_at_ms == 0`!)
+        let mut stale_win_bundle =
+            SumiWorkspaceBundleV1::build_from_store(&win_ws, "win11-pc").unwrap();
+        stale_win_bundle.payload.alerts[0].updated_at_ms = 0;
+        stale_win_bundle = seal_bundle_from_payload(
+            "win11-pc",
+            stale_win_bundle.exported_at_ms + 50_000,
+            stale_win_bundle.payload,
+        )
+        .unwrap();
+
+        // 2. Mac edits `alert_fpt_t1` target price to `155,000` and pauses it (`paused`)
+        let mut edited = mac_ws.list_alerts().unwrap().remove(0);
+        edited.target_price = 155_000.0;
+        edited.message = "FPT dời mục tiêu lên 155k".to_owned();
+        mac_ws.upsert_alert(&edited).unwrap();
+        mac_ws
+            .set_alert_status("alert_fpt_t1", "paused", None)
+            .unwrap();
+
+        let mac_after_edit = mac_ws.list_alerts().unwrap().remove(0);
+        assert!((mac_after_edit.target_price - 155_000.0).abs() < 1e-6);
+        assert_eq!(mac_after_edit.status, "paused");
+        assert!(mac_after_edit.updated_at_ms > 1_767_000_000_000);
+
+        // 3. Merge stale Windows bundle (`140,000 armed`, even with equal/legacy timestamp!) into Mac
+        //    -> Mac MUST keep `155,000 (paused)` (`0` data loss!)
+        merge_bundle_into_store(&mac_ws, &stale_win_bundle, &mac_dir).unwrap();
+        let mac_after_stale_merge = mac_ws.list_alerts().unwrap().remove(0);
+        assert!(
+            (mac_after_stale_merge.target_price - 155_000.0).abs() < 1e-6,
+            "Stale Windows alert must NEVER overwrite Mac's edited target_price (got {})",
+            mac_after_stale_merge.target_price
+        );
+        assert_eq!(
+            mac_after_stale_merge.status, "paused",
+            "Stale Windows alert must NEVER overwrite Mac's paused status"
+        );
+        assert_eq!(mac_after_stale_merge.message, "FPT dời mục tiêu lên 155k");
+
+        // Also test exact equal timestamp (`remote.updated_at_ms == local.updated_at_ms`): strict `>` must reject overwrite!
+        let mut equal_ts_win_bundle =
+            SumiWorkspaceBundleV1::build_from_store(&win_ws, "win11-pc").unwrap();
+        equal_ts_win_bundle.payload.alerts[0].updated_at_ms = mac_after_stale_merge.updated_at_ms;
+        equal_ts_win_bundle = seal_bundle_from_payload(
+            "win11-pc",
+            Utc::now().timestamp_millis() + 99_000,
+            equal_ts_win_bundle.payload,
+        )
+        .unwrap();
+        merge_bundle_into_store(&mac_ws, &equal_ts_win_bundle, &mac_dir).unwrap();
+        let mac_after_eq_ts = mac_ws.list_alerts().unwrap().remove(0);
+        assert!((mac_after_eq_ts.target_price - 155_000.0).abs() < 1e-6);
+        assert_eq!(mac_after_eq_ts.status, "paused");
+
+        // 4. Sync Mac's updated bundle back to Windows -> Windows upgrades cleanly to `155,000 (paused)`!
+        let fresh_mac_bundle = SumiWorkspaceBundleV1::build_from_store(&mac_ws, "mac-pro").unwrap();
+        merge_bundle_into_store(&win_ws, &fresh_mac_bundle, &win_dir).unwrap();
+        let win_upgraded = win_ws.list_alerts().unwrap().remove(0);
+        assert!((win_upgraded.target_price - 155_000.0).abs() < 1e-6);
+        assert_eq!(win_upgraded.status, "paused");
+    }
+
+    #[tokio::test]
+    async fn wave_d_p0_10b_four_shard_push_pull_under_450kb_core_last_and_full_entity_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mac_data = tmp.path().join("mac_data");
+        let mac_cfg = tmp.path().join("mac_cfg");
+        let win_data = tmp.path().join("win_data");
+        let win_cfg = tmp.path().join("win_cfg");
+        let vault_dir = tmp.path().join("vault");
+        fs::create_dir_all(&mac_data).unwrap();
+        fs::create_dir_all(&mac_cfg).unwrap();
+        fs::create_dir_all(&win_data).unwrap();
+        fs::create_dir_all(&win_cfg).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        let (base_url, stored_rows, push_batches, srv) = spawn_mock_doraemi_v46_server().await;
+        let sumi_cred = vault_dir.join("sumi_doraemi_sync.json");
+        let yumeko_cred = vault_dir.join("yumeko_doraemi_sync.json");
+
+        // Verify unconfigured `doraemi_check_remote_sync_status` returns fast `{ configured: false, needs_pull: false }` without error
+        let unconf = doraemi_check_remote_sync_status(&win_cfg, Some((&sumi_cred, &yumeko_cred)))
+            .await
+            .unwrap();
+        assert!(!unconf.configured);
+        assert!(!unconf.ready_for_cloud_sync);
+        assert!(!unconf.needs_pull);
+
+        let creds = DoraemiSyncCredentials {
+            base_url: base_url.clone(),
+            access_token: "drm_at_wave_d".to_owned(),
+            refresh_token: Some("drm_rt_wave_d".to_owned()),
+            client_id: Some("cli_yumeko_shared".to_owned()),
+            expires_at: Some((Utc::now() + TimeDelta::hours(2)).to_rfc3339()),
+            scope: Some("sync:rw portfolio:read personal:read".to_owned()),
+            auth_mode: "oauth_pkce".to_owned(),
+            device_id: "mac-studio".to_owned(),
+            updated_at: Some(Utc::now().to_rfc3339()),
+            granted_scopes: Vec::new(),
+        };
+        write_vault_json(&yumeko_cred, DORAEMI_VAULT_AAD, &creds).unwrap();
+
+        let mac_ws = WorkspaceStore::open(mac_data.join("sumi_workspace.db")).unwrap();
+        let mac_mem =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&mac_data)), None).unwrap();
+
+        // 1. Seed large multi-domain data exceeding 512 KB total if unsharded:
+        // (a) AI Memory: renamed `[✎]` Sumi AI chat session + 90 rich messages + 80 lessons
+        let renamed_sess = mac_mem
+            .create_companion_chat_session(Some("Cuộc trò chuyện mới"), 1_767_000_010_000)
+            .unwrap();
+        mac_mem
+            .append_companion_chat_message(&CompanionChatMessageDto {
+                message_id: "msg_renamed_0".to_owned(),
+                session_key: renamed_sess.session_key.clone(),
+                role: "user".to_owned(),
+                symbol_context: Some("HOSE:FPT".to_owned()),
+                trading_date: "2026-12-29".to_owned(),
+                content_markdown: "Đánh giá điểm xoay Flip-Zone của FPT tuần này?".to_owned(),
+                engine_source: "deterministic_offline".to_owned(),
+                intent_code: Some("pretrade_symbol_check".to_owned()),
+                action_chips: Vec::new(),
+                agent_action_chips: Vec::new(),
+                referenced_skills: vec!["unified-qmv-pa-synthesis".to_owned()],
+                created_at_ms: 1_767_000_011_000,
+            })
+            .unwrap();
+        mac_mem
+            .rename_companion_chat_session(
+                &renamed_sess.session_key,
+                "Chiến lược FPT & Bán lẻ Q1/2027",
+                1_767_000_020_000,
+            )
+            .unwrap();
+        let filler_md = "Quan sát cấu trúc tích lũy nền giá đi kèm khối lượng cạn kiệt trước khi vượt kháng cự. ".repeat(28);
+        for idx in 1..=90 {
+            mac_mem
+                .append_companion_chat_message(&CompanionChatMessageDto {
+                    message_id: format!("msg_bulk_{idx:03}"),
+                    session_key: sumi_agent_memory::COMPANION_DAILY_SESSION_KEY.to_owned(),
+                    role: if idx % 2 == 0 { "assistant" } else { "user" }.to_owned(),
+                    symbol_context: Some("HOSE:MWG".to_owned()),
+                    trading_date: "2026-12-29".to_owned(),
+                    content_markdown: format!("Phân tích phiên #{idx}: {filler_md}"),
+                    engine_source: "deterministic_offline".to_owned(),
+                    intent_code: None,
+                    action_chips: Vec::new(),
+                    agent_action_chips: Vec::new(),
+                    referenced_skills: Vec::new(),
+                    created_at_ms: 1_767_000_030_000 + (idx as i64) * 100,
+                })
+                .unwrap();
+        }
+        for idx in 1..=60 {
+            mac_mem
+                .record_lesson(&AgentLessonRecord {
+                    lesson_id: format!("les_bulk_{idx:03}"),
+                    decision_id: None,
+                    symbol: Some("HOSE:FPT".to_owned()),
+                    pattern_tag: "flip_zone_retest".to_owned(),
+                    created_date: "2026-12-10".to_owned(),
+                    resolved_date: "2026-12-28".to_owned(),
+                    lesson_markdown: format!(
+                        "Bài học #{idx}: Kiên nhẫn đợi nến rút chân xác nhận tại vùng hỗ trợ Keylevel."
+                    ),
+                    status: "promoted".to_owned(),
+                })
+                .unwrap();
+        }
+
+        // (b) Scorecard (`255` entries -> capped at `240`, keeping `OPEN_PENDING`!) + Nukida audits
+        let mut sc_entries = Vec::new();
+        for idx in 0..250 {
+            let eid = format!("fsc_settled_{idx:03}");
+            let sha = sumi_agent_memory::compute_forward_entry_sha256(
+                "live_eod",
+                "2026-10-15",
+                "HOSE:VCB",
+                "ACTIONABLE_LONG",
+                "LIMIT_TOUCH_LINE",
+                "2/3",
+                90_000.0 + (idx as f64),
+                Some(90_000.0 + (idx as f64)),
+                Some(86_000.0),
+                Some(98_000.0),
+            );
+            sc_entries.push(ForwardShadowEntryDto {
+                entry_id: eid,
+                seal_mode: "live_eod".to_owned(),
+                seal_date: "2026-10-15".to_owned(),
+                sealed_at_ms: 1_760_000_000_000 + (idx as i64),
+                ticker: "HOSE:VCB".to_owned(),
+                money_tier: "DT1".to_owned(),
+                source_actor: "cand_k_armed_t1".to_owned(),
+                strategy_id: "S10".to_owned(),
+                verdict_kind: "ACTIONABLE_LONG".to_owned(),
+                order_type: "LIMIT_TOUCH_LINE".to_owned(),
+                nine_ball_ceiling: "2/3".to_owned(),
+                guard_change_alert: false,
+                vnindex_matched_date: true,
+                blackbox_provenance: "qmv_real".to_owned(),
+                blackbox_stars: 4,
+                signal_close_price: 90_000.0 + (idx as f64),
+                planned_entry_price: Some(90_000.0 + (idx as f64)),
+                stop_loss_price: Some(86_000.0),
+                target_tp1_price: Some(98_000.0),
+                dojo_discipline_score: 90.0,
+                payload_sha256: sha,
+                sha256_valid: true,
+                fill_status: "FILLED_LIMIT".to_owned(),
+                filled_date: Some("2026-10-16".to_owned()),
+                filled_price: Some(90_000.0 + (idx as f64)),
+                ret_t3_net_pct: Some(1.5),
+                ret_t10_net_pct: Some(4.0),
+                ret_t20_net_pct: Some(7.5),
+                realized_r_t20: Some(1.8),
+                mfe_20d_pct: Some(8.2),
+                mae_20d_pct: Some(-1.1),
+                veto_saved_loss: false,
+                status_stage: "COMPLETED_T20".to_owned(),
+                last_graded_bar_date: Some("2026-11-15".to_owned()),
+            });
+        }
+        let open_sha = sumi_agent_memory::compute_forward_entry_sha256(
+            "live_eod",
+            "2026-12-29",
+            "HOSE:FPT",
+            "ACTIONABLE_LONG",
+            "LIMIT_TOUCH_LINE",
+            "2/3",
+            148_000.0,
+            Some(148_000.0),
+            Some(141_000.0),
+            Some(164_000.0),
+        );
+        sc_entries.push(ForwardShadowEntryDto {
+            entry_id: "fsc_open_priority_fpt".to_owned(),
+            seal_mode: "live_eod".to_owned(),
+            seal_date: "2026-12-29".to_owned(),
+            sealed_at_ms: 1_767_000_050_000,
+            ticker: "HOSE:FPT".to_owned(),
+            money_tier: "DT1".to_owned(),
+            source_actor: "cand_k_armed_t1".to_owned(),
+            strategy_id: "S10".to_owned(),
+            verdict_kind: "ACTIONABLE_LONG".to_owned(),
+            order_type: "LIMIT_TOUCH_LINE".to_owned(),
+            nine_ball_ceiling: "2/3".to_owned(),
+            guard_change_alert: false,
+            vnindex_matched_date: true,
+            blackbox_provenance: "qmv_real".to_owned(),
+            blackbox_stars: 5,
+            signal_close_price: 148_000.0,
+            planned_entry_price: Some(148_000.0),
+            stop_loss_price: Some(141_000.0),
+            target_tp1_price: Some(164_000.0),
+            dojo_discipline_score: 96.0,
+            payload_sha256: open_sha,
+            sha256_valid: true,
+            fill_status: "PENDING".to_owned(),
+            filled_date: None,
+            filled_price: None,
+            ret_t3_net_pct: None,
+            ret_t10_net_pct: None,
+            ret_t20_net_pct: None,
+            realized_r_t20: None,
+            mfe_20d_pct: None,
+            mae_20d_pct: None,
+            veto_saved_loss: false,
+            status_stage: "OPEN_PENDING".to_owned(),
+            last_graded_bar_date: None,
+        });
+        mac_mem
+            .merge_forward_shadow_entries_immutable(&sc_entries)
+            .unwrap();
+        mac_ws
+            .upsert_nukida_audit(NukidaFactorAuditRecord {
+                trade_id: 11,
+                ticker: "HOSE:FPT".to_owned(),
+                entry_trigger: sumi_core::journal::NukidaEntryTriggerKind::LimitRetest,
+                internal_factors_mask: 0b0011_0111,
+                external_factors_mask: 0b0000_1111,
+                mfe_max_r_before_sl: 2.8,
+                realized_r: 2.4,
+                net_pnl: 18_500_000.0,
+                is_rule_violation_quarantined: false,
+                violation_reason: String::new(),
+                updated_at_ms: 1_767_000_060_000,
+            })
+            .unwrap();
+
+        // (c) Replay (`25` heavy sessions -> trimmed to `<= 20` & `< 250 KB`) + Dojo Static Samples
+        let heavy_broker_blob = json!({
+            "commands": (0..120).map(|i| json!({"seq": i, "note": "lenh_mo_phong_lich_su_t25_chi_tiet"})).collect::<Vec<_>>()
+        });
+        for idx in 1..=25 {
+            mac_ws
+                .save_replay_session_with_ts(&SavedReplaySessionRecord {
+                    id: format!("rep_heavy_{idx:02}"),
+                    name: format!("Phiên luyện tập #{idx}"),
+                    ticker: "HOSE:FPT".to_owned(),
+                    base_interval: "1D".to_owned(),
+                    tracked_intervals: vec!["1D".to_owned(), "1W".to_owned()],
+                    cursor_timestamp_ms: 1_750_000_000_000 + (idx as i64) * 86_400_000,
+                    speed_multiplier: 2.0,
+                    blind_mode: false,
+                    broker_snapshot_json: Some(heavy_broker_blob.clone()),
+                    updated_at_ms: 1_767_000_100_000 + (idx as i64) * 1_000,
+                })
+                .unwrap();
+        }
+        mac_ws
+            .save_dojo_static_sample(&DojoStaticSampleTag {
+                id: "dojo_smp_fpt_cham2".to_owned(),
+                alias_or_ticker: "HOSE:FPT".to_owned(),
+                cursor_bar_index: 412,
+                pattern_tag: "Flip-Zone Chạm 2 Tiết Cung".to_owned(),
+                entry_mode: "limit_retest".to_owned(),
+                estimated_rr: 2.75,
+                note: "Mẫu chuẩn sách giáo khoa QMV × Medio".to_owned(),
+                created_at_ms: 1_767_000_150_000,
+            })
+            .unwrap();
+
+        // (d) Core entities + ephemeral blind garbage (`MÃ ẨN #9999`) + oversized `paper_broker:*` KV
+        mac_ws
+            .set_kv(
+                "workspace_settings",
+                &json!({
+                    "theme": "dark",
+                    "userActualCapitalVnd": 1_800_000_000_i64,
+                    "panes": [{"id": "pane-0", "ticker": "HOSE:FPT", "interval": "1D"}]
+                }),
+            )
+            .unwrap();
+        mac_ws
+            .set_kv(
+                "paper_broker:MÃ ẨN #9999::1D",
+                &json!({"ephemeral": "MUST_BE_STRIPPED"}),
+            )
+            .unwrap();
+        let big_paper_val = json!({ "pad": "X".repeat(120_000) });
+        for idx in 1..=5 {
+            mac_ws
+                .set_kv_with_ts(
+                    &format!("paper_broker:HOSE:SYM{idx}::1D"),
+                    &big_paper_val,
+                    1_760_000_000_000 + (idx as i64),
+                )
+                .unwrap();
+        }
+        mac_ws
+            .upsert_drawing(SavedDrawingRecord {
+                id: "drw_fpt_core".to_owned(),
+                ticker: "HOSE:FPT".to_owned(),
+                name: "horizontalRayLine".to_owned(),
+                pane_id: "candle_pane".to_owned(),
+                group_id: "user_drawings".to_owned(),
+                points: json!([{"timestamp": 1_767_000_000_000_i64, "value": 146_500.0}]),
+                styles: None,
+                extend_data: None,
+                lock: false,
+                visible: true,
+                mode: "normal".to_owned(),
+                updated_at_ms: 1_767_000_200_000,
+            })
+            .unwrap();
+        mac_ws
+            .upsert_drawing(SavedDrawingRecord {
+                id: "drw_blind_garbage".to_owned(),
+                ticker: "MÃ ẨN #9999".to_owned(),
+                name: "segment".to_owned(),
+                pane_id: "candle_pane".to_owned(),
+                group_id: "user_drawings".to_owned(),
+                points: json!([{"timestamp": 1_700_000_000_000_i64, "value": 100.0}]),
+                styles: None,
+                extend_data: None,
+                lock: false,
+                visible: true,
+                mode: "normal".to_owned(),
+                updated_at_ms: 1_767_000_200_001,
+            })
+            .unwrap();
+
+        // (e) Local KT01 verdict `.json` on Mac -> must push AND pull bidirectionally to Windows!
+        let mac_verdict_dir = mac_data.join("kt01_verdicts/2026-12-29");
+        fs::create_dir_all(&mac_verdict_dir).unwrap();
+        fs::write(
+            mac_verdict_dir.join("FPT_cafebabe.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema_version": "kt01_gate_verdict_v1",
+                "symbol": "FPT",
+                "as_of": "2026-12-29",
+                "verdict": "PASS",
+                "verdict_sha256": "cafebabe11223344556677889900aabbccddeeff0011223344556677889900aa"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Mac pushes to mock Doraemi (which hard-rejects > 512 KB with HTTP 413!)
+        let push_res = doraemi_cloud_push_workspace_and_verdicts(
+            &mac_ws,
+            &mac_data,
+            &mac_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        assert!(push_res.ok);
+        assert_eq!(push_res.verdicts_pushed, 1);
+
+        // Verify pushed batch item order & per-shard < 450 KB ceiling + `"workspace:core"` strictly LAST!
+        {
+            let batches = push_batches.lock().unwrap();
+            assert_eq!(batches.len(), 1);
+            let first_batch = &batches[0];
+            assert_eq!(
+                first_batch.last().map(String::as_str),
+                Some("sumi_workspace_bundle:workspace:core"),
+                "`workspace:core` MUST ALWAYS be the very last item in push batch!"
+            );
+            for expected_shard in [
+                "sumi_workspace_bundle:workspace:ai_memory",
+                "sumi_workspace_bundle:workspace:scorecard_recent",
+                "sumi_workspace_bundle:workspace:replay",
+                "sumi_workspace_bundle:workspace:core",
+            ] {
+                assert!(
+                    first_batch.iter().any(|k| k == expected_shard),
+                    "Missing expected shard {expected_shard} in batch {first_batch:?}"
+                );
+            }
+
+            let rows = stored_rows.lock().unwrap();
+            let mut max_ws_seq = (-1_i64, String::new());
+            for r in rows.iter() {
+                if r["entity_kind"] == DORAEMI_SUMI_WORKSPACE_ENTITY_KIND {
+                    let key = r["entity_key"].as_str().unwrap().to_owned();
+                    let seq = r["revision_seq"].as_i64().unwrap();
+                    let canon_len = serde_json::to_vec(&canonicalize_json(&r["payload_json"]))
+                        .unwrap()
+                        .len();
+                    assert!(
+                        canon_len < DORAEMI_SHARD_SAFE_MAX_BYTES,
+                        "Shard {key} exceeded 450 KB safe ceiling ({canon_len} bytes)"
+                    );
+                    let raw_txt = r["payload_json"].to_string();
+                    assert!(
+                        !raw_txt.contains("MÃ ẨN #9999"),
+                        "Shard {key} leaked ephemeral blind alias `MÃ ẨN #9999`"
+                    );
+                    if seq > max_ws_seq.0 {
+                        max_ws_seq = (seq, key);
+                    }
+                }
+            }
+            assert_eq!(
+                max_ws_seq.1, DORAEMI_SHARD_KEY_CORE,
+                "`workspace:core` MUST hold the highest revision_seq for backward compatibility!"
+            );
+        }
+
+        // 3. Clean-slate Windows checks `/sync/v1/status` (`< 1 KB`) -> `needs_pull == true`!
+        let win_ws = WorkspaceStore::open(win_data.join("sumi_workspace.db")).unwrap();
+        let pre_pull_check =
+            doraemi_check_remote_sync_status(&win_cfg, Some((&sumi_cred, &yumeko_cred)))
+                .await
+                .unwrap();
+        assert!(pre_pull_check.configured);
+        assert!(pre_pull_check.ready_for_cloud_sync);
+        assert_eq!(pre_pull_check.local_last_revision_seq, 0);
+        assert_eq!(
+            pre_pull_check.remote_head_revision_seq,
+            push_res.head_revision_seq
+        );
+        assert!(pre_pull_check.needs_pull);
+
+        // 4. Windows pulls & merges all 4 shards + KT01 verdict!
+        let pull_res = doraemi_cloud_pull_workspace(
+            &win_ws,
+            &win_data,
+            &win_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        assert!(pull_res.ok);
+        assert!(pull_res.merged);
+
+        // Verify `workspace:core` entities on Windows (`workspace_settings` preserved despite shedding heavy `paper_broker:*`)
+        let win_settings = win_ws.get_kv("workspace_settings").unwrap().unwrap();
+        assert_eq!(
+            win_settings["userActualCapitalVnd"],
+            json!(1_800_000_000_i64)
+        );
+        assert_eq!(win_ws.list_drawings("HOSE:FPT").unwrap().len(), 1);
+        assert!(win_ws.list_drawings("MÃ ẨN #9999").unwrap().is_empty());
+
+        // Verify `workspace:ai_memory` on Windows: renamed `[✎]` session title restored `1:1`!
+        let win_mem =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&win_data)), None).unwrap();
+        let win_sessions = win_mem.list_companion_chat_sessions(50).unwrap();
+        let restored_renamed = win_sessions
+            .iter()
+            .find(|s| s.session_key == renamed_sess.session_key)
+            .expect("Renamed chat session must exist on Windows");
+        assert_eq!(
+            restored_renamed.title, "Chiến lược FPT & Bán lẻ Q1/2027",
+            "Renamed Sumi AI session title must sync 1:1 to Windows!"
+        );
+
+        // Verify `workspace:scorecard_recent` (`<= 240`, `OPEN_PENDING` prioritized!) + `nukida_journal_audits`
+        let win_sc = win_mem.get_forward_scorecard_dashboard("live_eod").unwrap();
+        assert_eq!(win_sc.total_sealed_entries, 240);
+        assert!(
+            win_sc
+                .entries
+                .iter()
+                .any(|e| e.entry_id == "fsc_open_priority_fpt" && e.status_stage == "OPEN_PENDING"),
+            "Open pending Forward Scorecard entry must never be evicted by older settled entries"
+        );
+        let win_nukida = win_ws.list_nukida_audits("HOSE:FPT").unwrap();
+        assert_eq!(win_nukida.len(), 1);
+        assert_eq!(win_nukida[0].trade_id, 11);
+
+        // Verify `workspace:replay` (`<= 20` newest replay sessions + Dojo static samples!)
+        let win_replays = win_ws.list_replay_sessions().unwrap();
+        assert!(!win_replays.is_empty() && win_replays.len() <= 20);
+        assert!(win_replays.iter().any(|r| r.id == "rep_heavy_25"));
+        let win_dojo_samples = win_ws.list_dojo_static_samples(100).unwrap();
+        assert_eq!(win_dojo_samples.len(), 1);
+        assert_eq!(win_dojo_samples[0].id, "dojo_smp_fpt_cham2");
+        assert_eq!(
+            win_dojo_samples[0].pattern_tag,
+            "Flip-Zone Chạm 2 Tiết Cung"
+        );
+
+        // Verify bidirectional `sumi_kt01_verdict` pull materialized `.json` + `manifest.json` on Windows!
+        assert!(
+            win_data
+                .join("kt01_verdicts/2026-12-29/FPT_cafebabe.json")
+                .is_file(),
+            "KT01 verdict .json must be pulled onto Windows disk!"
+        );
+        assert!(
+            win_data
+                .join("kt01_verdicts/2026-12-29/manifest.json")
+                .is_file(),
+            "KT01 verdict day directory manifest.json must be updated on Windows!"
+        );
+
+        // 5. Post-pull `/sync/v1/status` check on Windows -> `needs_pull == false`!
+        let post_pull_check =
+            doraemi_check_remote_sync_status(&win_cfg, Some((&sumi_cred, &yumeko_cred)))
+                .await
+                .unwrap();
+        assert!(!post_pull_check.needs_pull);
+        assert_eq!(
+            post_pull_check.local_last_revision_seq,
+            post_pull_check.remote_head_revision_seq
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave_d_p1_15_concurrent_offline_watchlist_union_and_user_capital_field_protection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mac_data = tmp.path().join("mac_data");
+        let mac_cfg = tmp.path().join("mac_cfg");
+        let win_data = tmp.path().join("win_data");
+        let win_cfg = tmp.path().join("win_cfg");
+        let vault_dir = tmp.path().join("vault");
+        fs::create_dir_all(&mac_data).unwrap();
+        fs::create_dir_all(&mac_cfg).unwrap();
+        fs::create_dir_all(&win_data).unwrap();
+        fs::create_dir_all(&win_cfg).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        let (base_url, _rows, _batches, srv) = spawn_mock_doraemi_v46_server().await;
+        let sumi_cred = vault_dir.join("sumi_doraemi_sync.json");
+        let yumeko_cred = vault_dir.join("yumeko_doraemi_sync.json");
+        let creds = DoraemiSyncCredentials {
+            base_url,
+            access_token: "drm_at_p1_15".to_owned(),
+            refresh_token: Some("drm_rt_p1_15".to_owned()),
+            client_id: Some("cli_yumeko_shared".to_owned()),
+            expires_at: Some((Utc::now() + TimeDelta::hours(2)).to_rfc3339()),
+            scope: Some("sync:rw".to_owned()),
+            auth_mode: "oauth_pkce".to_owned(),
+            device_id: "shared-vault".to_owned(),
+            updated_at: Some(Utc::now().to_rfc3339()),
+            granted_scopes: Vec::new(),
+        };
+        write_vault_json(&yumeko_cred, DORAEMI_VAULT_AAD, &creds).unwrap();
+
+        let mac_ws = WorkspaceStore::open(mac_data.join("sumi_workspace.db")).unwrap();
+        let win_ws = WorkspaceStore::open(win_data.join("sumi_workspace.db")).unwrap();
+
+        // T0: Initial baseline synced to both Mac & Windows (`wl_swing` has `[HOSE:FPT, HOSE:SSI]`, `userActualCapitalVnd: null`)
+        mac_ws
+            .create_watchlist("wl_swing", "Rổ Tích Sản Chủ Lực")
+            .unwrap();
+        mac_ws.add_watchlist_symbol("wl_swing", "HOSE:FPT").unwrap();
+        mac_ws.add_watchlist_symbol("wl_swing", "HOSE:SSI").unwrap();
+        mac_ws
+            .set_kv(
+                "workspace_settings",
+                &json!({
+                    "theme": "dark",
+                    "panes": [{"id": "pane-0", "ticker": "HOSE:FPT", "interval": "1D"}],
+                    "userActualCapitalVnd": null
+                }),
+            )
+            .unwrap();
+        doraemi_cloud_push_workspace_and_verdicts(
+            &mac_ws,
+            &mac_data,
+            &mac_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        doraemi_cloud_pull_workspace(
+            &win_ws,
+            &win_data,
+            &win_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+
+        // T1 (Mac): Adds `HOSE:DGC`, removes `HOSE:SSI`, and sets `userActualCapitalVnd = 1_500_000_000`
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        mac_ws.add_watchlist_symbol("wl_swing", "HOSE:DGC").unwrap();
+        mac_ws
+            .remove_watchlist_symbol("wl_swing", "HOSE:SSI")
+            .unwrap();
+        mac_ws
+            .set_kv(
+                "workspace_settings",
+                &json!({
+                    "theme": "dark",
+                    "panes": [{"id": "pane-0", "ticker": "HOSE:FPT", "interval": "1D"}],
+                    "userActualCapitalVnd": 1_500_000_000_i64,
+                    "screenerLastFilter": {"exchange": "QMV60"},
+                    "rrgScope": "QMV30"
+                }),
+            )
+            .unwrap();
+
+        // T2 > T1 (Windows offline!): Adds `HOSE:FRT` to `wl_swing` AND merely clicks ticker `HOSE:VCB`
+        // (saving `workspace_settings` with `userActualCapitalVnd: null` at a NEWER timestamp `T2 > T1`!)
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        win_ws.add_watchlist_symbol("wl_swing", "HOSE:FRT").unwrap();
+        win_ws
+            .set_kv(
+                "workspace_settings",
+                &json!({
+                    "theme": "dark",
+                    "panes": [{"id": "pane-0", "ticker": "HOSE:VCB", "interval": "1D"}],
+                    "userActualCapitalVnd": null
+                }),
+            )
+            .unwrap();
+
+        // Bidirectional cloud sync: Mac pushes -> Windows pushes (pull-merge-push) -> Mac pulls
+        doraemi_cloud_push_workspace_and_verdicts(
+            &mac_ws,
+            &mac_data,
+            &mac_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        doraemi_cloud_push_workspace_and_verdicts(
+            &win_ws,
+            &win_data,
+            &win_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+        doraemi_cloud_pull_workspace(
+            &mac_ws,
+            &mac_data,
+            &mac_cfg,
+            Some((&sumi_cred, &yumeko_cred)),
+        )
+        .await
+        .unwrap();
+
+        // Verify BOTH Mac and Windows converged to BOTH `HOSE:DGC` AND `HOSE:FRT` (and deleted `HOSE:SSI` did NOT resurrect!)
+        for (label, ws) in [("Mac", &mac_ws), ("Windows", &win_ws)] {
+            let wl = ws
+                .list_watchlists()
+                .unwrap()
+                .into_iter()
+                .find(|w| w.id == "wl_swing")
+                .unwrap();
+            assert!(
+                wl.tickers.contains(&"HOSE:DGC".to_owned()),
+                "{label} watchlist must retain Mac's offline addition HOSE:DGC (got {:?})",
+                wl.tickers
+            );
+            assert!(
+                wl.tickers.contains(&"HOSE:FRT".to_owned()),
+                "{label} watchlist must retain Windows's offline addition HOSE:FRT (got {:?})",
+                wl.tickers
+            );
+            assert!(
+                !wl.tickers.contains(&"HOSE:SSI".to_owned()),
+                "{label} watchlist must NOT resurrect Mac's deleted HOSE:SSI (got {:?})",
+                wl.tickers
+            );
+
+            let settings = ws.get_kv("workspace_settings").unwrap().unwrap();
+            assert_eq!(
+                settings["userActualCapitalVnd"],
+                json!(1_500_000_000_i64),
+                "{label} must preserve Mac's userActualCapitalVnd = 1.5B against Windows's newer ticker click!"
+            );
+            assert_eq!(
+                settings["screenerLastFilter"],
+                json!({"exchange": "QMV60"}),
+                "{label} must preserve screenerLastFilter"
+            );
+            assert_eq!(settings["rrgScope"], json!("QMV30"));
+            assert_eq!(
+                settings["panes"][0]["ticker"],
+                json!("HOSE:VCB"),
+                "{label} must adopt Windows's newer panes[0].ticker = HOSE:VCB"
+            );
+        }
+
+        srv.abort();
     }
 }

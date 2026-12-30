@@ -251,6 +251,12 @@ export const App: React.FC = () => {
           }
         },
       ),
+      listen<{ merged?: boolean; syncedAtMs?: number } | null>(
+        'sumi://cloud-sync-pulled',
+        (ev) => {
+          void useWorkspaceStore.getState().handleBackendCloudSyncPulledEvent(ev.payload)
+        },
+      ),
     ])
       .then((fns) => {
         if (disposed) {
@@ -367,6 +373,41 @@ export const App: React.FC = () => {
     return () => {
       window.clearTimeout(startupSettleTimer)
       window.clearInterval(timer)
+    }
+  }, [])
+
+  // 2c. 0-Click Cloud Sync Window Lifecycle: `< 1 KB` Remote Check on Focus (>= 45s cooldown) & Flush on Close
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onWindowFocus = () => {
+      if (!api.isTauriRuntime()) return
+      void useWorkspaceStore.getState().checkAndAutoPullCloudIfNewer()
+    }
+    const onVisibilityChange = () => {
+      if (
+        api.isTauriRuntime() &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible'
+      ) {
+        void useWorkspaceStore.getState().checkAndAutoPullCloudIfNewer()
+      }
+    }
+    const onWindowUnload = () => {
+      void useWorkspaceStore.getState().flushPendingWritesBeforeUnload()
+    }
+    window.addEventListener('focus', onWindowFocus)
+    window.addEventListener('pagehide', onWindowUnload)
+    window.addEventListener('beforeunload', onWindowUnload)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+    return () => {
+      window.removeEventListener('focus', onWindowFocus)
+      window.removeEventListener('pagehide', onWindowUnload)
+      window.removeEventListener('beforeunload', onWindowUnload)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
     }
   }, [])
 

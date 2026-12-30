@@ -732,6 +732,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       paneRef.current.adjustment,
     )
     void api.upsertDrawing(record)
+    useWorkspaceStore.getState().scheduleCloudAutoPush()
     drawingSyncBus.emit({
       kind: 'upsert',
       sourceSlotId: paneRef.current.slotId,
@@ -814,6 +815,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             return
           }
           void api.deleteDrawing(paneRef.current.ticker, ev.overlay.id)
+          useWorkspaceStore.getState().scheduleCloudAutoPush()
           drawingSyncBus.emit({
             kind: 'delete',
             sourceSlotId: paneRef.current.slotId,
@@ -839,6 +841,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'created', record: rec }]
               redoStackRef.current = []
               void api.upsertDrawing(rec)
+              useWorkspaceStore.getState().scheduleCloudAutoPush()
               drawingSyncBus.emit({
                 kind: 'upsert',
                 sourceSlotId: paneRef.current.slotId,

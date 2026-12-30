@@ -25,6 +25,9 @@ class DrawingSyncBus {
   }
 
   emit(ev: DrawingSyncEvent, broadcastCrossWindow = true, forceBroadcast = false): void {
+    if (broadcastCrossWindow) {
+      useWorkspaceStore.getState().scheduleCloudAutoPush()
+    }
     const isAgentSource = ev.sourceSlotId === '__sumi_agent__'
     if (!isAgentSource && !forceBroadcast && !useWorkspaceStore.getState().sync.drawings) return
     for (const [slotId, fn] of this.listeners.entries()) {

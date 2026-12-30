@@ -37,6 +37,7 @@ import type {
   DomLadderSnapshot,
   DoraemiCloudPullResultDto,
   DoraemiCloudPushResultDto,
+  DoraemiRemoteSyncCheckDto,
   DoraemiTransportStatusDto,
   ExportBacktestHtmlResponse,
   ExportBundleResponse,
@@ -460,6 +461,13 @@ export async function syncFolderNow(folderPath?: string | null): Promise<Bidirec
 export async function syncGetDoraemiStatus(): Promise<DoraemiTransportStatusDto> {
   if (!isTauriRuntime()) return webFallbackApi.syncGetStatus().doraemiTransport
   return invoke<DoraemiTransportStatusDto>('sync_get_doraemi_status')
+}
+
+export async function syncDoraemiCheckRemoteStatus(): Promise<DoraemiRemoteSyncCheckDto> {
+  return coalesceInFlightRead('sync_doraemi_check_remote_status', async () => {
+    if (!isTauriRuntime()) return webFallbackApi.syncDoraemiCheckRemoteStatus()
+    return invoke<DoraemiRemoteSyncCheckDto>('sync_doraemi_check_remote_status')
+  })
 }
 
 export async function syncDoraemiPushNow(): Promise<DoraemiCloudPushResultDto> {

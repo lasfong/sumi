@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Clock,
   Cloud,
+  CloudOff,
   Columns2,
   Database,
   Download,
@@ -56,9 +57,63 @@ import {
   useWorkspaceStore,
   type TimezoneMode,
 } from '../store/workspaceStore'
-import type { ChartStyleKind, GridLayoutKind, PriceScaleKind } from '../types/market'
+import type {
+  ChartStyleKind,
+  CloudSyncActivityState,
+  GridLayoutKind,
+  PriceScaleKind,
+} from '../types/market'
 import { formatShortcut } from '../utils/platform'
 import { resolveEffectiveShowVnBands } from '../utils/vnMarket'
+
+export interface CloudSyncIndicatorMeta {
+  status: 'synced' | 'syncing' | 'offline' | 'error' | 'idle'
+  titleVi: string
+  colorVar: string
+}
+
+export function resolveCloudSyncIndicatorMeta(params: {
+  offlineMode: boolean
+  cloudSyncActivity: CloudSyncActivityState
+  readyForCloudPush: boolean
+}): CloudSyncIndicatorMeta {
+  if (params.offlineMode || params.cloudSyncActivity === 'offline') {
+    return {
+      status: 'offline',
+      titleVi: 'Ngoại tuyến — tạm dừng đồng bộ đám mây tự động',
+      colorVar: 'var(--tv-text-muted)',
+    }
+  }
+  if (
+    params.cloudSyncActivity === 'syncing' ||
+    params.cloudSyncActivity === 'checking'
+  ) {
+    return {
+      status: 'syncing',
+      titleVi: '⟳ Đang đồng bộ đám mây...',
+      colorVar: 'var(--tv-accent-text)',
+    }
+  }
+  if (params.cloudSyncActivity === 'error') {
+    return {
+      status: 'error',
+      titleVi: '⚠ Tạm gián đoạn đồng bộ đám mây Doraemi — sẽ tự thử lại khi có thay đổi mới',
+      colorVar: 'var(--tv-warn-text)',
+    }
+  }
+  if (params.cloudSyncActivity === 'synced' || params.readyForCloudPush) {
+    return {
+      status: 'synced',
+      titleVi: '☁ Đã đồng bộ tự động với Doraemi',
+      colorVar: 'var(--tv-up-text)',
+    }
+  }
+  return {
+    status: 'idle',
+    titleVi: 'Lưu tự động trên máy (chưa kết nối Doraemi Cloud)',
+    colorVar: 'var(--tv-text-muted)',
+  }
+}
 
 const CHART_STYLE_OPTIONS: Array<{ key: ChartStyleKind; label: string }> = [
   { key: 'candle_solid', label: 'Nến Nhật (Candles)' },
@@ -87,6 +142,7 @@ export const TopHeader: React.FC = () => {
   const showVnSessionBreaks = useWorkspaceStore((s) => s.showVnSessionBreaks)
   const dataStatus = useWorkspaceStore((s) => s.dataStatus)
   const syncStatus = useWorkspaceStore((s) => s.syncStatus)
+  const cloudSyncActivity = useWorkspaceStore((s) => s.cloudSyncActivity)
   const importingCafeF = useWorkspaceStore((s) => s.importingCafeF)
   const syncingCatalog = useWorkspaceStore((s) => s.syncingCatalog)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
@@ -1221,6 +1277,11 @@ export const TopHeader: React.FC = () => {
             const desyncCount = !isBlindMasked
               ? (dataStatus?.desyncedHoldingSymbols?.length ?? 0)
               : 0
+            const cloudBadge = resolveCloudSyncIndicatorMeta({
+              offlineMode: Boolean(dataStatus?.offlineMode),
+              cloudSyncActivity,
+              readyForCloudPush: Boolean(syncStatus?.doraemiTransport?.readyForCloudPush),
+            })
             return (
               <button
                 type="button"
@@ -1246,18 +1307,38 @@ export const TopHeader: React.FC = () => {
                     ? 'Đang đồng bộ dữ liệu thị trường...'
                     : desyncCount > 0
                       ? `Cảnh báo: ${desyncCount} mã trong Danh mục chưa đồng bộ đủ Splits + Raw — bấm mở Trung tâm Dữ liệu`
-                      : 'Trung tâm Dữ liệu 4 nguồn (OHLCV · BCTC 59 cột · Danh mục MBS · QMV Yumeko) & Sao lưu trên máy'
+                      : `Trung tâm Dữ liệu 4 nguồn (OHLCV · BCTC 59 cột · Danh mục MBS · QMV Yumeko) & Sao lưu trên máy · ${cloudBadge.titleVi}`
                 }
               >
-                {isAnySyncRunning ? (
-                  <RefreshCw aria-hidden="true" className="w-3.5 h-3.5 animate-spin" style={{ color: 'var(--tv-up-text)' }} />
-                ) : (
-                  <Database
-                    aria-hidden="true"
-                    className="w-3.5 h-3.5"
-                    style={{ color: desyncCount > 0 ? 'var(--tv-warn-text)' : undefined }}
-                  />
-                )}
+                <span className="relative inline-flex items-center justify-center w-3.5 h-3.5 shrink-0">
+                  {isAnySyncRunning ? (
+                    <RefreshCw aria-hidden="true" className="w-3.5 h-3.5 animate-spin" style={{ color: 'var(--tv-up-text)' }} />
+                  ) : (
+                    <Database
+                      aria-hidden="true"
+                      className="w-3.5 h-3.5"
+                      style={{ color: desyncCount > 0 ? 'var(--tv-warn-text)' : undefined }}
+                    />
+                  )}
+                  <span
+                    data-testid="cloud-sync-status-indicator"
+                    data-cloud-status={cloudBadge.status}
+                    title={cloudBadge.titleVi}
+                    className="absolute -top-1 -right-1 inline-flex items-center justify-center rounded-sm px-[1px]"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-panel)',
+                      color: cloudBadge.colorVar,
+                    }}
+                  >
+                    {cloudBadge.status === 'syncing' ? (
+                      <RefreshCw aria-hidden="true" className="w-2 h-2 animate-spin" />
+                    ) : cloudBadge.status === 'offline' ? (
+                      <CloudOff aria-hidden="true" className="w-2 h-2" />
+                    ) : (
+                      <Cloud aria-hidden="true" className="w-2 h-2" />
+                    )}
+                  </span>
+                </span>
                 <span className="2xl:hidden whitespace-nowrap">
                   {shortDdMm ?? 'Data'}
                 </span>
@@ -1861,6 +1942,7 @@ export const TopHeader: React.FC = () => {
                               disabled={syncBusy}
                               onClick={() => {
                                 setSyncBusy(true)
+                                useWorkspaceStore.setState({ cloudSyncActivity: 'syncing' })
                                 void api
                                   .syncDoraemiPushNow()
                                   .then(async (res) => {
@@ -1872,12 +1954,19 @@ export const TopHeader: React.FC = () => {
                                     } else {
                                       await useWorkspaceStore.getState().refreshCompanionData(false)
                                     }
+                                    useWorkspaceStore.setState({
+                                      cloudSyncActivity: 'synced',
+                                      lastCloudAutoSyncedAtMs: res.syncedAtMs || Date.now(),
+                                    })
                                     pushToast(
                                       'success',
                                       `${res.pulledAndMergedBeforePush ? 'Đã kéo gộp & đẩy' : 'Đã đẩy'} lên Doraemi (rev #${res.headRevisionSeq} · ${res.verdictsPushed} KT01 · SHA ${res.pushedSha256.slice(0, 8)})`,
                                     )
                                   })
-                                  .catch((err) => pushToast('error', String(err)))
+                                  .catch((err) => {
+                                    useWorkspaceStore.setState({ cloudSyncActivity: 'error' })
+                                    pushToast('error', String(err))
+                                  })
                                   .finally(() => setSyncBusy(false))
                               }}
                               className="min-h-[30px] flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer disabled:opacity-50"
@@ -1890,6 +1979,7 @@ export const TopHeader: React.FC = () => {
                               disabled={syncBusy}
                               onClick={() => {
                                 setSyncBusy(true)
+                                useWorkspaceStore.setState({ cloudSyncActivity: 'syncing' })
                                 void api
                                   .syncDoraemiPullNow()
                                   .then(async (res) => {
@@ -1907,6 +1997,10 @@ export const TopHeader: React.FC = () => {
                                           .catch(() => {}),
                                       ])
                                     }
+                                    useWorkspaceStore.setState({
+                                      cloudSyncActivity: 'synced',
+                                      lastCloudAutoSyncedAtMs: res.syncedAtMs || Date.now(),
+                                    })
                                     pushToast(
                                       'success',
                                       res.merged
@@ -1914,7 +2008,10 @@ export const TopHeader: React.FC = () => {
                                         : `Doraemi chưa có bản đồng bộ mới hơn (rev #${res.headRevisionSeq})`,
                                     )
                                   })
-                                  .catch((err) => pushToast('error', String(err)))
+                                  .catch((err) => {
+                                    useWorkspaceStore.setState({ cloudSyncActivity: 'error' })
+                                    pushToast('error', String(err))
+                                  })
                                   .finally(() => setSyncBusy(false))
                               }}
                               className="flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50"

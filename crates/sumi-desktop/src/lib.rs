@@ -54,10 +54,61 @@ pub fn run() {
 
             let data_dir_for_ipc = app_state.data_dir.clone();
             let blind_worker_reaper = app_state.agent_blind_acp_worker.clone();
+            let app_handle_for_cloud_pull = app.handle().clone();
             let app_handle_for_prewarm = app.handle().clone();
             let app_handle_for_rrg_prewarm = app.handle().clone();
             let app_handle_for_auto_backup = app.handle().clone();
             app.manage(app_state);
+
+            // Wave D (`[UX-01]`): Non-blocking `+600ms` startup Doraemi `/sync/v1/status` check & auto-pull
+            // (`0` window-open blocking, `0` OS launchd/cron). Emits `"sumi://cloud-sync-pulled"` on merge.
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                let Some(st) = app_handle_for_cloud_pull.try_state::<AppState>() else {
+                    return;
+                };
+                if st.offline_mode.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let replay_blind_active = {
+                    let rg = st.replay.lock().await;
+                    rg.as_ref().is_some_and(|rt| {
+                        rt.controller.is_active()
+                            && rt
+                                .blind_drill
+                                .as_ref()
+                                .is_some_and(|b| b.enabled && !b.revealed)
+                    })
+                };
+                if replay_blind_active {
+                    return;
+                }
+                let transport_st = sync::inspect_doraemi_transport_status();
+                if !transport_st.configured || !transport_st.ready_for_cloud_push {
+                    return;
+                }
+                let cfg_dir = st.config_dir.clone();
+                let Ok(check) = sync::doraemi_check_remote_sync_status(&cfg_dir, None).await else {
+                    return;
+                };
+                if check.ready_for_cloud_sync && check.needs_pull {
+                    let ws = st.workspace.clone();
+                    let data_dir = st.data_dir.clone();
+                    if let Ok(pull_res) =
+                        sync::doraemi_cloud_pull_workspace(&ws, &data_dir, &cfg_dir, None).await
+                    {
+                        if pull_res.merged {
+                            commands::sync::invalidate_runtime_caches_after_workspace_mutation(
+                                &st, false,
+                            )
+                            .await;
+                        }
+                        use tauri::Emitter;
+                        let _ =
+                            app_handle_for_cloud_pull.emit("sumi://cloud-sync-pulled", &pull_res);
+                    }
+                }
+            });
 
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
@@ -143,6 +194,7 @@ pub fn run() {
             commands::sync::sync_configure_folder,
             commands::sync::sync_folder_now,
             commands::sync::sync_get_doraemi_status,
+            commands::sync::sync_doraemi_check_remote_status,
             commands::sync::sync_doraemi_push_now,
             commands::sync::sync_doraemi_pull_now,
             commands::sync::sync_doraemi_login_oauth,
@@ -312,6 +364,51 @@ pub fn run() {
         }
         tauri::RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<AppState>() {
+                state.workspace.checkpoint_wal_passive();
+                if !state
+                    .offline_mode
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let transport_st = sync::inspect_doraemi_transport_status();
+                    if transport_st.configured && transport_st.ready_for_cloud_push {
+                        let cfg = sync::load_sync_config(&state.config_dir);
+                        let is_dirty =
+                            sync::SumiWorkspaceBundleV1::build_doraemi_shards_from_store(
+                                &state.workspace,
+                                &cfg.device_id,
+                            )
+                            .ok()
+                            .and_then(|shards| {
+                                shards
+                                    .into_iter()
+                                    .find(|(k, _)| k == sync::DORAEMI_SHARD_KEY_CORE)
+                                    .map(|(_, b)| b.payload_sha256)
+                            })
+                            .is_some_and(|core_sha| {
+                                cfg.last_synced_sha256.as_deref() != Some(core_sha.as_str())
+                            });
+                        if is_dirty {
+                            let ws = state.workspace.clone();
+                            let data_dir = state.data_dir.clone();
+                            let cfg_dir = state.config_dir.clone();
+                            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+                            std::thread::spawn(move || {
+                                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                {
+                                    let _ = rt.block_on(
+                                        sync::doraemi_cloud_push_workspace_and_verdicts(
+                                            &ws, &data_dir, &cfg_dir, None,
+                                        ),
+                                    );
+                                }
+                                let _ = done_tx.send(());
+                            });
+                            let _ = done_rx.recv_timeout(std::time::Duration::from_millis(2_500));
+                        }
+                    }
+                }
                 deeplink::cleanup_runtime_lock_if_owned(&state.data_dir);
             }
         }
@@ -428,6 +525,7 @@ mod tests {
                 last_fired_bar_ts: None,
                 created_at_ms: 1700000000000,
                 triggered_at_ms: None,
+                updated_at_ms: 1700000000000,
             })
             .unwrap();
         store

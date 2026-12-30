@@ -9,6 +9,7 @@ import type {
   BrokerStateSnapshot,
   ChartPaneConfig,
   ChartStyleKind,
+  CloudSyncActivityState,
   CompanionFocusCard,
   CompanionFocusCardInput,
   CompanionChatSessionSummaryDto,
@@ -99,6 +100,8 @@ import {
   DEFAULT_COMPANION_TOP_CARD_HEIGHT,
   DEFAULT_SUMI_AGENT_WIDTH,
   LAYOUT_GEOMETRY_STORAGE_KEY,
+  RRG_SCOPE_STORAGE_KEY,
+  SCREENER_LAST_FILTER_STORAGE_KEY,
   UI_MODE_CACHE_STORAGE_KEY,
   VN_BOARD_LOT_SHARES,
   applyThemeToDocument,
@@ -113,12 +116,20 @@ import {
   mergeWatchlistSnapshotPreservingLiveQuote,
   parseIctMinutesSinceMidnight,
   persistDeviceLayoutGeometry,
+  readCachedRrgScope,
+  readCachedScreenerLastFilter,
   readCachedUiMode,
   readDeviceLayoutGeometry,
   readPersistedAutoSettleYmd,
   reconcileQuotesMapWithVnSessionClock,
+  sanitizeRrgScopeCode,
+  sanitizeScreenerLastFilterRecord,
+  sanitizeSettingsFieldUpdatedAtMs,
   scaleArmedOrderForUserCapital,
   snapQuickLimitOrderToVenue,
+  stampSettingsFieldTimestamps,
+  writeCachedRrgScope,
+  writeCachedScreenerLastFilter,
   writeCachedUiMode,
   writePersistedAutoSettleYmd,
   type CompanionLayoutPreset,
@@ -155,7 +166,10 @@ export {
   INDICATOR_COLOR_PALETTE,
   LAYOUT_GEOMETRY_STORAGE_KEY,
   LEGACY_SEEDED_V22_TEMPLATE_IDS,
+  RRG_SCOPE_STORAGE_KEY,
+  SCREENER_LAST_FILTER_STORAGE_KEY,
   UI_MODE_CACHE_STORAGE_KEY,
+  buildWorkspaceSettingsPayload,
   clampCompanionLeftWidth,
   clampCompanionTopCardHeight,
   clampSumiAgentDrawerWidth,
@@ -168,14 +182,22 @@ export {
   normalizePlanNoteTickerKey,
   parseIctMinutesSinceMidnight,
   persistDeviceLayoutGeometry,
+  readCachedRrgScope,
+  readCachedScreenerLastFilter,
   readCachedUiMode,
   readDeviceLayoutGeometry,
   readPersistedAutoSettleYmd,
   reconcileQuotesMapWithVnSessionClock,
   resolveSymbolPlanNote,
+  sanitizeRrgScopeCode,
+  sanitizeScreenerLastFilterRecord,
+  sanitizeSettingsFieldUpdatedAtMs,
   sanitizeSymbolPlanNoteTombstonesMap,
   sanitizeSymbolPlanNotesMap,
   scaleArmedOrderForUserCapital,
+  stampSettingsFieldTimestamps,
+  writeCachedRrgScope,
+  writeCachedScreenerLastFilter,
   writeCachedUiMode,
   writePersistedAutoSettleYmd,
 }
@@ -310,6 +332,8 @@ export interface WorkspaceState {
   replaySessions: SavedReplaySessionRecord[]
   dataStatus: DataStatusResponse | null
   syncStatus: SyncStatusDto | null
+  cloudSyncActivity: CloudSyncActivityState
+  lastCloudAutoSyncedAtMs: number | null
   importingCafeF: boolean
   syncingCatalog: boolean
   syncingEod: boolean
@@ -323,6 +347,9 @@ export interface WorkspaceState {
   inspectorUseYumekoQmvReal: boolean
   userActualCapitalVnd: number | null
   lastInspectorSimNavVnd: number
+  screenerLastFilter: Record<string, unknown> | null
+  rrgScope: string
+  settingsFieldUpdatedAtMs: Record<string, number>
 
   // Causal Bar Replay state
   replay: ReplaySnapshotResponse | null
@@ -454,6 +481,14 @@ export interface WorkspaceState {
   setInspectorUseYumekoQmvReal: (enabled: boolean) => void
   setUserActualCapitalVnd: (vnd: number | null) => void
   setLastInspectorSimNavVnd: (navVnd: number) => void
+  setScreenerLastFilter: (filter: Record<string, unknown>) => void
+  setRrgScope: (scope: string) => void
+  scheduleCloudAutoPush: () => void
+  checkAndAutoPullCloudIfNewer: (options?: { force?: boolean }) => Promise<boolean>
+  handleBackendCloudSyncPulledEvent: (
+    payload?: { merged?: boolean; syncedAtMs?: number } | null,
+  ) => Promise<void>
+  flushPendingWritesBeforeUnload: () => Promise<boolean>
   submitQuickBracket: (kind: 'sl' | 'tp', rawPrice: number) => Promise<void>
 
   setRightPanelOpen: (open: boolean) => void
@@ -656,12 +691,26 @@ export interface WorkspaceState {
   startRealCampaignDojoReplay: (canonicalTicker: string, entryDate: string) => Promise<void>
 }
 
+export const CLOUD_AUTO_PUSH_DEBOUNCE_MS = 2_500
+export const CLOUD_REMOTE_CHECK_COOLDOWN_MS = 45_000
+
 let persistTimer: number | null = null
+let pendingSettingsDirty = false
+let pendingCloudAutoPushTimer: ReturnType<typeof setTimeout> | null = null
+let pendingCloudAutoPushQueuedAfterInFlight = false
+let cloudSyncInFlight = false
+let lastCloudRemoteCheckAtMs = 0
+let startupCloudSyncTimer: number | null = null
 const lastFlashTsByTicker = new Map<string, number>()
 const announcedDueReminderKeys = new Set<string>()
 const dismissedDueReminderIds = new Set<string>()
 
+function isDetachedAuxWindow(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.location?.search?.includes('detached=1'))
+}
+
 function cancelPendingPersistSettings(): void {
+  pendingSettingsDirty = false
   if (persistTimer !== null) {
     if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
       window.clearTimeout(persistTimer)
@@ -673,21 +722,60 @@ function cancelPendingPersistSettings(): void {
 }
 
 async function flushPendingPersistSettings(state: WorkspaceState): Promise<void> {
-  if (persistTimer === null) return
+  if (persistTimer === null && !pendingSettingsDirty) return
   cancelPendingPersistSettings()
-  if (typeof window !== 'undefined' && window.location?.search?.includes('detached=1')) return
+  if (isDetachedAuxWindow()) return
   await api.saveWorkspaceSettings(buildWorkspaceSettingsPayload(state)).catch(() => {})
 }
 
 function schedulePersistSettings(state: WorkspaceState): void {
-  if (typeof window === 'undefined' || typeof window.setTimeout !== 'function') return
   // Detached auxiliary monitor windows don't overwrite the main workstation layout
-  if (window.location?.search?.includes('detached=1')) return
+  if (isDetachedAuxWindow()) return
   cancelPendingPersistSettings()
+  pendingSettingsDirty = true
+  if (typeof window === 'undefined' || typeof window.setTimeout !== 'function') return
   persistTimer = window.setTimeout(() => {
     persistTimer = null
-    void api.saveWorkspaceSettings(buildWorkspaceSettingsPayload(state))
+    pendingSettingsDirty = false
+    const latestState = useWorkspaceStore?.getState ? useWorkspaceStore.getState() : state
+    void api.saveWorkspaceSettings(buildWorkspaceSettingsPayload(latestState))
   }, 350)
+}
+
+function cancelPendingCloudAutoPushTimer(): void {
+  if (pendingCloudAutoPushTimer !== null) {
+    clearTimeout(pendingCloudAutoPushTimer)
+    pendingCloudAutoPushTimer = null
+  }
+}
+
+function canAutoPushCloudNow(state: {
+  dataStatus: DataStatusResponse | null
+  syncStatus: SyncStatusDto | null
+  replay: ReplaySnapshotResponse | null
+}): boolean {
+  if (isDetachedAuxWindow()) return false
+  if (!api.isTauriRuntime()) return false
+  if (state.dataStatus?.offlineMode) return false
+  if (state.syncStatus?.doraemiTransport?.readyForCloudPush !== true) return false
+  if (isBlindDrillUnrevealedState(state.replay)) return false
+  return true
+}
+
+export function resetCloudAutoSyncRuntimeForTests(): void {
+  cancelPendingPersistSettings()
+  cancelPendingCloudAutoPushTimer()
+  pendingCloudAutoPushQueuedAfterInFlight = false
+  cloudSyncInFlight = false
+  lastCloudRemoteCheckAtMs = 0
+  if (startupCloudSyncTimer !== null) {
+    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+      window.clearTimeout(startupCloudSyncTimer)
+    } else {
+      clearTimeout(startupCloudSyncTimer)
+    }
+    startupCloudSyncTimer = null
+  }
 }
 
 let inFlightBrokerKey: string | null = null
@@ -839,6 +927,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   replaySessions: [],
   dataStatus: null,
   syncStatus: null,
+  cloudSyncActivity: 'idle',
+  lastCloudAutoSyncedAtMs: null,
   importingCafeF: false,
   syncingCatalog: false,
   syncingEod: false,
@@ -852,6 +942,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   inspectorUseYumekoQmvReal: true,
   userActualCapitalVnd: null,
   lastInspectorSimNavVnd: 8_245_778_217,
+  screenerLastFilter: readCachedScreenerLastFilter(),
+  rrgScope: readCachedRrgScope(),
+  settingsFieldUpdatedAtMs: {},
 
   replay: null,
   preBlindDrillState: null,
@@ -1008,8 +1101,34 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         symbolPlanNoteTombstones: sanitizeSymbolPlanNoteTombstonesMap(
           saved.symbolPlanNoteTombstones,
         ),
+        screenerLastFilter: (() => {
+          const fromSaved = sanitizeScreenerLastFilterRecord(saved.screenerLastFilter)
+          if (fromSaved) {
+            writeCachedScreenerLastFilter(fromSaved)
+            return fromSaved
+          }
+          return readCachedScreenerLastFilter()
+        })(),
+        rrgScope: (() => {
+          const fromSaved = sanitizeRrgScopeCode(saved.rrgScope)
+          if (fromSaved) {
+            writeCachedRrgScope(fromSaved)
+            return fromSaved
+          }
+          return readCachedRrgScope()
+        })(),
+        settingsFieldUpdatedAtMs: sanitizeSettingsFieldUpdatedAtMs(saved.settingsFieldUpdatedAtMs),
         dataStatus: status,
         syncStatus,
+        cloudSyncActivity: status.offlineMode
+          ? 'offline'
+          : syncStatus?.doraemiTransport?.readyForCloudPush &&
+              (syncStatus.lastSyncedAtMs || get().lastCloudAutoSyncedAtMs)
+            ? 'synced'
+            : get().cloudSyncActivity === 'syncing' || get().cloudSyncActivity === 'checking'
+              ? get().cloudSyncActivity
+              : 'idle',
+        lastCloudAutoSyncedAtMs: get().lastCloudAutoSyncedAtMs ?? syncStatus?.lastSyncedAtMs ?? null,
         replay: activeReplay?.active ? activeReplay : null,
       })
 
@@ -1032,12 +1151,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       ])
 
       if (typeof window !== 'undefined' && !options?.skipStartupTimers) {
+        if (startupCloudSyncTimer !== null) {
+          window.clearTimeout(startupCloudSyncTimer)
+        }
         if (startupMiniSyncTimer !== null) {
           window.clearTimeout(startupMiniSyncTimer)
         }
         if (startupScreenerPrewarmTimer !== null) {
           window.clearTimeout(startupScreenerPrewarmTimer)
         }
+        startupCloudSyncTimer = window.setTimeout(() => {
+          startupCloudSyncTimer = null
+          const cur = get()
+          const blindActive = isBlindDrillUnrevealedState(cur.replay)
+          if (!cur.dataStatus?.offlineMode && !cur.replay?.active && !blindActive) {
+            void cur.checkAndAutoPullCloudIfNewer({ force: true })
+          }
+        }, 350)
         startupMiniSyncTimer = window.setTimeout(() => {
           startupMiniSyncTimer = null
           const cur = get()
@@ -1074,8 +1204,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   setTheme: (theme) => {
     applyThemeToDocument(theme)
-    set({ theme })
+    set((s) => ({
+      theme,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, ['theme']),
+    }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
 
   toggleTheme: () => {
@@ -1084,8 +1218,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setTimezoneMode: (timezoneMode) => {
-    set({ timezoneMode })
+    set((s) => ({
+      timezoneMode,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'timezoneMode',
+      ]),
+    }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
 
   setGridLayout: (gridLayout) => {
@@ -1102,19 +1242,33 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       bottomDockMaximized: false,
       bottomDockFullTableMode: false,
       bottomDockOpen: isTwoRowGrid && compactScreen ? false : s.bottomDockOpen,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'gridLayout',
+        'activeSlotId',
+      ]),
     }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
 
   setSyncOption: (key, value) => {
-    set((s) => ({ sync: { ...s.sync, [key]: value } }))
+    set((s) => ({
+      sync: { ...s.sync, [key]: value },
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, ['sync']),
+    }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
 
   setActiveSlotId: (activeSlotId) => {
     const prev = get().activeSlotId
     if (prev === activeSlotId) return
-    set({ activeSlotId })
+    set((s) => ({
+      activeSlotId,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'activeSlotId',
+      ]),
+    }))
     schedulePersistSettings(get())
     const nextPane = get().panes.find((p) => p.slotId === activeSlotId)
     const activeRep = get().replay
@@ -1169,6 +1323,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             }
           : p,
       ),
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'panes',
+        ...(slotId === undefined && s.uiMode !== 'pro' ? ['activeSlotId'] : []),
+      ]),
     }))
     schedulePersistSettings(get())
     if (syncSymbol) {
@@ -1380,6 +1538,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       void api.savePaneIndicators(slot, pane.indicators)
     }
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
 
   updateIndicatorInActivePane: (id, patch, slotId) => {
@@ -1408,6 +1567,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       void api.savePaneIndicators(slot, pane.indicators)
     }
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
 
   removeIndicatorFromActivePane: (id, slotId) => {
@@ -1437,6 +1597,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       void api.savePaneIndicators(slot, pane.indicators)
     }
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
 
   undoIndicatorChange: () => {
@@ -1454,6 +1615,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }))
     void api.savePaneIndicators(entry.slotId, entry.indicators)
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
     get().pushToast('info', 'Đã hoàn tác thay đổi chỉ báo (Undo)')
     return true
   },
@@ -1473,6 +1635,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }))
     void api.savePaneIndicators(entry.slotId, entry.indicators)
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
     get().pushToast('info', 'Đã làm lại thay đổi chỉ báo (Redo)')
     return true
   },
@@ -1505,11 +1668,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   toggleDrawingsLocked: () => set((s) => ({ drawingsLocked: !s.drawingsLocked })),
   toggleDrawingsHidden: () => set((s) => ({ drawingsHidden: !s.drawingsHidden })),
   toggleVnSessionBreaks: () => {
-    set((s) => ({ showVnSessionBreaks: !s.showVnSessionBreaks }))
+    set((s) => ({
+      showVnSessionBreaks: !s.showVnSessionBreaks,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'showVnSessionBreaks',
+      ]),
+    }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
   bumpDrawingsVersion: () => set((s) => ({ drawingsVersion: s.drawingsVersion + 1 })),
-  triggerClearDrawings: () => set((s) => ({ clearDrawingsNonce: s.clearDrawingsNonce + 1 })),
+  triggerClearDrawings: () => {
+    set((s) => ({ clearDrawingsNonce: s.clearDrawingsNonce + 1 }))
+    get().scheduleCloudAutoPush()
+  },
   triggerExportPng: () => set((s) => ({ exportPngNonce: s.exportPngNonce + 1 })),
 
   scrollActiveChartToTimestamp: (timestampMs, requiredHistoryBars) => {
@@ -1695,24 +1867,257 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setEodSyncIncludePitBctc: (enabled) => {
-    set({ eodSyncIncludePitBctc: Boolean(enabled) })
+    set((s) => ({
+      eodSyncIncludePitBctc: Boolean(enabled),
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'eodSyncIncludePitBctc',
+      ]),
+    }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
   setInspectorUseYumekoQmvReal: (enabled) => {
-    set({ inspectorUseYumekoQmvReal: Boolean(enabled) })
+    set((s) => ({
+      inspectorUseYumekoQmvReal: Boolean(enabled),
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'inspectorUseYumekoQmvReal',
+      ]),
+    }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
   setUserActualCapitalVnd: (vnd) => {
-    set({
-      userActualCapitalVnd:
-        vnd !== null && Number.isFinite(vnd) && vnd > 0 ? Math.round(vnd) : null,
-    })
+    const nextCap = vnd !== null && Number.isFinite(vnd) && vnd > 0 ? Math.round(vnd) : null
+    set((s) => ({
+      userActualCapitalVnd: nextCap,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'userActualCapitalVnd',
+      ]),
+    }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
   setLastInspectorSimNavVnd: (navVnd) => {
     if (Number.isFinite(navVnd) && navVnd > 0) {
       set({ lastInspectorSimNavVnd: navVnd })
     }
+  },
+  setScreenerLastFilter: (filter) => {
+    const clean = sanitizeScreenerLastFilterRecord(filter)
+    if (!clean) return
+    writeCachedScreenerLastFilter(clean)
+    const prev = get().screenerLastFilter
+    if (prev && JSON.stringify(prev) === JSON.stringify(clean)) {
+      return
+    }
+    set((s) => ({
+      screenerLastFilter: clean,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'screenerLastFilter',
+      ]),
+    }))
+    schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
+  },
+  setRrgScope: (scope) => {
+    const clean = sanitizeRrgScopeCode(scope)
+    if (!clean) return
+    writeCachedRrgScope(clean)
+    if (get().rrgScope === clean) {
+      return
+    }
+    set((s) => ({
+      rrgScope: clean,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'rrgScope',
+      ]),
+    }))
+    schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
+  },
+  scheduleCloudAutoPush: () => {
+    if (!canAutoPushCloudNow(get())) return
+    cancelPendingCloudAutoPushTimer()
+    pendingCloudAutoPushTimer = setTimeout(() => {
+      pendingCloudAutoPushTimer = null
+      const stateNow = get()
+      if (!canAutoPushCloudNow(stateNow)) {
+        if (stateNow.dataStatus?.offlineMode) {
+          set({ cloudSyncActivity: 'offline' })
+        }
+        return
+      }
+      if (cloudSyncInFlight || stateNow.syncingAllOneClick) {
+        pendingCloudAutoPushQueuedAfterInFlight = true
+        return
+      }
+      cloudSyncInFlight = true
+      set({ cloudSyncActivity: 'syncing' })
+      void (async () => {
+        try {
+          await flushPendingPersistSettings(get())
+          const latest = get()
+          if (!canAutoPushCloudNow(latest)) {
+            set({
+              cloudSyncActivity: latest.dataStatus?.offlineMode ? 'offline' : 'idle',
+            })
+            return
+          }
+          const res = await api.syncDoraemiPushNow()
+          const syncedAt = res.syncedAtMs || Date.now()
+          lastCloudRemoteCheckAtMs = Date.now()
+          if (res.pulledAndMergedBeforePush) {
+            cancelPendingPersistSettings()
+            get().bumpChatHydrationNonce()
+            await get().bootstrap({ skipStartupTimers: true })
+          } else {
+            await get().refreshSyncStatus()
+          }
+          set({
+            cloudSyncActivity: 'synced',
+            lastCloudAutoSyncedAtMs: syncedAt,
+          })
+        } catch {
+          set((s) => ({
+            cloudSyncActivity: s.dataStatus?.offlineMode ? 'offline' : 'error',
+          }))
+        } finally {
+          cloudSyncInFlight = false
+          if (pendingCloudAutoPushQueuedAfterInFlight) {
+            pendingCloudAutoPushQueuedAfterInFlight = false
+            get().scheduleCloudAutoPush()
+          }
+        }
+      })()
+    }, CLOUD_AUTO_PUSH_DEBOUNCE_MS)
+  },
+  checkAndAutoPullCloudIfNewer: async (options) => {
+    if (isDetachedAuxWindow() || !api.isTauriRuntime()) return false
+    const cur = get()
+    if (cur.dataStatus?.offlineMode) {
+      set({ cloudSyncActivity: 'offline' })
+      return false
+    }
+    if (cur.replay?.active || isBlindDrillUnrevealedState(cur.replay)) {
+      return false
+    }
+    if (
+      cloudSyncInFlight ||
+      cur.syncingAllOneClick ||
+      (!options?.force && pendingCloudAutoPushTimer !== null)
+    ) {
+      return false
+    }
+    const nowMs = Date.now()
+    if (
+      !options?.force &&
+      lastCloudRemoteCheckAtMs > 0 &&
+      nowMs - lastCloudRemoteCheckAtMs < CLOUD_REMOTE_CHECK_COOLDOWN_MS
+    ) {
+      return false
+    }
+    cloudSyncInFlight = true
+    lastCloudRemoteCheckAtMs = nowMs
+    set({ cloudSyncActivity: 'checking' })
+    try {
+      const remote = await api.syncDoraemiCheckRemoteStatus()
+      if (!remote.configured || !remote.readyForCloudSync) {
+        set((s) => ({
+          cloudSyncActivity: s.dataStatus?.offlineMode ? 'offline' : 'idle',
+        }))
+        return false
+      }
+      if (!remote.needsPull) {
+        set((s) => ({
+          cloudSyncActivity: s.dataStatus?.offlineMode ? 'offline' : 'synced',
+          lastCloudAutoSyncedAtMs: s.lastCloudAutoSyncedAtMs ?? remote.checkedAtMs,
+        }))
+        return false
+      }
+      set({ cloudSyncActivity: 'syncing' })
+      await flushPendingPersistSettings(get())
+      const pulled = await api.syncDoraemiPullNow()
+      const syncedAt = pulled.syncedAtMs || Date.now()
+      lastCloudRemoteCheckAtMs = Date.now()
+      if (pulled.merged) {
+        cancelPendingPersistSettings()
+        get().bumpChatHydrationNonce()
+        await get().bootstrap({ skipStartupTimers: true })
+      } else {
+        await get().refreshSyncStatus()
+      }
+      set({
+        cloudSyncActivity: 'synced',
+        lastCloudAutoSyncedAtMs: syncedAt,
+      })
+      return Boolean(pulled.merged)
+    } catch {
+      set((s) => ({
+        cloudSyncActivity: s.dataStatus?.offlineMode ? 'offline' : 'error',
+      }))
+      return false
+    } finally {
+      cloudSyncInFlight = false
+      if (pendingCloudAutoPushQueuedAfterInFlight) {
+        pendingCloudAutoPushQueuedAfterInFlight = false
+        get().scheduleCloudAutoPush()
+      }
+    }
+  },
+  handleBackendCloudSyncPulledEvent: async (payload) => {
+    const syncedAt = payload?.syncedAtMs || Date.now()
+    lastCloudRemoteCheckAtMs = Date.now()
+    const cur = get()
+    if (
+      !cur.replay?.active &&
+      !isBlindDrillUnrevealedState(cur.replay) &&
+      !cloudSyncInFlight &&
+      !cur.syncingAllOneClick
+    ) {
+      if (payload?.merged !== false) {
+        cloudSyncInFlight = true
+        try {
+          cancelPendingPersistSettings()
+          get().bumpChatHydrationNonce()
+          await get().bootstrap({ skipStartupTimers: true })
+        } finally {
+          cloudSyncInFlight = false
+          if (pendingCloudAutoPushQueuedAfterInFlight) {
+            pendingCloudAutoPushQueuedAfterInFlight = false
+            get().scheduleCloudAutoPush()
+          }
+        }
+      } else {
+        await get().refreshSyncStatus()
+      }
+    }
+    set((s) => ({
+      cloudSyncActivity: s.dataStatus?.offlineMode ? 'offline' : 'synced',
+      lastCloudAutoSyncedAtMs: syncedAt,
+    }))
+  },
+  flushPendingWritesBeforeUnload: async () => {
+    const hadPendingAutoPush = pendingCloudAutoPushTimer !== null
+    cancelPendingCloudAutoPushTimer()
+    await flushPendingPersistSettings(get())
+    if (hadPendingAutoPush && canAutoPushCloudNow(get()) && !cloudSyncInFlight) {
+      cloudSyncInFlight = true
+      try {
+        const res = await api.syncDoraemiPushNow()
+        const syncedAt = res.syncedAtMs || Date.now()
+        lastCloudRemoteCheckAtMs = Date.now()
+        set({
+          cloudSyncActivity: 'synced',
+          lastCloudAutoSyncedAtMs: syncedAt,
+        })
+        return true
+      } catch {
+        return false
+      } finally {
+        cloudSyncInFlight = false
+      }
+    }
+    return false
   },
 
   handoffArmedOrderToPaperBroker: async (ord, simNavOverrideVnd) => {
@@ -2173,8 +2578,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setDebriefModalOpen: (debriefModalOpen) => set({ debriefModalOpen }),
 
   setActiveWatchlistId: (activeWatchlistId) => {
-    set({ activeWatchlistId })
+    set((s) => ({
+      activeWatchlistId,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'activeWatchlistId',
+      ]),
+    }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
     void get().refreshWatchlistQuotes()
   },
 
@@ -2465,6 +2876,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     ) {
       return
     }
+    cancelPendingCloudAutoPushTimer()
     set({ syncingAllOneClick: true })
     try {
       const latestSync = await api.syncGetStatus().catch(() => state.syncStatus)
@@ -2472,11 +2884,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         set({ syncStatus: latestSync })
       }
       if (latestSync?.doraemiTransport?.readyForCloudPush) {
-        const pulled = await api.syncDoraemiPullNow().catch(() => null)
-        if (pulled?.merged) {
-          cancelPendingPersistSettings()
-          get().bumpChatHydrationNonce()
-          await get().bootstrap({ skipStartupTimers: true })
+        set({ cloudSyncActivity: 'syncing' })
+        await flushPendingPersistSettings(get())
+        const pushed = await api.syncDoraemiPushNow().catch(() => null)
+        if (pushed) {
+          const syncedAt = pushed.syncedAtMs || Date.now()
+          lastCloudRemoteCheckAtMs = Date.now()
+          if (pushed.pulledAndMergedBeforePush) {
+            cancelPendingPersistSettings()
+            get().bumpChatHydrationNonce()
+            await get().bootstrap({ skipStartupTimers: true })
+          }
+          set({
+            cloudSyncActivity: 'synced',
+            lastCloudAutoSyncedAtMs: syncedAt,
+          })
+        } else {
+          set((s) => ({
+            cloudSyncActivity: s.dataStatus?.offlineMode ? 'offline' : 'error',
+          }))
         }
         if (latestSync.doraemiTransport.hasPersonalRead) {
           await api
@@ -2651,6 +3077,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         w.id === wlId && !w.tickers.includes(ticker) ? { ...w, tickers: [...w.tickers, ticker] } : w,
       ),
     }))
+    get().scheduleCloudAutoPush()
     await get().refreshWatchlistQuotes()
   },
 
@@ -2662,6 +3089,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         w.id === wlId ? { ...w, tickers: w.tickers.filter((t) => t !== ticker) } : w,
       ),
     }))
+    get().scheduleCloudAutoPush()
   },
 
   createNewWatchlist: async (name) => {
@@ -2672,7 +3100,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => ({
       watchlists: [...s.watchlists, group],
       activeWatchlistId: group.id,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'activeWatchlistId',
+      ]),
     }))
+    schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
   },
 
   renameWatchlist: async (id, name) => {
@@ -2682,6 +3115,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => ({
       watchlists: s.watchlists.map((w) => (w.id === id ? { ...w, name: trimmed } : w)),
     }))
+    get().scheduleCloudAutoPush()
     get().pushToast('success', `Đã đổi tên danh mục → "${trimmed}"`)
   },
 
@@ -2696,7 +3130,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => ({
       watchlists: remaining,
       activeWatchlistId: s.activeWatchlistId === id ? (remaining[0]?.id ?? '') : s.activeWatchlistId,
+      settingsFieldUpdatedAtMs:
+        s.activeWatchlistId === id
+          ? stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, ['activeWatchlistId'])
+          : s.settingsFieldUpdatedAtMs,
     }))
+    schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
     get().pushToast('info', 'Đã xóa danh mục theo dõi')
   },
 
@@ -2705,6 +3145,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       watchlists: s.watchlists.map((w) => (w.id === watchlistId ? { ...w, tickers } : w)),
     }))
     await api.reorderWatchlistSymbols(watchlistId, tickers)
+    get().scheduleCloudAutoPush()
   },
 
   setSymbolFlag: async (ticker, color) => {
@@ -2721,11 +3162,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       const rec = await api.setSymbolFlag(up, color)
       set((s) => ({ symbolFlags: { ...s.symbolFlags, [rec.ticker]: rec.color } }))
     }
+    get().scheduleCloudAutoPush()
   },
 
   createNewAlert: async (ticker, condition, targetPrice, message, opts) => {
     const rec = await api.createAlert(ticker, condition, targetPrice, message, opts)
     set((s) => ({ alerts: [rec, ...s.alerts] }))
+    get().scheduleCloudAutoPush()
     const kindLabel =
       opts?.alertKind === 'drawing'
         ? 'đường vẽ'
@@ -2738,17 +3181,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   updateExistingAlert: async (params) => {
     const updated = await api.updateAlert(params)
     set((s) => ({ alerts: s.alerts.map((a) => (a.id === updated.id ? updated : a)) }))
+    get().scheduleCloudAutoPush()
     get().pushToast('success', `Đã cập nhật cảnh báo ${updated.ticker}`)
   },
 
   toggleAlert: async (id, status) => {
     await api.toggleAlertStatus(id, status)
     set((s) => ({ alerts: s.alerts.map((a) => (a.id === id ? { ...a, status } : a)) }))
+    get().scheduleCloudAutoPush()
   },
 
   removeAlert: async (id) => {
     await api.deleteAlert(id)
     set((s) => ({ alerts: s.alerts.filter((a) => a.id !== id) }))
+    get().scheduleCloudAutoPush()
   },
 
   scanAllWatchlistAlerts: async (silent = false) => {
@@ -2804,6 +3250,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set((s) => ({
         indicatorTemplates: [saved, ...s.indicatorTemplates.filter((t) => t.id !== saved.id)],
       }))
+      get().scheduleCloudAutoPush()
       get().pushToast('success', `Đã lưu mẫu chỉ báo "${saved.name}"`)
     } catch (err) {
       get().pushToast('error', String(err))
@@ -2824,15 +3271,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           ? { ...p, maximizedPaneId: null, indicators: freshIndicators }
           : p,
       ),
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, ['panes']),
     }))
     void api.savePaneIndicators(slot, freshIndicators)
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
     get().pushToast('info', `Đã áp dụng mẫu chỉ báo "${tpl.name}" (${freshIndicators.length} chỉ báo)`)
   },
 
   deleteIndicatorTemplate: async (id) => {
     await api.deleteIndicatorTemplate(id)
     set((s) => ({ indicatorTemplates: s.indicatorTemplates.filter((t) => t.id !== id) }))
+    get().scheduleCloudAutoPush()
   },
 
   saveCurrentLayout: async (name) => {
@@ -2846,6 +3296,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       panes: s.panes,
     })
     set((st) => ({ layouts: [rec, ...st.layouts.filter((l) => l.id !== rec.id)] }))
+    get().scheduleCloudAutoPush()
     get().pushToast('success', `Đã lưu bố cục "${trimmed}" vào SQLite`)
   },
 
@@ -2854,20 +3305,44 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const gridLayout = (json.gridLayout as GridLayoutKind) ?? '1'
     const sync = (json.sync as SyncOptions) ?? get().sync
     const panes = Array.isArray(json.panes) ? (json.panes as ChartPaneConfig[]) : get().panes
-    set({ gridLayout, sync, panes })
+    set((s) => ({
+      gridLayout,
+      sync,
+      panes,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'gridLayout',
+        'sync',
+        'panes',
+      ]),
+    }))
     schedulePersistSettings(get())
+    get().scheduleCloudAutoPush()
     get().pushToast('info', `Đã nạp bố cục "${layout.name}"`)
   },
 
   deleteSavedLayout: async (id) => {
     await api.deleteLayout(id)
     set((s) => ({ layouts: s.layouts.filter((l) => l.id !== id) }))
+    get().scheduleCloudAutoPush()
   },
 
   toggleOfflineMode: async () => {
     const next = !(get().dataStatus?.offlineMode ?? false)
+    if (next) {
+      cancelPendingCloudAutoPushTimer()
+    }
     const status = await api.setOfflineMode(next)
-    set({ dataStatus: status })
+    set((s) => ({
+      dataStatus: status,
+      cloudSyncActivity: status.offlineMode
+        ? 'offline'
+        : s.syncStatus?.doraemiTransport?.readyForCloudPush && s.lastCloudAutoSyncedAtMs
+          ? 'synced'
+          : 'idle',
+    }))
+    if (!status.offlineMode) {
+      void get().checkAndAutoPullCloudIfNewer({ force: true })
+    }
     get().pushToast('info', next ? 'Đã chuyển sang chế độ Offline (SQLite cục bộ)' : 'Đã bật kết nối Online Realtime')
   },
 
@@ -2924,7 +3399,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   refreshSyncStatus: async () => {
     try {
       const syncStatus = await api.syncGetStatus()
-      set({ syncStatus })
+      set((s) => ({
+        syncStatus,
+        cloudSyncActivity: s.dataStatus?.offlineMode
+          ? 'offline'
+          : s.cloudSyncActivity === 'syncing' || s.cloudSyncActivity === 'checking'
+            ? s.cloudSyncActivity
+            : syncStatus.doraemiTransport?.readyForCloudPush &&
+                (syncStatus.lastSyncedAtMs || s.lastCloudAutoSyncedAtMs)
+              ? 'synced'
+              : s.cloudSyncActivity === 'error'
+                ? 'error'
+                : 'idle',
+        lastCloudAutoSyncedAtMs: s.lastCloudAutoSyncedAtMs ?? syncStatus.lastSyncedAtMs ?? null,
+      }))
     } catch {
       // ignore
     }
@@ -3247,6 +3735,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         )
       }
       await get().completeDojoPracticeSession()
+      get().scheduleCloudAutoPush()
     } catch (err) {
       get().pushToast('error', String(err))
     }
@@ -3364,6 +3853,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set((s) => ({
         replaySessions: [saved, ...s.replaySessions.filter((r) => r.id !== saved.id)],
       }))
+      get().scheduleCloudAutoPush()
       get().pushToast('success', `Đã lưu phiên Bar Replay "${saved.name}" (kèm sổ lệnh luyện tập)`)
     } catch (err) {
       get().pushToast('error', String(err))
@@ -3423,6 +3913,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   deleteSavedReplaySession: async (id) => {
     await api.deleteReplaySession(id)
     set((s) => ({ replaySessions: s.replaySessions.filter((r) => r.id !== id) }))
+    get().scheduleCloudAutoPush()
   },
 
   applyRemoteReplaySync: (payload) => {
@@ -3600,6 +4091,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set((s) => ({
         savedScreens: [rec, ...s.savedScreens.filter((x) => x.id !== rec.id)],
       }))
+      get().scheduleCloudAutoPush()
       get().pushToast('success', `Đã lưu bộ lọc "${rec.name}"`)
     } catch (err) {
       get().pushToast('error', `Lỗi lưu bộ lọc: ${String(err)}`)
@@ -3610,6 +4102,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     try {
       await api.deleteScreen(id)
       set((s) => ({ savedScreens: s.savedScreens.filter((x) => x.id !== id) }))
+      get().scheduleCloudAutoPush()
       get().pushToast('info', 'Đã xóa bộ lọc đã lưu')
     } catch (err) {
       get().pushToast('error', String(err))
@@ -3630,7 +4123,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set((s) => ({
         watchlists: [...s.watchlists, populated],
         activeWatchlistId: populated.id,
+        settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+          'activeWatchlistId',
+        ]),
       }))
+      schedulePersistSettings(get())
+      get().scheduleCloudAutoPush()
       void get().refreshWatchlistQuotes()
       get().pushToast('success', `Đã tạo danh mục "${trimmed}" (${unique.length} mã)`)
     } catch (err) {
@@ -3775,6 +4273,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       // Pause active Bar Replay playback when switching workspaces (`[P2-08]`) so unmount/remount never leaves a zombie timer!
       replayPlaying: s.uiMode !== mode ? false : s.replayPlaying,
       sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'uiMode',
+      ]),
     }))
     schedulePersistSettings(get())
   },
@@ -3784,6 +4285,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       activeLabTool,
       replayPlaying: activeLabTool !== 'dojo_t2' ? false : s.replayPlaying,
       sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'activeLabTool',
+      ]),
     }))
     schedulePersistSettings(get())
   },
@@ -3798,6 +4302,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       proZenMode: false,
       proZenRestoreSnapshot: null,
       sumiAgentViewMode: 'drawer',
+      settingsFieldUpdatedAtMs: stampSettingsFieldTimestamps(s.settingsFieldUpdatedAtMs, [
+        'uiMode',
+        'activeLabTool',
+      ]),
     }))
     schedulePersistSettings(get())
   },
@@ -3834,6 +4342,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     })
     if (changed) {
       schedulePersistSettings(get())
+      get().scheduleCloudAutoPush()
     }
   },
 
@@ -3851,6 +4360,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     })
     if (changed) {
       schedulePersistSettings(get())
+      get().scheduleCloudAutoPush()
     }
   },
 

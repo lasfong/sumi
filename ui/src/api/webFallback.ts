@@ -39,6 +39,7 @@ import type {
   CompanionActionChipDto,
   CompanionChatMessageDto,
   CompanionChatSessionSummaryDto,
+  DoraemiRemoteSyncCheckDto,
   SumiBackupSnapshotSummaryDto,
 } from '../types/market'
 import { intervalToDurationMs } from '../types/market'
@@ -497,6 +498,17 @@ export const webFallbackApi = {
         authMode: null,
         expiresAt: null,
       },
+    }
+  },
+
+  syncDoraemiCheckRemoteStatus(): DoraemiRemoteSyncCheckDto {
+    return {
+      configured: false,
+      readyForCloudSync: false,
+      remoteHeadRevisionSeq: 0,
+      localLastRevisionSeq: 0,
+      needsPull: false,
+      checkedAtMs: Date.now(),
     }
   },
 

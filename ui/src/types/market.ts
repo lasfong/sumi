@@ -384,6 +384,23 @@ export interface DoraemiCloudPullResultDto {
   syncedAtMs: number
 }
 
+export interface DoraemiRemoteSyncCheckDto {
+  configured: boolean
+  readyForCloudSync: boolean
+  remoteHeadRevisionSeq: number
+  localLastRevisionSeq: number
+  needsPull: boolean
+  checkedAtMs: number
+}
+
+export type CloudSyncActivityState =
+  | 'idle'
+  | 'checking'
+  | 'syncing'
+  | 'synced'
+  | 'offline'
+  | 'error'
+
 export interface YumekoLaunchResultDto {
   launched: boolean
   delivery: string

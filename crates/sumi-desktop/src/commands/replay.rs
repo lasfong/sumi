@@ -1766,6 +1766,7 @@ mod tests {
             last_fired_bar_ts: None,
             created_at_ms: 0,
             triggered_at_ms: None,
+            updated_at_ms: 0,
         })
         .unwrap();
         let mut fired_once = HashSet::new();
@@ -1810,6 +1811,7 @@ mod tests {
             last_fired_bar_ts: None,
             created_at_ms: t0,
             triggered_at_ms: None,
+            updated_at_ms: t0,
         })
         .unwrap();
         ws.upsert_alert(&PriceAlertRecord {
@@ -1829,6 +1831,7 @@ mod tests {
             last_fired_bar_ts: Some(t0 + 500 * step),
             created_at_ms: t0,
             triggered_at_ms: Some(t0 + 500 * step),
+            updated_at_ms: t0 + 500 * step,
         })
         .unwrap();
 

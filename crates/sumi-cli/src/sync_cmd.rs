@@ -217,7 +217,7 @@ fn ensure_workspace_tables(conn: &Connection) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS pane_indicators (slot_id TEXT PRIMARY KEY, indicators_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS watchlists (id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS watchlist_items (watchlist_id TEXT NOT NULL, ticker TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (watchlist_id, ticker), FOREIGN KEY (watchlist_id) REFERENCES watchlists(id) ON DELETE CASCADE);
-        CREATE TABLE IF NOT EXISTS price_alerts (id TEXT PRIMARY KEY, ticker TEXT NOT NULL, alert_kind TEXT NOT NULL DEFAULT 'price', condition TEXT NOT NULL, target_price REAL NOT NULL, interval TEXT, params_json TEXT, sound_enabled INTEGER NOT NULL DEFAULT 1, message TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'armed', frequency TEXT NOT NULL DEFAULT 'once', cooldown_bars INTEGER NOT NULL DEFAULT 0, last_fired_bar_ts INTEGER, created_at_ms INTEGER NOT NULL, triggered_at_ms INTEGER);
+        CREATE TABLE IF NOT EXISTS price_alerts (id TEXT PRIMARY KEY, ticker TEXT NOT NULL, alert_kind TEXT NOT NULL DEFAULT 'price', condition TEXT NOT NULL, target_price REAL NOT NULL, interval TEXT, params_json TEXT, sound_enabled INTEGER NOT NULL DEFAULT 1, message TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'armed', frequency TEXT NOT NULL DEFAULT 'once', cooldown_bars INTEGER NOT NULL DEFAULT 0, last_fired_bar_ts INTEGER, created_at_ms INTEGER NOT NULL, triggered_at_ms INTEGER, updated_at_ms INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS journal_annotations (trade_id INTEGER NOT NULL, ticker TEXT NOT NULL, setup_tag TEXT NOT NULL DEFAULT '', mistake_tag TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', checklist_json TEXT, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (ticker, trade_id));
         CREATE TABLE IF NOT EXISTS indicator_templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', indicators_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS replay_sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL, ticker TEXT NOT NULL, base_interval TEXT NOT NULL, tracked_intervals TEXT NOT NULL, cursor_timestamp_ms INTEGER NOT NULL, speed_multiplier REAL NOT NULL DEFAULT 1.0, blind_mode INTEGER NOT NULL DEFAULT 1, broker_snapshot_json TEXT, updated_at_ms INTEGER NOT NULL);
@@ -229,13 +229,19 @@ fn ensure_workspace_tables(conn: &Connection) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     for ddl in [
         "ALTER TABLE watchlists ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE watchlist_items ADD COLUMN added_at_ms INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE journal_annotations ADD COLUMN checklist_json TEXT",
         "ALTER TABLE price_alerts ADD COLUMN frequency TEXT NOT NULL DEFAULT 'once'",
         "ALTER TABLE price_alerts ADD COLUMN cooldown_bars INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE price_alerts ADD COLUMN last_fired_bar_ts INTEGER",
+        "ALTER TABLE price_alerts ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0",
     ] {
         let _ = conn.execute(ddl, []);
     }
+    let _ = conn.execute(
+        "UPDATE price_alerts SET updated_at_ms = COALESCE(triggered_at_ms, created_at_ms) WHERE updated_at_ms <= 0",
+        [],
+    );
     Ok(())
 }
 
@@ -423,11 +429,19 @@ fn build_bundle_from_conn(conn: &Connection, device_id: &str) -> Result<BundleEn
     let mut alerts = Vec::new();
     {
         let mut stmt = conn
-            .prepare("SELECT id, ticker, alert_kind, condition, target_price, interval, params_json, sound_enabled, message, status, frequency, cooldown_bars, last_fired_bar_ts, created_at_ms, triggered_at_ms FROM price_alerts ORDER BY created_at_ms DESC")
+            .prepare("SELECT id, ticker, alert_kind, condition, target_price, interval, params_json, sound_enabled, message, status, frequency, cooldown_bars, last_fired_bar_ts, created_at_ms, triggered_at_ms, updated_at_ms FROM price_alerts ORDER BY created_at_ms DESC")
             .map_err(|e| e.to_string())?;
         for r in stmt
             .query_map([], |row| {
                 let prm: Option<String> = row.get(6)?;
+                let created_ms: i64 = row.get(13)?;
+                let trig_ms: Option<i64> = row.get(14)?;
+                let raw_upd: i64 = row.get::<_, Option<i64>>(15)?.unwrap_or(0);
+                let eff_upd = if raw_upd > 0 {
+                    raw_upd
+                } else {
+                    trig_ms.unwrap_or(created_ms)
+                };
                 Ok(serde_json::json!({
                     "id": row.get::<_, String>(0)?,
                     "ticker": row.get::<_, String>(1)?,
@@ -442,8 +456,9 @@ fn build_bundle_from_conn(conn: &Connection, device_id: &str) -> Result<BundleEn
                     "frequency": row.get::<_, String>(10)?,
                     "cooldownBars": row.get::<_, i32>(11)?,
                     "lastFiredBarTs": row.get::<_, Option<i64>>(12)?,
-                    "createdAtMs": row.get::<_, i64>(13)?,
-                    "triggeredAtMs": row.get::<_, Option<i64>>(14)?,
+                    "createdAtMs": created_ms,
+                    "triggeredAtMs": trig_ms,
+                    "updatedAtMs": eff_upd,
                 }))
             })
             .map_err(|e| e.to_string())?
@@ -758,7 +773,7 @@ fn merge_bundle_into_conn(
             }
             "alert" => tx
                 .execute(
-                    "DELETE FROM price_alerts WHERE id = ?1 AND COALESCE(triggered_at_ms, created_at_ms) <= ?2",
+                    "DELETE FROM price_alerts WHERE id = ?1 AND CASE WHEN updated_at_ms > 0 THEN updated_at_ms ELSE COALESCE(triggered_at_ms, created_at_ms) END <= ?2",
                     params![key, del_ts],
                 )
                 .unwrap_or(0),

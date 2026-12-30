@@ -654,15 +654,19 @@ describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Dat
         hasPersonalRead: false,
       },
     })
-    const spyDoraemiPull = vi.spyOn(api, 'syncDoraemiPullNow').mockResolvedValueOnce({
+    const spyDoraemiPush = vi.spyOn(api, 'syncDoraemiPushNow').mockResolvedValueOnce({
       ok: true,
       baseUrl: 'https://ai.hieupb.io.vn',
       borrowedFromYumeko: true,
       headRevisionSeq: 9,
-      pulledItems: 1,
-      merged: true,
-      mergeReport: null,
+      inserted: 0,
+      updated: 1,
+      skippedIdentical: 0,
+      verdictsPushed: 0,
+      pushedSha256: 'a'.repeat(64),
       syncedAtMs: 1_766_561_400_000,
+      pulledAndMergedBeforePush: true,
+      mergeReport: null,
     })
     const spyLoadBoot = vi.spyOn(api, 'loadWorkspaceBootstrap')
     const spyEod = vi.spyOn(api, 'syncUniverseEod').mockResolvedValueOnce({
@@ -677,13 +681,13 @@ describe('Sumi v4.4.0 — 3-Workspace IA, Daily Planning Hub, Pure Sumi AI & Dat
     })
     const drawVerBeforeSyncAll = useWorkspaceStore.getState().drawingsVersion
     await useWorkspaceStore.getState().syncAllDataOneClick()
-    expect(spyDoraemiPull).toHaveBeenCalledTimes(1)
+    expect(spyDoraemiPush).toHaveBeenCalledTimes(1)
     expect(spyLoadBoot).toHaveBeenCalled()
     expect(useWorkspaceStore.getState().drawingsVersion).toBeGreaterThan(drawVerBeforeSyncAll)
 
     spySaveSettings.mockRestore()
     spySyncGetStatus.mockRestore()
-    spyDoraemiPull.mockRestore()
+    spyDoraemiPush.mockRestore()
     spyLoadBoot.mockRestore()
     spyEod.mockRestore()
     spySnaps.mockRestore()

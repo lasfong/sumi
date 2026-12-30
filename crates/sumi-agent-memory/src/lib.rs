@@ -2608,6 +2608,158 @@ impl SumiAgentMemoryStore {
         Ok(merged)
     }
 
+    /// Exports up to `limit` (`<= 200`) non-blind `copilot:*` `Sumi AI` session metadata rows
+    /// (`companion_chat_sessions`) in deterministic `session_id ASC` order so renamed `[✎]` titles
+    /// and pinned threads sync `1:1` across `Mac <-> Windows PC` (`[P1-15]` Wave D).
+    pub fn export_companion_chat_sessions_for_sync(
+        &self,
+        limit: usize,
+    ) -> MemoryResult<Vec<CompanionChatSessionSyncDto>> {
+        let cap = limit.clamp(1, 200) as i64;
+        let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "companion_chat_sessions")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT session_key, title, pinned, created_at_ms, updated_at_ms
+             FROM (
+                 SELECT * FROM companion_chat_sessions
+                 WHERE session_key GLOB 'copilot:*'
+                 ORDER BY pinned DESC, updated_at_ms DESC, session_key ASC
+                 LIMIT ?1
+             )
+             ORDER BY session_key ASC",
+        )?;
+        let rows = stmt.query_map(params![cap], |r| {
+            Ok(CompanionChatSessionSyncDto {
+                session_id: r.get(0)?,
+                title: r.get(1)?,
+                mode: "copilot".to_owned(),
+                pinned: r.get::<_, i64>(2)? != 0,
+                created_at_ms: r.get(3)?,
+                updated_at_ms: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let mut s = row?;
+            if !crate::companion_chat::is_valid_copilot_session_key(&s.session_id) {
+                continue;
+            }
+            s.title = crate::companion_chat::collapse_and_truncate_utf8_chars(
+                s.title.trim(),
+                crate::companion_chat::MAX_SESSION_TITLE_CHARS,
+            );
+            if s.title.is_empty() || contains_secret_sync_token(&s.title) {
+                continue;
+            }
+            out.push(s);
+        }
+        Ok(out)
+    }
+
+    /// Merges incoming `companion_chat_sessions` using per-session LWW (`updated_at_ms`) so
+    /// custom renamed `[✎]` `Sumi AI` session titles propagate `1:1` across `Mac <-> Windows PC`
+    /// without ever letting an unedited older peer overwrite a newer renamed title (`[P1-15]`).
+    pub fn merge_companion_chat_sessions_for_sync(
+        &self,
+        sessions: &[CompanionChatSessionSyncDto],
+    ) -> MemoryResult<usize> {
+        if sessions.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.connect()?;
+        if !sqlite_table_exists(&conn, "companion_chat_sessions")? {
+            return Ok(0);
+        }
+        let mut merged = 0usize;
+        for s in sessions.iter().take(200) {
+            let raw_key = s.session_id.trim();
+            if !crate::companion_chat::is_valid_copilot_session_key(raw_key) {
+                continue;
+            }
+            let clean_title = crate::companion_chat::collapse_and_truncate_utf8_chars(
+                s.title.trim(),
+                crate::companion_chat::MAX_SESSION_TITLE_CHARS,
+            );
+            if clean_title.is_empty() || contains_secret_sync_token(&clean_title) {
+                continue;
+            }
+            let existing: Option<(String, i64, i64, i64)> = conn
+                .query_row(
+                    "SELECT title, pinned, created_at_ms, updated_at_ms
+                     FROM companion_chat_sessions
+                     WHERE session_key = ?1",
+                    params![raw_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            match existing {
+                None => {
+                    let eff_created = if s.created_at_ms > 0 {
+                        s.created_at_ms
+                    } else {
+                        s.updated_at_ms
+                    };
+                    conn.execute(
+                        "INSERT INTO companion_chat_sessions (
+                            session_key, title, pinned, created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            raw_key,
+                            &clean_title,
+                            i64::from(s.pinned),
+                            eff_created,
+                            s.updated_at_ms.max(eff_created),
+                        ],
+                    )?;
+                    merged += 1;
+                }
+                Some((local_title, local_pinned, local_created_ms, local_updated_ms)) => {
+                    let local_is_placeholder = local_title.trim().is_empty()
+                        || local_title == crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI
+                        || local_title == crate::companion_chat::DEFAULT_DAILY_SESSION_TITLE_VI;
+                    let remote_is_newer = s.updated_at_ms > local_updated_ms
+                        || (s.updated_at_ms == local_updated_ms
+                            && local_is_placeholder
+                            && clean_title != local_title);
+                    if remote_is_newer {
+                        let eff_created = if local_created_ms > 0 && s.created_at_ms > 0 {
+                            local_created_ms.min(s.created_at_ms)
+                        } else if local_created_ms > 0 {
+                            local_created_ms
+                        } else {
+                            s.created_at_ms
+                        };
+                        let eff_pinned = i64::from(s.pinned);
+                        if clean_title != local_title
+                            || eff_pinned != local_pinned
+                            || s.updated_at_ms > local_updated_ms
+                        {
+                            conn.execute(
+                                "UPDATE companion_chat_sessions
+                                 SET title = ?2,
+                                     pinned = ?3,
+                                     created_at_ms = ?4,
+                                     updated_at_ms = ?5
+                                 WHERE session_key = ?1",
+                                params![
+                                    raw_key,
+                                    &clean_title,
+                                    eff_pinned,
+                                    eff_created,
+                                    s.updated_at_ms.max(local_updated_ms),
+                                ],
+                            )?;
+                            merged += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(merged)
+    }
+
     /// Exports up to `limit` (`<= 60`) recent `Sumi AI` companion chat messages across all
     /// non-blind `copilot:*` sessions (`ORDER BY created_at_ms DESC`, reversed to ascending order)
     /// with sensitive lines scrubbed so multi-session conversational continuity carries across
@@ -2616,7 +2768,19 @@ impl SumiAgentMemoryStore {
         &self,
         limit: usize,
     ) -> MemoryResult<Vec<CompanionChatMessageDto>> {
-        let cap = limit.clamp(1, 60) as i64;
+        self.export_recent_companion_chat_for_sync_budgeted(limit.clamp(1, 60), 220 * 1024)
+    }
+
+    /// Smart byte-budgeted export of recent `Sumi AI` companion chat messages (`< max_bytes`, e.g. `220 KB`
+    /// for the `"workspace:ai_memory"` Doraemi shard, `[P0-10b]`), prioritizing newest messages across
+    /// all valid `copilot:*` sessions and returning them in canonical ascending chronological order.
+    pub fn export_recent_companion_chat_for_sync_budgeted(
+        &self,
+        max_messages: usize,
+        max_bytes: usize,
+    ) -> MemoryResult<Vec<CompanionChatMessageDto>> {
+        let cap = max_messages.clamp(1, 400) as i64;
+        let byte_budget = max_bytes.clamp(4 * 1024, 380 * 1024);
         let conn = self.connect()?;
         if !sqlite_table_exists(&conn, "companion_chat_messages")? {
             return Ok(Vec::new());
@@ -2625,13 +2789,10 @@ impl SumiAgentMemoryStore {
             "SELECT message_id, session_key, role, symbol_context, trading_date,
                     content_markdown, engine_source, intent_code, action_chips_json,
                     agent_action_chips_json, referenced_skills_json, created_at_ms
-             FROM (
-                 SELECT * FROM companion_chat_messages
-                 WHERE session_key GLOB 'copilot:*'
-                 ORDER BY created_at_ms DESC, rowid DESC
-                 LIMIT ?1
-             )
-             ORDER BY created_at_ms ASC, message_id ASC",
+             FROM companion_chat_messages
+             WHERE session_key GLOB 'copilot:*'
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![cap], |r| {
             let chips_raw: String = r.get(8)?;
@@ -2652,19 +2813,43 @@ impl SumiAgentMemoryStore {
                 created_at_ms: r.get(11)?,
             })
         })?;
-        let mut msgs = Vec::new();
+        const MAX_SINGLE_MESSAGE_MD_BYTES: usize = 48 * 1024;
+        let mut used_bytes = 2usize; // `[]`
+        let mut newest_first = Vec::new();
         for row in rows {
             let mut m = row?;
             if !crate::companion_chat::is_valid_copilot_session_key(&m.session_key) {
                 continue;
             }
-            m.content_markdown = sanitize_companion_chat_text_for_sync(&m.content_markdown);
-            msgs.push(m);
+            let mut cleaned = sanitize_companion_chat_text_for_sync(&m.content_markdown);
+            if cleaned.len() > MAX_SINGLE_MESSAGE_MD_BYTES {
+                let mut cut = MAX_SINGLE_MESSAGE_MD_BYTES;
+                while cut > 0 && !cleaned.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                cleaned.truncate(cut);
+                cleaned.push_str("\n…");
+            }
+            m.content_markdown = cleaned;
+            let est_bytes =
+                serde_json::to_vec(&m).map_or(m.content_markdown.len() + 256, |b| b.len()) + 1;
+            if !newest_first.is_empty() && used_bytes + est_bytes > byte_budget {
+                break;
+            }
+            if est_bytes <= byte_budget {
+                used_bytes += est_bytes;
+                newest_first.push(m);
+            }
         }
-        Ok(msgs)
+        newest_first.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.message_id.cmp(&b.message_id))
+        });
+        Ok(newest_first)
     }
 
-    /// Merges incoming `recent_companion_chat` messages idempotently by `message_id` (`<= 60`),
+    /// Merges incoming `recent_companion_chat` messages idempotently by `message_id` (`<= 400`),
     /// preserving valid `copilot:*` `session_key` threads and reconstructing missing session rows
     /// in `companion_chat_sessions` (`INSERT OR IGNORE`).
     pub fn merge_recent_companion_chat_for_sync(
@@ -2677,7 +2862,7 @@ impl SumiAgentMemoryStore {
         let conn = self.connect()?;
         let has_sessions = sqlite_table_exists(&conn, "companion_chat_sessions")?;
         let mut merged = 0usize;
-        for msg in messages.iter().take(60) {
+        for msg in messages.iter().take(400) {
             if msg.message_id.trim().is_empty() {
                 continue;
             }

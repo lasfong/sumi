@@ -1110,6 +1110,7 @@ export const SumiAgentDrawer: React.FC<{
     try {
       bumpCompanionChatHydrationEpoch()
       const created = await api.agentCreateCompanionChatSession(null)
+      useWorkspaceStore.getState().scheduleCloudAutoPush()
       setCompanionMessages([])
       setEmptySessionDismissedKey(null)
       setActiveCompanionSessionKey(created.sessionKey)
@@ -1137,6 +1138,7 @@ export const SumiAgentDrawer: React.FC<{
     }
     try {
       const updated = await api.agentRenameCompanionChatSession(sessionKey, clean)
+      useWorkspaceStore.getState().scheduleCloudAutoPush()
       setCompanionSessions(
         companionSessions.some((s) => s.sessionKey === sessionKey)
           ? companionSessions.map((s) => (s.sessionKey === sessionKey ? updated : s))
@@ -1153,6 +1155,7 @@ export const SumiAgentDrawer: React.FC<{
     try {
       bumpCompanionChatHydrationEpoch()
       await api.agentClearCompanionChat(sessionKey)
+      useWorkspaceStore.getState().scheduleCloudAutoPush()
       const freshList = await api
         .agentListCompanionChatSessions(60)
         .catch(() => companionSessions.filter((s) => s.sessionKey !== sessionKey))
@@ -1242,6 +1245,7 @@ export const SumiAgentDrawer: React.FC<{
       }
       if (!sendInBlind) {
         refreshSessionsList()
+        useWorkspaceStore.getState().scheduleCloudAutoPush()
       }
       if (res.intentCode === 'routine_and_reminder') {
         void refreshCompanionData(false)
@@ -3262,6 +3266,7 @@ export const SumiAgentDrawer: React.FC<{
                     setSkillBusy(true)
                     try {
                       await api.agentReviewSkillProposal(prop.proposalId, true)
+                      useWorkspaceStore.getState().scheduleCloudAutoPush()
                       await refreshSkillLab()
                       pushToast('success', `Đã duyệt thăng cấp kỹ năng ${prop.skillName}!`)
                     } catch (err) {
@@ -3281,6 +3286,7 @@ export const SumiAgentDrawer: React.FC<{
                     setSkillBusy(true)
                     try {
                       await api.agentReviewSkillProposal(prop.proposalId, false)
+                      useWorkspaceStore.getState().scheduleCloudAutoPush()
                       await refreshSkillLab()
                       pushToast('info', `Đã bác bỏ đề xuất ${prop.skillName}`)
                     } catch (err) {
@@ -3429,6 +3435,7 @@ export const SumiAgentDrawer: React.FC<{
                           setSkillBusy(true)
                           try {
                             await api.agentPinLearnedSkill(sk.name, !isPinned)
+                            useWorkspaceStore.getState().scheduleCloudAutoPush()
                             await refreshSkillLab()
                             pushToast(
                               'success',
@@ -3460,6 +3467,7 @@ export const SumiAgentDrawer: React.FC<{
                             setSkillBusy(true)
                             try {
                               await api.agentRestoreLearnedSkill(sk.name)
+                              useWorkspaceStore.getState().scheduleCloudAutoPush()
                               await refreshSkillLab()
                               pushToast('success', `Đã khôi phục kỹ năng ${sk.name} về trạng thái đang bật`)
                             } catch (err) {
@@ -3481,6 +3489,7 @@ export const SumiAgentDrawer: React.FC<{
                           setSkillBusy(true)
                           try {
                             await api.agentRollbackLearnedSkill(sk.name)
+                            useWorkspaceStore.getState().scheduleCloudAutoPush()
                             await refreshSkillLab()
                             pushToast('info', `Đã hoàn tác SHA-256 kỹ năng ${sk.name}`)
                           } catch (err) {
@@ -3542,6 +3551,7 @@ export const SumiAgentDrawer: React.FC<{
                         setSkillBusy(true)
                         try {
                           await api.agentRestoreLearnedSkill(sk.name)
+                          useWorkspaceStore.getState().scheduleCloudAutoPush()
                           await refreshSkillLab()
                           pushToast('success', `Đã khôi phục 1 chạm kỹ năng ${sk.name}!`)
                         } catch (err) {
@@ -3564,6 +3574,7 @@ export const SumiAgentDrawer: React.FC<{
                         setSkillBusy(true)
                         try {
                           await api.agentPinLearnedSkill(sk.name, true)
+                          useWorkspaceStore.getState().scheduleCloudAutoPush()
                           await refreshSkillLab()
                           pushToast('success', `Đã khôi phục và ghim kỹ năng ${sk.name}!`)
                         } catch (err) {

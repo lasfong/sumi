@@ -229,6 +229,60 @@ function resolveBrowserStorage(): Storage | null {
   }
 }
 
+export function parseScreenerFilterRecordV45(raw: unknown): PersistedScreenerFilterV45 | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const parsed = raw as Record<string, unknown>
+  const rawPreset = parsed.v4PresetMode as SumiV4QuickPresetMode
+  const rawMacd = parsed.macdFilter
+  return {
+    exchangeFilter:
+      typeof parsed.exchangeFilter === 'string' && parsed.exchangeFilter.trim()
+        ? (parsed.exchangeFilter as ScreenerExchangeFilter)
+        : DEFAULT_V45_QMV_SCREENER_FILTER.exchangeFilter,
+    sectorGroupFilter: String(parsed.sectorGroupFilter ?? ''),
+    sectorFilter: String(parsed.sectorFilter ?? ''),
+    moneyTierFilter: String(parsed.moneyTierFilter ?? ''),
+    priceTierFilter: String(parsed.priceTierFilter ?? ''),
+    defaultLiq50k:
+      typeof parsed.defaultLiq50k === 'boolean'
+        ? parsed.defaultLiq50k
+        : DEFAULT_V45_QMV_SCREENER_FILTER.defaultLiq50k,
+    hideBoCung:
+      typeof parsed.hideBoCung === 'boolean'
+        ? parsed.hideBoCung
+        : DEFAULT_V45_QMV_SCREENER_FILTER.hideBoCung,
+    onlySafeAntiDelisting:
+      typeof parsed.onlySafeAntiDelisting === 'boolean'
+        ? parsed.onlySafeAntiDelisting
+        : DEFAULT_V45_QMV_SCREENER_FILTER.onlySafeAntiDelisting,
+    onlyU6QualityPass: Boolean(parsed.onlyU6QualityPass ?? false),
+    onlyU3LeaderPass: Boolean(parsed.onlyU3LeaderPass ?? false),
+    v4PresetMode: VALID_V4_PRESET_MODES.has(rawPreset)
+      ? rawPreset
+      : DEFAULT_V45_QMV_SCREENER_FILTER.v4PresetMode,
+    categoryFilter: String(parsed.categoryFilter ?? 'all'),
+    selectedSignals: Array.isArray(parsed.selectedSignals)
+      ? parsed.selectedSignals.filter((x): x is string => typeof x === 'string')
+      : [],
+    regimeFilter: String(parsed.regimeFilter ?? ''),
+    minRsi: String(parsed.minRsi ?? ''),
+    maxRsi: String(parsed.maxRsi ?? ''),
+    minRvol: String(parsed.minRvol ?? ''),
+    minChangePct: String(parsed.minChangePct ?? ''),
+    macdFilter: rawMacd === 'positive' || rawMacd === 'negative' ? rawMacd : 'all',
+    minHealthScore: String(parsed.minHealthScore ?? ''),
+    weeklyRegimeFilter: String(parsed.weeklyRegimeFilter ?? ''),
+    enableMtf1h: Boolean(parsed.enableMtf1h ?? false),
+    maxPe: String(parsed.maxPe ?? ''),
+    maxPb: String(parsed.maxPb ?? ''),
+    minRoe: String(parsed.minRoe ?? ''),
+    onlyMoneyInToday: Boolean(parsed.onlyMoneyInToday ?? false),
+    minQmvTmc: String(parsed.minQmvTmc ?? ''),
+  }
+}
+
 export function readInitialScreenerFilterV45(
   storage: Pick<Storage, 'getItem'> | null = resolveBrowserStorage(),
 ): PersistedScreenerFilterV45 {
@@ -236,58 +290,11 @@ export function readInitialScreenerFilterV45(
   try {
     const raw = storage.getItem(SCREENER_LAST_FILTER_STORAGE_KEY)
     if (!raw) return { ...DEFAULT_V45_QMV_SCREENER_FILTER }
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    if (!parsed || typeof parsed !== 'object') {
-      return { ...DEFAULT_V45_QMV_SCREENER_FILTER }
-    }
-    const rawPreset = parsed.v4PresetMode as SumiV4QuickPresetMode
-    const rawMacd = parsed.macdFilter
-    return {
-      exchangeFilter:
-        typeof parsed.exchangeFilter === 'string' && parsed.exchangeFilter.trim()
-          ? (parsed.exchangeFilter as ScreenerExchangeFilter)
-          : DEFAULT_V45_QMV_SCREENER_FILTER.exchangeFilter,
-      sectorGroupFilter: String(parsed.sectorGroupFilter ?? ''),
-      sectorFilter: String(parsed.sectorFilter ?? ''),
-      moneyTierFilter: String(parsed.moneyTierFilter ?? ''),
-      priceTierFilter: String(parsed.priceTierFilter ?? ''),
-      defaultLiq50k:
-        typeof parsed.defaultLiq50k === 'boolean'
-          ? parsed.defaultLiq50k
-          : DEFAULT_V45_QMV_SCREENER_FILTER.defaultLiq50k,
-      hideBoCung:
-        typeof parsed.hideBoCung === 'boolean'
-          ? parsed.hideBoCung
-          : DEFAULT_V45_QMV_SCREENER_FILTER.hideBoCung,
-      onlySafeAntiDelisting:
-        typeof parsed.onlySafeAntiDelisting === 'boolean'
-          ? parsed.onlySafeAntiDelisting
-          : DEFAULT_V45_QMV_SCREENER_FILTER.onlySafeAntiDelisting,
-      onlyU6QualityPass: Boolean(parsed.onlyU6QualityPass ?? false),
-      onlyU3LeaderPass: Boolean(parsed.onlyU3LeaderPass ?? false),
-      v4PresetMode: VALID_V4_PRESET_MODES.has(rawPreset)
-        ? rawPreset
-        : DEFAULT_V45_QMV_SCREENER_FILTER.v4PresetMode,
-      categoryFilter: String(parsed.categoryFilter ?? 'all'),
-      selectedSignals: Array.isArray(parsed.selectedSignals)
-        ? parsed.selectedSignals.filter((x): x is string => typeof x === 'string')
-        : [],
-      regimeFilter: String(parsed.regimeFilter ?? ''),
-      minRsi: String(parsed.minRsi ?? ''),
-      maxRsi: String(parsed.maxRsi ?? ''),
-      minRvol: String(parsed.minRvol ?? ''),
-      minChangePct: String(parsed.minChangePct ?? ''),
-      macdFilter:
-        rawMacd === 'positive' || rawMacd === 'negative' ? rawMacd : 'all',
-      minHealthScore: String(parsed.minHealthScore ?? ''),
-      weeklyRegimeFilter: String(parsed.weeklyRegimeFilter ?? ''),
-      enableMtf1h: Boolean(parsed.enableMtf1h ?? false),
-      maxPe: String(parsed.maxPe ?? ''),
-      maxPb: String(parsed.maxPb ?? ''),
-      minRoe: String(parsed.minRoe ?? ''),
-      onlyMoneyInToday: Boolean(parsed.onlyMoneyInToday ?? false),
-      minQmvTmc: String(parsed.minQmvTmc ?? ''),
-    }
+    return (
+      parseScreenerFilterRecordV45(JSON.parse(raw)) ?? {
+        ...DEFAULT_V45_QMV_SCREENER_FILTER,
+      }
+    )
   } catch {
     return { ...DEFAULT_V45_QMV_SCREENER_FILTER }
   }
@@ -509,8 +516,16 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
   const saveScreenerPreset = useWorkspaceStore((s) => s.saveScreenerPreset)
   const deleteScreenerPreset = useWorkspaceStore((s) => s.deleteScreenerPreset)
   const createWatchlistWithSymbols = useWorkspaceStore((s) => s.createWatchlistWithSymbols)
+  const storeScreenerLastFilter = useWorkspaceStore((s) => s.screenerLastFilter)
+  const setStoreScreenerLastFilter = useWorkspaceStore((s) => s.setScreenerLastFilter)
 
-  const initialPersisted = useMemo(() => readInitialScreenerFilterV45(), [])
+  const initialPersisted = useMemo(
+    () =>
+      parseScreenerFilterRecordV45(useWorkspaceStore.getState().screenerLastFilter) ??
+      readInitialScreenerFilterV45(),
+    [],
+  )
+  const lastSyncedFilterJsonRef = useRef<string>(JSON.stringify(initialPersisted))
 
   const [catalog, setCatalog] = useState<SignalCatalogItemDto[]>([])
   const [showDeprecatedSignals, setShowDeprecatedSignals] = useState(false)
@@ -842,7 +857,43 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
   }
 
   useEffect(() => {
-    persistScreenerFilterV45({
+    const remoteParsed = parseScreenerFilterRecordV45(storeScreenerLastFilter)
+    if (!remoteParsed) return
+    const remoteJson = JSON.stringify(remoteParsed)
+    if (remoteJson === lastSyncedFilterJsonRef.current) return
+    lastSyncedFilterJsonRef.current = remoteJson
+    persistScreenerFilterV45(remoteParsed)
+    setExchangeFilter(remoteParsed.exchangeFilter)
+    setSectorGroupFilter(remoteParsed.sectorGroupFilter)
+    setSectorFilter(remoteParsed.sectorFilter)
+    setMoneyTierFilter(remoteParsed.moneyTierFilter)
+    setPriceTierFilter(remoteParsed.priceTierFilter)
+    setDefaultLiq50k(remoteParsed.defaultLiq50k)
+    setHideBoCung(remoteParsed.hideBoCung)
+    setOnlySafeAntiDelisting(remoteParsed.onlySafeAntiDelisting)
+    setOnlyU6QualityPass(remoteParsed.onlyU6QualityPass)
+    setOnlyU3LeaderPass(remoteParsed.onlyU3LeaderPass)
+    setV4PresetMode(remoteParsed.v4PresetMode)
+    setCategoryFilter(remoteParsed.categoryFilter)
+    setSelectedSignals(remoteParsed.selectedSignals)
+    setRegimeFilter(remoteParsed.regimeFilter)
+    setMinRsi(remoteParsed.minRsi)
+    setMaxRsi(remoteParsed.maxRsi)
+    setMinRvol(remoteParsed.minRvol)
+    setMinChangePct(remoteParsed.minChangePct)
+    setMacdFilter(remoteParsed.macdFilter)
+    setMinHealthScore(remoteParsed.minHealthScore)
+    setWeeklyRegimeFilter(remoteParsed.weeklyRegimeFilter)
+    setEnableMtf1h(remoteParsed.enableMtf1h)
+    setMaxPe(remoteParsed.maxPe)
+    setMaxPb(remoteParsed.maxPb)
+    setMinRoe(remoteParsed.minRoe)
+    setOnlyMoneyInToday(remoteParsed.onlyMoneyInToday)
+    setMinQmvTmc(remoteParsed.minQmvTmc)
+  }, [storeScreenerLastFilter])
+
+  useEffect(() => {
+    const nextFilter: PersistedScreenerFilterV45 = {
       exchangeFilter,
       sectorGroupFilter,
       sectorFilter,
@@ -870,7 +921,13 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
       minRoe,
       onlyMoneyInToday,
       minQmvTmc,
-    })
+    }
+    persistScreenerFilterV45(nextFilter)
+    const nextJson = JSON.stringify(nextFilter)
+    if (nextJson !== lastSyncedFilterJsonRef.current) {
+      lastSyncedFilterJsonRef.current = nextJson
+      setStoreScreenerLastFilter(nextFilter as unknown as Record<string, unknown>)
+    }
   }, [
     exchangeFilter,
     sectorGroupFilter,

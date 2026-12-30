@@ -7,9 +7,10 @@ use crate::error::{DesktopError, DesktopResult};
 use crate::state::AppState;
 use crate::sync::{
     BidirectionalFolderSyncResult, DoraemiCloudPullResultDto, DoraemiCloudPushResultDto,
-    DoraemiTransportStatusDto, SumiBackupRestoreReportDto, SumiBackupSnapshotSummaryDto,
-    SumiWorkspaceBundleV1, SyncStatusDto, WorkspaceMergeReport, create_full_local_backup_snapshot,
-    default_export_bundle_path, doraemi_cloud_pull_workspace,
+    DoraemiRemoteSyncCheckDto, DoraemiTransportStatusDto, SumiBackupRestoreReportDto,
+    SumiBackupSnapshotSummaryDto, SumiWorkspaceBundleV1, SyncStatusDto, WorkspaceMergeReport,
+    create_full_local_backup_snapshot, default_export_bundle_path,
+    doraemi_check_remote_sync_status, doraemi_cloud_pull_workspace,
     doraemi_cloud_push_workspace_and_verdicts, get_sync_status, inspect_doraemi_transport_status,
     list_local_backup_snapshots, load_sync_config, login_doraemi_oauth_standalone,
     logout_sumi_standalone_doraemi, maybe_run_auto_daily_local_backup, merge_bundle_into_store,
@@ -69,7 +70,10 @@ pub async fn sync_export_bundle(
     .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
-async fn invalidate_runtime_caches_after_workspace_mutation(state: &AppState, reset_replay: bool) {
+pub(crate) async fn invalidate_runtime_caches_after_workspace_mutation(
+    state: &AppState,
+    reset_replay: bool,
+) {
     if reset_replay {
         *state.replay.lock().await = None;
         *state.replay_broker.lock().await = crate::state::PaperBrokerRuntime::default();
@@ -178,13 +182,39 @@ pub async fn sync_get_doraemi_status() -> DesktopResult<DoraemiTransportStatusDt
 }
 
 #[tauri::command]
+pub async fn sync_doraemi_check_remote_status(
+    state: State<'_, AppState>,
+) -> DesktopResult<DoraemiRemoteSyncCheckDto> {
+    if state
+        .offline_mode
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let cfg = load_sync_config(&state.config_dir);
+        let transport_st = inspect_doraemi_transport_status();
+        return Ok(DoraemiRemoteSyncCheckDto {
+            configured: transport_st.configured,
+            ready_for_cloud_sync: false,
+            remote_head_revision_seq: 0,
+            local_last_revision_seq: cfg.last_pulled_revision_seq,
+            needs_pull: false,
+            checked_at_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+    doraemi_check_remote_sync_status(&state.config_dir, None).await
+}
+
+#[tauri::command]
 pub async fn sync_doraemi_push_now(
     state: State<'_, AppState>,
 ) -> DesktopResult<DoraemiCloudPushResultDto> {
     let ws = state.workspace.clone();
     let data_dir = state.data_dir.clone();
     let config_dir = state.config_dir.clone();
-    doraemi_cloud_push_workspace_and_verdicts(&ws, &data_dir, &config_dir, None).await
+    let res = doraemi_cloud_push_workspace_and_verdicts(&ws, &data_dir, &config_dir, None).await?;
+    if res.pulled_and_merged_before_push {
+        invalidate_runtime_caches_after_workspace_mutation(&state, false).await;
+    }
+    Ok(res)
 }
 
 #[tauri::command]

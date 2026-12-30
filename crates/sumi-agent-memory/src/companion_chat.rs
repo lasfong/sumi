@@ -92,6 +92,26 @@ pub struct CompanionChatSessionSummaryDto {
     pub updated_at_ms: i64,
 }
 
+fn default_companion_sync_session_mode() -> String {
+    "copilot".to_owned()
+}
+
+/// Cross-device sync DTO for `companion_chat_sessions` (`[P1-15]` Wave D) preserving custom
+/// renamed (`[✎]`) `Sumi AI` session titles & pin state `1:1` across `Mac <-> Windows PC`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionChatSessionSyncDto {
+    #[serde(alias = "sessionKey")]
+    pub session_id: String,
+    pub title: String,
+    #[serde(default = "default_companion_sync_session_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub pinned: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct RoutedCompanionOutcome {
     pub intent: CompanionIntentKind,

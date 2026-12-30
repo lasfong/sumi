@@ -29,6 +29,8 @@ export const LAYOUT_GEOMETRY_STORAGE_KEY = 'sumi_layout_geom_v433'
 export const UI_MODE_CACHE_STORAGE_KEY = 'sumi_ui_mode_cache'
 export const AUTO_EOD_SETTLE_STORAGE_KEY = 'sumi_last_auto_eod_settle_ymd_v46'
 export const AUTO_SCORECARD_SEAL_STORAGE_KEY = 'sumi_last_auto_scorecard_ymd_v46'
+export const SCREENER_LAST_FILTER_STORAGE_KEY = 'sumi_screener_last_filter_v45'
+export const RRG_SCOPE_STORAGE_KEY = 'sumi_rrg_scope_v45'
 export const DEFAULT_COMPANION_TOP_CARD_HEIGHT = 256
 export const DEFAULT_SUMI_AGENT_WIDTH = 380
 
@@ -169,6 +171,109 @@ export function writePersistedAutoSettleYmd(storageKey: string, ymd: string | nu
     } else if (/^\d{4}-\d{2}-\d{2}$/.test(ymd.trim())) {
       storage.setItem(storageKey, ymd.trim())
     }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function sanitizeSettingsFieldUpdatedAtMs(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim()
+    if (key && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      out[key] = Math.round(v)
+    }
+  }
+  return out
+}
+
+export function stampSettingsFieldTimestamps(
+  current: Record<string, number>,
+  fields: readonly string[],
+  nowMs = Date.now(),
+): Record<string, number> {
+  if (fields.length === 0) return current
+  const safeTs = Number.isFinite(nowMs) && nowMs > 0 ? Math.round(nowMs) : Date.now()
+  const next = { ...current }
+  for (const field of fields) {
+    const key = field.trim()
+    if (key) {
+      next[key] = safeTs
+    }
+  }
+  return next
+}
+
+export function sanitizeScreenerLastFilterRecord(
+  raw: unknown,
+): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  return { ...(raw as Record<string, unknown>) }
+}
+
+export function readCachedScreenerLastFilter(): Record<string, unknown> | null {
+  const storage = getBrowserLocalStorage()
+  if (!storage) return null
+  try {
+    const raw = storage.getItem(SCREENER_LAST_FILTER_STORAGE_KEY)
+    if (!raw) return null
+    return sanitizeScreenerLastFilterRecord(JSON.parse(raw))
+  } catch {
+    return null
+  }
+}
+
+export function writeCachedScreenerLastFilter(
+  filter: Record<string, unknown> | null,
+): void {
+  const storage = getBrowserLocalStorage()
+  if (!storage) return
+  try {
+    if (!filter) {
+      storage.removeItem(SCREENER_LAST_FILTER_STORAGE_KEY)
+    } else {
+      storage.setItem(SCREENER_LAST_FILTER_STORAGE_KEY, JSON.stringify(filter))
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const VALID_PERSISTED_RRG_SCOPES: ReadonlySet<string> = new Set([
+  'PIT_DT1_DT2',
+  'ALL_VN',
+  'QMV60',
+  'QMV30',
+  'DT1',
+  'HOSE',
+  'HNX',
+  'UPCOM',
+])
+
+export function sanitizeRrgScopeCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim().toUpperCase()
+  return VALID_PERSISTED_RRG_SCOPES.has(clean) ? clean : null
+}
+
+export function readCachedRrgScope(fallback = 'PIT_DT1_DT2'): string {
+  const storage = getBrowserLocalStorage()
+  if (!storage) return fallback
+  try {
+    return sanitizeRrgScopeCode(storage.getItem(RRG_SCOPE_STORAGE_KEY)) ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+export function writeCachedRrgScope(scope: string): void {
+  const storage = getBrowserLocalStorage()
+  if (!storage) return
+  const clean = sanitizeRrgScopeCode(scope)
+  if (!clean) return
+  try {
+    storage.setItem(RRG_SCOPE_STORAGE_KEY, clean)
   } catch {
     // ignore storage errors
   }
@@ -576,6 +681,9 @@ export interface WorkspaceSettingsPersistInput {
   companionCard: CompanionFocusCard
   symbolPlanNotes: Record<string, SymbolPlanNoteV1>
   symbolPlanNoteTombstones: Record<string, number>
+  screenerLastFilter: Record<string, unknown> | null
+  rrgScope: string
+  settingsFieldUpdatedAtMs: Record<string, number>
 }
 
 export function buildWorkspaceSettingsPayload(
@@ -622,5 +730,8 @@ export function buildWorkspaceSettingsPayload(
     companionCard: state.companionCard,
     symbolPlanNotes: state.symbolPlanNotes,
     symbolPlanNoteTombstones: state.symbolPlanNoteTombstones,
+    screenerLastFilter: state.screenerLastFilter,
+    rrgScope: state.rrgScope,
+    settingsFieldUpdatedAtMs: state.settingsFieldUpdatedAtMs,
   }
 }

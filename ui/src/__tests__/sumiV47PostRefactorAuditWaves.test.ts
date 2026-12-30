@@ -42,15 +42,18 @@ import {
   recordToOverlayCreate,
   rescaleDrawingPointsForAdjustment,
 } from '../chart/klineDrawingPersistence'
+import { drawingSyncBus } from '../chart/drawingSyncBus'
 import { highlighter } from '../chart/overlays/proOverlays'
 import { CompanionHomePanel } from '../components/CompanionHomePanel'
 import { LAB_DOJO_THEME_OPTIONS, LabWorkspacePanel } from '../components/LabWorkspacePanel'
 import { LeftDrawingRail } from '../components/LeftDrawingRail'
 import { RightWidgetBar } from '../components/RightWidgetBar'
 import { TopDownContextStrip } from '../components/TopDownContextStrip'
-import { TopHeader } from '../components/TopHeader'
+import { TopHeader, resolveCloudSyncIndicatorMeta } from '../components/TopHeader'
+import { MarketBreadthRrgTab } from '../components/dock/MarketBreadthRrgTab'
 import { PaperBrokerTab } from '../components/dock/PaperBrokerTab'
 import {
+  DEFAULT_V45_QMV_SCREENER_FILTER,
   SCREENER_COMPACT_VIEWPORT_HEIGHT_CUTOFF_PX,
   SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX,
   SCREENER_ROW_HEIGHT_PX,
@@ -58,6 +61,7 @@ import {
   buildScreenerRowSearchKey,
   computeScreenerVirtualWindow,
   matchesPrecomputedScreenerSearchKey,
+  parseScreenerFilterRecordV45,
   resolveDefaultScreenerMacroDrawerOpen,
   tokenizeScreenerSearchQuery,
 } from '../components/dock/StockScreenerTab'
@@ -75,12 +79,17 @@ import {
 } from '../components/modals/TradePlannerModal'
 import { BUILTIN_SUMI_V4_INDICATOR_TEMPLATES } from '../store/indicatorTemplatesCatalog'
 import {
+  CLOUD_AUTO_PUSH_DEBOUNCE_MS,
+  CLOUD_REMOTE_CHECK_COOLDOWN_MS,
+  buildWorkspaceSettingsPayload,
   cancelPendingActiveTickerEnrichment,
+  resetCloudAutoSyncRuntimeForTests,
   resolveEffectiveActiveSlotId,
   useWorkspaceStore,
 } from '../store/workspaceStore'
 import type {
   ChartContextMenuState,
+  DoraemiRemoteSyncCheckDto,
   MarketSlotGearboxSnapshotDto,
   ReplaySnapshotResponse,
   SavedDrawingRecord,
@@ -88,6 +97,7 @@ import type {
   SelectedDrawingState,
   StockScreenerResponse,
   SymbolFundamentalsResponse,
+  SyncStatusDto,
   TopDownSymbolContextDto,
   ValuationQuarterDto,
   WeeklyScenarioPlanV1,
@@ -1649,5 +1659,377 @@ describe('Sumi v4.7 Post-Refactor Audit — Wave C (Non-Modal Docked Order Ticke
     })
     expect(labHtml).toContain('data-testid="lab-dojo-static-samples-btn"')
     expect(labHtml).toContain('#047857')
+  })
+})
+
+describe('Sumi v4.7 Post-Refactor Audit — Wave D (0-Click Doraemi Cloud Sync Lifecycle, 2-Way One-Click Refresh, Per-Field settingsFieldUpdatedAtMs LWW & 0px TopHeader Cloud Badge)', () => {
+  const readySyncStatus: SyncStatusDto = {
+    deviceId: 'mac-studio',
+    syncFolder: null,
+    syncBundleExists: false,
+    autoSyncOnLaunch: false,
+    lastSyncedAtMs: 1_767_000_000_000,
+    lastSyncedSha256: 'c'.repeat(64),
+    dataDir: '~/.local/share/sumi',
+    configDir: '~/.config/sumi',
+    preSyncBackupCount: 1,
+    manualBackupCount: 1,
+    doraemiTransport: {
+      configured: true,
+      sourceFile: null,
+      baseUrl: 'https://ai.hieupb.io.vn',
+      migration0006RequiredNote: 'ok',
+      readyForCloudPush: true,
+      borrowedFromYumeko: true,
+      vaultEncrypted: true,
+      hasRefreshToken: true,
+      authMode: 'oauth',
+      expiresAt: null,
+      hasPersonalRead: false,
+    },
+  }
+
+  const makeMockDrawing = (id: string, ticker: string, updatedAtMs: number): SavedDrawingRecord => ({
+    id,
+    ticker,
+    name: 'horizontalRayLine',
+    paneId: 'candle_pane',
+    groupId: 'user_drawings',
+    points: [{ timestamp: 1_767_000_000_000, value: 135_000 }],
+    styles: null,
+    extendData: null,
+    lock: false,
+    visible: true,
+    mode: 'weak_magnet',
+    updatedAtMs,
+  })
+
+  beforeEach(() => {
+    cancelPendingActiveTickerEnrichment()
+    resetCloudAutoSyncRuntimeForTests()
+    clearIndicatorCalcMemoCaches()
+    clearFundamentalsCache()
+    clearQmvRealSeriesCache()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    useWorkspaceStore.setState({
+      dataStatus: webFallbackApi.getDataStatus(),
+      syncStatus: null,
+      cloudSyncActivity: 'idle',
+      lastCloudAutoSyncedAtMs: null,
+      replay: null,
+      syncingAllOneClick: false,
+      syncingEod: false,
+      settingsFieldUpdatedAtMs: {},
+    })
+  })
+
+  it('[Wave D / UX-01] debounces rapid personal edits into 1 single syncDoraemiPushNow after 2.5s, flushes on unload, and locks 0 calls when offlineMode or unrevealed Blind Dojo', async () => {
+    const fallbackProbe: DoraemiRemoteSyncCheckDto = await api.syncDoraemiCheckRemoteStatus()
+    expect(fallbackProbe.configured).toBe(false)
+    expect(fallbackProbe.readyForCloudSync).toBe(false)
+    expect(fallbackProbe.needsPull).toBe(false)
+    expect(CLOUD_AUTO_PUSH_DEBOUNCE_MS).toBe(2_500)
+
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-30T03:00:00Z'))
+    vi.spyOn(api, 'isTauriRuntime').mockReturnValue(true)
+    vi.spyOn(api, 'setSymbolFlag').mockResolvedValue({ ticker: 'HOSE:FPT', color: 'green', updatedAtMs: 1_767_063_600_000 })
+    const spySaveSettings = vi.spyOn(api, 'saveWorkspaceSettings').mockResolvedValue()
+    const spySyncStatus = vi.spyOn(api, 'syncGetStatus').mockResolvedValue(readySyncStatus)
+    const spyPush = vi.spyOn(api, 'syncDoraemiPushNow').mockResolvedValue({
+      ok: true,
+      baseUrl: 'https://ai.hieupb.io.vn',
+      borrowedFromYumeko: true,
+      headRevisionSeq: 42,
+      inserted: 1,
+      updated: 2,
+      skippedIdentical: 0,
+      verdictsPushed: 0,
+      pushedSha256: 'd'.repeat(64),
+      syncedAtMs: 1_767_063_602_500,
+      pulledAndMergedBeforePush: false,
+      mergeReport: null,
+    })
+
+    // 1. Rapid consecutive edits (`symbolPlanNote` + `userActualCapitalVnd` + `symbolFlag` + chart drawing) coalesce into strictly 1 push!
+    useWorkspaceStore.setState({
+      dataStatus: { ...webFallbackApi.getDataStatus(), offlineMode: false },
+      syncStatus: readySyncStatus,
+      replay: null,
+    })
+    useWorkspaceStore.getState().upsertSymbolPlanNote({
+      ticker: 'HOSE:FPT',
+      stance: 'BUY_WATCH',
+      triggerPriceVnd: 135_000,
+      stopLossVnd: 127_000,
+      targetPriceVnd: 152_000,
+      noteVi: 'Chờ chạm 2 tiết cung',
+    })
+    await vi.advanceTimersByTimeAsync(800)
+    useWorkspaceStore.getState().setUserActualCapitalVnd(2_400_000_000)
+    await vi.advanceTimersByTimeAsync(800)
+    await useWorkspaceStore.getState().setSymbolFlag('HOSE:FPT', 'green')
+    drawingSyncBus.emit({ kind: 'upsert', sourceSlotId: 'pane-0', ticker: 'HOSE:FPT', record: makeMockDrawing('drw_wave_d_1', 'HOSE:FPT', 1_767_063_601_600) })
+
+    await vi.advanceTimersByTimeAsync(2_400)
+    expect(spyPush).toHaveBeenCalledTimes(0)
+
+    await vi.advanceTimersByTimeAsync(200)
+    expect(spySaveSettings).toHaveBeenCalledTimes(1)
+    expect(spyPush).toHaveBeenCalledTimes(1)
+    expect(spySyncStatus).toHaveBeenCalled()
+    expect(useWorkspaceStore.getState().cloudSyncActivity).toBe('synced')
+    expect(useWorkspaceStore.getState().lastCloudAutoSyncedAtMs).toBe(1_767_063_602_500)
+
+    // 2. `offlineMode === true` strictly locks `0` calls to `syncDoraemiPushNow`!
+    spyPush.mockClear()
+    useWorkspaceStore.setState({
+      dataStatus: { ...webFallbackApi.getDataStatus(), offlineMode: true },
+      cloudSyncActivity: 'offline',
+    })
+    useWorkspaceStore.getState().setUserActualCapitalVnd(2_500_000_000)
+    useWorkspaceStore.getState().upsertSymbolPlanNote({
+      ticker: 'HOSE:VCB',
+      stance: 'OBSERVE',
+      triggerPriceVnd: 92_000,
+      stopLossVnd: null,
+      targetPriceVnd: null,
+      noteVi: 'Offline note',
+    })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(spyPush).toHaveBeenCalledTimes(0)
+
+    // 3. Unrevealed `Blind Dojo` strictly locks `0` calls to `syncDoraemiPushNow`!
+    const blindReplay: ReplaySnapshotResponse = {
+      active: true,
+      status: 'Paused',
+      ticker: 'MÃ ẨN #4096',
+      interval: '1D',
+      cursorIndex: 60,
+      totalBars: 180,
+      cutoffTimestampMs: 1_686_103_200_000,
+      speedMultiplier: 1,
+      visibleBars: [],
+      steppedBar: null,
+      broker: null,
+      blindDrill: { enabled: true, aliasCode: 'MÃ ẨN #4096', priceScale: 1, revealed: false, realTicker: '', cutDate: '' },
+    }
+    useWorkspaceStore.setState({
+      dataStatus: { ...webFallbackApi.getDataStatus(), offlineMode: false },
+      syncStatus: readySyncStatus,
+      replay: blindReplay,
+    })
+    useWorkspaceStore.getState().scheduleCloudAutoPush()
+    drawingSyncBus.emit({ kind: 'upsert', sourceSlotId: 'pane-0', ticker: 'MÃ ẨN #4096', record: makeMockDrawing('drw_blind_1', 'MÃ ẨN #4096', 1_767_063_610_000) })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(spyPush).toHaveBeenCalledTimes(0)
+
+    // 4. Window close (`flushPendingWritesBeforeUnload`) flushes pending settings + pending push immediately!
+    useWorkspaceStore.setState({ replay: null })
+    spySaveSettings.mockClear()
+    useWorkspaceStore.getState().setUserActualCapitalVnd(3_000_000_000)
+    expect(spyPush).toHaveBeenCalledTimes(0)
+    expect(await useWorkspaceStore.getState().flushPendingWritesBeforeUnload()).toBe(true)
+    expect(spySaveSettings).toHaveBeenCalledTimes(1)
+    expect(spyPush).toHaveBeenCalledTimes(1)
+    vi.useRealTimers()
+  })
+
+  it('[Wave D / UX-01] executes 2-way bidirectional syncDoraemiPushNow on syncAllDataOneClick and auto-pulls on startup/focus (>= 45s cooldown) & sumi://cloud-sync-pulled', async () => {
+    expect(CLOUD_REMOTE_CHECK_COOLDOWN_MS).toBe(45_000)
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-30T04:00:00Z'))
+    vi.spyOn(api, 'isTauriRuntime').mockReturnValue(true)
+
+    const spySaveSettings = vi.spyOn(api, 'saveWorkspaceSettings').mockResolvedValue()
+    vi.spyOn(api, 'syncGetStatus').mockResolvedValue(readySyncStatus)
+    const spyPull = vi.spyOn(api, 'syncDoraemiPullNow').mockResolvedValue({
+      ok: true,
+      baseUrl: 'https://ai.hieupb.io.vn',
+      borrowedFromYumeko: true,
+      headRevisionSeq: 55,
+      pulledItems: 1,
+      merged: true,
+      mergeReport: null,
+      syncedAtMs: 1_798_603_200_500,
+    })
+    const spyPush = vi.spyOn(api, 'syncDoraemiPushNow').mockResolvedValue({
+      ok: true,
+      baseUrl: 'https://ai.hieupb.io.vn',
+      borrowedFromYumeko: true,
+      headRevisionSeq: 56,
+      inserted: 0,
+      updated: 1,
+      skippedIdentical: 0,
+      verdictsPushed: 1,
+      pushedSha256: 'e'.repeat(64),
+      syncedAtMs: 1_798_603_201_000,
+      pulledAndMergedBeforePush: true,
+      mergeReport: null,
+    })
+    const spyLoadBoot = vi.spyOn(api, 'loadWorkspaceBootstrap').mockResolvedValue(webFallbackApi.loadBootstrap())
+    vi.spyOn(api, 'getDataStatus').mockResolvedValue(webFallbackApi.getDataStatus())
+    vi.spyOn(api, 'replayGetState').mockResolvedValue(null as never)
+    vi.spyOn(api, 'getPaneIndicators').mockResolvedValue([])
+    vi.spyOn(api, 'getWatchlistSnapshots').mockResolvedValue([])
+    vi.spyOn(api, 'brokerGetState').mockResolvedValue(null as never)
+    vi.spyOn(api, 'yumekoGetBridgeStatus').mockResolvedValue({} as never)
+    vi.spyOn(api, 'yumekoGetTopdownContext').mockResolvedValue(null as never)
+    vi.spyOn(api, 'yumekoGetQmvSeries').mockResolvedValue({
+      symbol: 'FPT',
+      asOf: '2026-12-30',
+      isProviderProprietary: false,
+      sourceProvenance: 'local_proxy',
+      stockBb: [],
+      activeMoney: [],
+      foreignFlow: [],
+      marketSlotGearbox: null,
+    })
+    vi.spyOn(api, 'yumekoListExportedVerdicts').mockResolvedValue([])
+    vi.spyOn(api, 'companionGetRealPortfolioShield').mockResolvedValue(null as never)
+    vi.spyOn(api, 'companionGetForensicsReport').mockResolvedValue(null as never)
+    vi.spyOn(api, 'companionGetRoutineStatus').mockResolvedValue(null as never)
+    vi.spyOn(api, 'companionGetWeeklyScenarioPlan').mockResolvedValue(null)
+    vi.spyOn(api, 'backupListSnapshots').mockResolvedValue([])
+    vi.spyOn(api, 'getAlertDeliveryConfig').mockResolvedValue({
+      osNotificationEnabled: false,
+      telegramBotToken: '',
+      telegramChatId: '',
+      webhookUrl: '',
+      watchlistBackgroundScanEnabled: false,
+    })
+    vi.spyOn(api, 'syncUniverseEod').mockResolvedValue({
+      scope: 'ALL_VN',
+      completed: 10,
+      total: 10,
+      currentTicker: '',
+      updatedSymbols: 0,
+      updatedBars: 0,
+      failedSymbols: 0,
+      done: true,
+    })
+
+    // 1. `syncAllDataOneClick` flushes pending settings and calls 2-way `syncDoraemiPushNow` (NOT one-way `syncDoraemiPullNow`!)
+    useWorkspaceStore.setState({ syncStatus: readySyncStatus })
+    useWorkspaceStore.getState().setUserActualCapitalVnd(1_800_000_000)
+    resetCloudAutoSyncRuntimeForTests()
+    useWorkspaceStore.getState().setRrgScope('QMV60')
+    const chatNonceBefore = useWorkspaceStore.getState().chatHydrationNonce
+    await useWorkspaceStore.getState().syncAllDataOneClick()
+
+    expect(spySaveSettings).toHaveBeenCalledTimes(1)
+    expect(spyPush).toHaveBeenCalledTimes(1)
+    expect(spyPull).toHaveBeenCalledTimes(0)
+    expect(spyLoadBoot).toHaveBeenCalled()
+    expect(useWorkspaceStore.getState().chatHydrationNonce).toBeGreaterThan(chatNonceBefore)
+
+    // 2. `< 1 KB` Window-Focus check pulls when `needsPull === true` and enforces 45,000ms cooldown
+    resetCloudAutoSyncRuntimeForTests()
+    spyLoadBoot.mockClear()
+    const spyCheckRemote = vi.spyOn(api, 'syncDoraemiCheckRemoteStatus').mockResolvedValue({
+      configured: true,
+      readyForCloudSync: true,
+      remoteHeadRevisionSeq: 58,
+      localLastRevisionSeq: 56,
+      needsPull: true,
+      checkedAtMs: 1_798_603_200_000,
+    })
+
+    expect(await useWorkspaceStore.getState().checkAndAutoPullCloudIfNewer()).toBe(true)
+    expect(spyCheckRemote).toHaveBeenCalledTimes(1)
+    expect(spyPull).toHaveBeenCalledTimes(1)
+    expect(spyLoadBoot).toHaveBeenCalledTimes(1)
+
+    vi.setSystemTime(new Date('2026-12-30T04:00:10Z'))
+    expect(await useWorkspaceStore.getState().checkAndAutoPullCloudIfNewer()).toBe(false)
+    expect(spyCheckRemote).toHaveBeenCalledTimes(1)
+
+    vi.setSystemTime(new Date('2026-12-30T04:00:50Z'))
+    spyCheckRemote.mockResolvedValueOnce({
+      configured: true,
+      readyForCloudSync: true,
+      remoteHeadRevisionSeq: 58,
+      localLastRevisionSeq: 58,
+      needsPull: false,
+      checkedAtMs: 1_798_603_250_000,
+    })
+    expect(await useWorkspaceStore.getState().checkAndAutoPullCloudIfNewer()).toBe(false)
+    expect(spyCheckRemote).toHaveBeenCalledTimes(2)
+    expect(spyPull).toHaveBeenCalledTimes(1)
+
+    // 3. Backend `"sumi://cloud-sync-pulled"` event handler refreshes workspace & nonces cleanly
+    const nonceBeforeEvent = useWorkspaceStore.getState().chatHydrationNonce
+    await useWorkspaceStore.getState().handleBackendCloudSyncPulledEvent({ merged: true, syncedAtMs: 1_798_603_260_000 })
+    expect(useWorkspaceStore.getState().chatHydrationNonce).toBeGreaterThan(nonceBeforeEvent)
+    expect(useWorkspaceStore.getState().cloudSyncActivity).toBe('synced')
+    vi.useRealTimers()
+  })
+
+  it('[Wave D / P1-15 & UX-01] isolates per-field settingsFieldUpdatedAtMs (setActiveTicker never touches userActualCapitalVnd), syncs Screener/RRG filters, and renders 0px TopHeader cloud badge', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-30T05:00:00Z'))
+    const tCapital = 1_798_606_800_000
+    useWorkspaceStore.getState().setUserActualCapitalVnd(1_650_000_000)
+    expect(useWorkspaceStore.getState().userActualCapitalVnd).toBe(1_650_000_000)
+    expect(useWorkspaceStore.getState().settingsFieldUpdatedAtMs.userActualCapitalVnd).toBe(tCapital)
+
+    vi.setSystemTime(new Date('2026-12-30T05:00:15Z'))
+    const tTickerClick = 1_798_606_815_000
+    useWorkspaceStore.getState().setActiveTicker('HOSE:VCB')
+    expect(useWorkspaceStore.getState().settingsFieldUpdatedAtMs.panes).toBe(tTickerClick)
+    expect(useWorkspaceStore.getState().settingsFieldUpdatedAtMs.userActualCapitalVnd).toBe(tCapital)
+
+    vi.setSystemTime(new Date('2026-12-30T05:00:25Z'))
+    const tFilter = 1_798_606_825_000
+    const customMacFilter = {
+      ...DEFAULT_V45_QMV_SCREENER_FILTER,
+      exchangeFilter: 'HOSE' as const,
+      v4PresetMode: 'flipzone_dryup' as const,
+      onlyU6QualityPass: true,
+    }
+    useWorkspaceStore.getState().setScreenerLastFilter(customMacFilter as unknown as Record<string, unknown>)
+    useWorkspaceStore.getState().setRrgScope('QMV30')
+
+    const payload = buildWorkspaceSettingsPayload(useWorkspaceStore.getState())
+    const fieldTs = payload.settingsFieldUpdatedAtMs as Record<string, number>
+    expect(fieldTs.userActualCapitalVnd).toBe(tCapital)
+    expect(fieldTs.panes).toBe(tTickerClick)
+    expect(fieldTs.screenerLastFilter).toBe(tFilter)
+    expect(fieldTs.rrgScope).toBe(tFilter)
+    expect(payload.rrgScope).toBe('QMV30')
+    expect(parseScreenerFilterRecordV45(payload.screenerLastFilter)?.v4PresetMode).toBe('flipzone_dryup')
+    expect(parseScreenerFilterRecordV45(payload.screenerLastFilter)?.onlyU6QualityPass).toBe(true)
+    expect(renderSsrWithStorePatch(React.createElement(MarketBreadthRrgTab), { rrgScope: 'QMV30' })).toContain('QMV30')
+
+    expect(resolveCloudSyncIndicatorMeta({ offlineMode: false, cloudSyncActivity: 'synced', readyForCloudPush: true }).titleVi).toBe('☁ Đã đồng bộ tự động với Doraemi')
+    expect(resolveCloudSyncIndicatorMeta({ offlineMode: false, cloudSyncActivity: 'syncing', readyForCloudPush: true }).titleVi).toBe('⟳ Đang đồng bộ đám mây...')
+    expect(resolveCloudSyncIndicatorMeta({ offlineMode: true, cloudSyncActivity: 'synced', readyForCloudPush: true }).titleVi).toContain('Ngoại tuyến')
+
+    const headerSyncedHtml = renderSsrWithStorePatch(React.createElement(TopHeader), {
+      dataStatus: { ...webFallbackApi.getDataStatus(), offlineMode: false },
+      syncStatus: readySyncStatus,
+      cloudSyncActivity: 'synced',
+    })
+    expect(headerSyncedHtml).toContain('data-testid="cloud-sync-status-indicator"')
+    expect(headerSyncedHtml).toContain('data-cloud-status="synced"')
+    expect(headerSyncedHtml).toContain('☁ Đã đồng bộ tự động với Doraemi')
+
+    const headerSyncingHtml = renderSsrWithStorePatch(React.createElement(TopHeader), {
+      dataStatus: { ...webFallbackApi.getDataStatus(), offlineMode: false },
+      syncStatus: readySyncStatus,
+      cloudSyncActivity: 'syncing',
+    })
+    expect(headerSyncingHtml).toContain('data-cloud-status="syncing"')
+    expect(headerSyncingHtml).toContain('⟳ Đang đồng bộ đám mây...')
+
+    const headerOfflineHtml = renderSsrWithStorePatch(React.createElement(TopHeader), {
+      dataStatus: { ...webFallbackApi.getDataStatus(), offlineMode: true },
+      syncStatus: readySyncStatus,
+      cloudSyncActivity: 'offline',
+    })
+    expect(headerOfflineHtml).toContain('data-cloud-status="offline"')
+    expect(headerOfflineHtml).toContain('Ngoại tuyến')
+    vi.useRealTimers()
   })
 })

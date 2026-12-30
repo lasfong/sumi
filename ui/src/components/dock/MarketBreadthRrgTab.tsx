@@ -466,11 +466,29 @@ export const MarketBreadthRrgTab: React.FC = () => {
   const pushToast = useWorkspaceStore((s) => s.pushToast)
   const quadColors = resolveRrgQuadrantColors(theme)
 
-  const [scope, setScopeState] = useState<string>(() => readInitialRrgScopeV45())
-  const setScope = useCallback((nextScope: string) => {
-    setScopeState(nextScope)
-    persistRrgScopeV45(nextScope)
-  }, [])
+  const storeRrgScope = useWorkspaceStore((s) => s.rrgScope)
+  const setStoreRrgScope = useWorkspaceStore((s) => s.setRrgScope)
+  const [scope, setScopeState] = useState<string>(() => {
+    const fromStore = useWorkspaceStore.getState().rrgScope?.trim().toUpperCase()
+    return fromStore && VALID_RRG_SCOPES.has(fromStore) ? fromStore : readInitialRrgScopeV45()
+  })
+  useEffect(() => {
+    const clean = storeRrgScope?.trim().toUpperCase()
+    if (clean && VALID_RRG_SCOPES.has(clean) && clean !== scope) {
+      setScopeState(clean)
+      persistRrgScopeV45(clean)
+    }
+  }, [storeRrgScope, scope])
+  const setScope = useCallback(
+    (nextScope: string) => {
+      const clean = nextScope.trim().toUpperCase()
+      const resolved = VALID_RRG_SCOPES.has(clean) ? clean : 'PIT_DT1_DT2'
+      setScopeState(resolved)
+      persistRrgScopeV45(resolved)
+      setStoreRrgScope(resolved)
+    },
+    [setStoreRrgScope],
+  )
   const [subMode, setSubMode] = useState<'rrg' | 'heatmap'>('rrg')
   const [heatMetric, setHeatMetric] = useState<'change' | 'flow'>('change')
   const [selectedQuad, setSelectedQuad] = useState<RrgQuadrant | 'ALL'>('ALL')

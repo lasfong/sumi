@@ -399,6 +399,7 @@ pub async fn create_alert(
         last_fired_bar_ts: None,
         created_at_ms: now_ms,
         triggered_at_ms: None,
+        updated_at_ms: now_ms,
     };
     let ws = state.workspace.clone();
     let saved = record.clone();
@@ -465,6 +466,8 @@ pub async fn update_alert(
         if rearm.unwrap_or(false) {
             alert.status = "armed".to_owned();
         }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        alert.updated_at_ms = now_ms.max(alert.effective_updated_at_ms().saturating_add(1));
         ws.upsert_alert(&alert)?;
         Ok(alert)
     })
@@ -644,6 +647,7 @@ pub async fn test_alert_delivery() -> DesktopResult<Vec<String>> {
         last_fired_bar_ts: None,
         created_at_ms: chrono::Utc::now().timestamp_millis(),
         triggered_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
     };
     let channels = dispatch_external_alert_channels(&cfg, &sample).await;
     Ok(channels.into_iter().map(str::to_owned).collect())
@@ -990,6 +994,7 @@ pub async fn check_price_alerts(
                 a.status = next_status.to_owned();
                 a.triggered_at_ms = Some(now_ms);
                 a.last_fired_bar_ts = Some(now_ms);
+                a.updated_at_ms = now_ms.max(a.effective_updated_at_ms().saturating_add(1));
                 let _ = ws.record_alert_fire(&a, next_status, now_ms, current_price, "in_app");
                 fired.push(a);
             }
@@ -1210,6 +1215,10 @@ pub(crate) fn evaluate_bar_alerts_slice(
             a.status = next_status.to_owned();
             a.triggered_at_ms = Some(bar.timestamp);
             a.last_fired_bar_ts = Some(bar.timestamp);
+            a.updated_at_ms = chrono::Utc::now()
+                .timestamp_millis()
+                .max(bar.timestamp)
+                .max(a.effective_updated_at_ms().saturating_add(1));
             let _ = ws.record_alert_fire(&a, next_status, bar.timestamp, bar.close, "in_app");
             fired.push(a);
         }
@@ -1408,6 +1417,7 @@ mod tests {
             last_fired_bar_ts: None,
             created_at_ms: t0,
             triggered_at_ms: None,
+            updated_at_ms: t0,
         })
         .unwrap();
 
@@ -1455,6 +1465,7 @@ mod tests {
             last_fired_bar_ts: None,
             created_at_ms: t0,
             triggered_at_ms: None,
+            updated_at_ms: t0,
         })
         .unwrap();
 
