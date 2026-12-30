@@ -81,20 +81,28 @@ export function buildQuarterlyStepSeries(
 
   if (stamped.length === 0) return bars.map(() => undefined)
 
-  // Locate each quarter's contemporaneous chart close (nearest bar <= quarter end, else first bar >= quarter end)
-  // solely for unit normalization (VND vs kVND) or inferring implied EPS/BVPS when only `pe`/`pb` was supplied.
-  const findCloseAtOrBefore = (ts: number): number | null => {
-    let best: number | null = null
+  // Locate each quarter's contemporaneous chart close in the current `bars` adjustment plane (`ADJ` or `RAW`)
+  // so `effEps = refClose / cur.q.pe` and `effBvps = refClose / cur.q.pb` remain 100% invariant across `[ADJ] <-> [RAW]`.
+  // Note: VN `1D` bars open at `09:00 ICT` (`02:00Z`) while `cur.ts` is `00:00Z` on `contentDate`, so picking the
+  // temporally nearest valid bar (`|firstAfter - ts| <= |ts - lastBefore|`) anchors directly to publication day!
+  const findAnchorCloseNear = (ts: number): number | null => {
+    let lastBefore: { ts: number; close: number } | null = null
+    let firstAfter: { ts: number; close: number } | null = null
     for (let i = 0; i < bars.length; i++) {
       const c = bars[i].close
       if (typeof c !== 'number' || !Number.isFinite(c) || c <= 0) continue
-      if (bars[i].timestamp <= ts) {
-        best = c
+      const bTs = bars[i].timestamp
+      if (bTs <= ts) {
+        lastBefore = { ts: bTs, close: c }
       } else {
-        return best ?? c
+        firstAfter = { ts: bTs, close: c }
+        break
       }
     }
-    return best
+    if (lastBefore && firstAfter) {
+      return firstAfter.ts - ts <= ts - lastBefore.ts ? firstAfter.close : lastBefore.close
+    }
+    return lastBefore?.close ?? firstAfter?.close ?? null
   }
 
   interface QuarterEntry {
@@ -108,63 +116,53 @@ export function buildQuarterlyStepSeries(
   for (let i = 0; i < stamped.length; i++) {
     const cur = stamped[i]
     if (metric === 'pe') {
-      const refClose = findCloseAtOrBefore(cur.ts)
+      const refClose = findAnchorCloseNear(cur.ts)
       let effEps: number | undefined
-      if (typeof cur.q.eps === 'number' && Number.isFinite(cur.q.eps) && cur.q.eps > 0) {
-        effEps = cur.q.eps
-        // Unit guard: if chart is in Raw VND (e.g. 132,500) while EPS is in kVND (e.g. 5.2), scale by 1,000x
-        if (
-          refClose !== null &&
-          typeof cur.q.pe === 'number' &&
-          Number.isFinite(cur.q.pe) &&
-          cur.q.pe > 0
-        ) {
-          const rawRatio = refClose / effEps
-          const factor = rawRatio / cur.q.pe
-          if (factor > 200 && factor < 5000) {
-            effEps *= 1000
-          } else if (factor > 0.0002 && factor < 0.005) {
-            effEps /= 1000
-          }
-        }
-      } else if (
+      if (
         refClose !== null &&
         typeof cur.q.pe === 'number' &&
         Number.isFinite(cur.q.pe) &&
         cur.q.pe > 0
       ) {
+        // Anchor directly from authoritative split-adjusted `cur.q.pe` into the current `bars` (`ADJ` or `RAW`) plane!
         effEps = refClose / cur.q.pe
+      } else if (typeof cur.q.eps === 'number' && Number.isFinite(cur.q.eps) && cur.q.eps > 0) {
+        effEps = cur.q.eps
+        // Unit guard fallback when `cur.q.pe` is unavailable: normalize `kVND` vs `VND` (`1,000x`).
+        if (refClose !== null) {
+          const rawRatio = refClose / effEps
+          if (refClose >= 1000 && effEps < 100 && rawRatio > 1000) {
+            effEps *= 1000
+          } else if (refClose < 500 && effEps >= 500 && rawRatio < 0.01) {
+            effEps /= 1000
+          }
+        }
       }
       const staticPe = typeof cur.q.pe === 'number' && Number.isFinite(cur.q.pe) ? cur.q.pe : undefined
       if (effEps !== undefined || staticPe !== undefined) {
         entries.push({ ts: cur.ts, effectiveEps: effEps, staticVal: staticPe })
       }
     } else if (metric === 'pb') {
-      const refClose = findCloseAtOrBefore(cur.ts)
+      const refClose = findAnchorCloseNear(cur.ts)
       let effBvps: number | undefined
-      if (typeof cur.q.bvps === 'number' && Number.isFinite(cur.q.bvps) && cur.q.bvps > 0) {
-        effBvps = cur.q.bvps
-        if (
-          refClose !== null &&
-          typeof cur.q.pb === 'number' &&
-          Number.isFinite(cur.q.pb) &&
-          cur.q.pb > 0
-        ) {
-          const rawRatio = refClose / effBvps
-          const factor = rawRatio / cur.q.pb
-          if (factor > 200 && factor < 5000) {
-            effBvps *= 1000
-          } else if (factor > 0.0002 && factor < 0.005) {
-            effBvps /= 1000
-          }
-        }
-      } else if (
+      if (
         refClose !== null &&
         typeof cur.q.pb === 'number' &&
         Number.isFinite(cur.q.pb) &&
         cur.q.pb > 0
       ) {
+        // Anchor directly from authoritative split-adjusted `cur.q.pb` into the current `bars` (`ADJ` or `RAW`) plane!
         effBvps = refClose / cur.q.pb
+      } else if (typeof cur.q.bvps === 'number' && Number.isFinite(cur.q.bvps) && cur.q.bvps > 0) {
+        effBvps = cur.q.bvps
+        if (refClose !== null) {
+          const rawRatio = refClose / effBvps
+          if (refClose >= 1000 && effBvps < 500 && rawRatio > 500) {
+            effBvps *= 1000
+          } else if (refClose < 500 && effBvps >= 1000 && rawRatio < 0.01) {
+            effBvps /= 1000
+          }
+        }
       }
       const staticPb = typeof cur.q.pb === 'number' && Number.isFinite(cur.q.pb) ? cur.q.pb : undefined
       if (effBvps !== undefined || staticPb !== undefined) {
@@ -228,11 +226,12 @@ function isLightDocumentTheme(): boolean {
 }
 
 function shouldUpdateOnExtendRev<D>(prev: Indicator<D>, current: Indicator<D>): { calc: boolean; draw: boolean } {
-  const prevExt = prev.extendData as { calcRev?: unknown; ticker?: unknown; nonce?: unknown } | null | undefined
-  const curExt = current.extendData as { calcRev?: unknown; ticker?: unknown; nonce?: unknown } | null | undefined
+  const prevExt = prev.extendData as { calcRev?: unknown; ticker?: unknown; nonce?: unknown; asOf?: unknown } | null | undefined
+  const curExt = current.extendData as { calcRev?: unknown; ticker?: unknown; nonce?: unknown; asOf?: unknown } | null | undefined
   const calc =
     prevExt?.calcRev !== curExt?.calcRev ||
     prevExt?.ticker !== curExt?.ticker ||
+    prevExt?.asOf !== curExt?.asOf ||
     prevExt?.nonce !== curExt?.nonce ||
     JSON.stringify(prev.calcParams) !== JSON.stringify(current.calcParams)
   const draw =
@@ -322,8 +321,9 @@ function createFundamentalIndicator(opts: {
       },
     ],
     calc: (dataList: KLineData[], indicator) => {
-      const symHint = (indicator.extendData as { ticker?: string } | undefined)?.ticker ?? ''
-      const cached = symHint ? getFundamentalsCache(symHint) : undefined
+      const ext = indicator.extendData as { ticker?: string; asOf?: string | null } | undefined
+      const symHint = ext?.ticker ?? ''
+      const cached = symHint ? getFundamentalsCache(symHint, ext?.asOf) : undefined
       if (!cached || cached.quarterlyValuations.length === 0) {
         // Strict Point-in-Time discipline (`W6-06`): NEVER draw a lookahead horizontal line
         // across past years using today's scalar P/E or P/B when quarterly history is unavailable!
@@ -351,9 +351,10 @@ function createFundamentalIndicator(opts: {
       }
     },
     draw: ({ ctx, bounding, indicator }) => {
-      const symHint = (indicator.extendData as { ticker?: string } | undefined)?.ticker ?? ''
+      const ext = indicator.extendData as { ticker?: string; asOf?: string | null } | undefined
+      const symHint = ext?.ticker ?? ''
       const isFutures = isVn30FuturesTicker(symHint)
-      const cached = symHint ? getFundamentalsCache(symHint) : undefined
+      const cached = symHint ? getFundamentalsCache(symHint, ext?.asOf) : undefined
       const hasData = indicator.result.some((r) => r.hasData === 1 && r.val !== undefined)
       const srcLabel =
         cached?.source === 'yumeko_dn01'

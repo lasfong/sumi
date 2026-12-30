@@ -90,7 +90,165 @@ export function guessPrecision(
   return { pricePrecision: 2, volumePrecision: 0 }
 }
 
-export function overlayToRecord(ov: Overlay, ticker: string, nowMs = Date.now()): SavedDrawingRecord {
+export type CanonicalDrawingAdjustment = 'splits' | 'none'
+
+/**
+ * Normalizes any chart adjustment representation (`'splits'`, `'unadjusted'`, `'none'`, `'raw'`, `null`, `undefined`)
+ * into canonical `'splits' | 'none'`. Legacy records without `drawnAdjustment` default to `'splits'`
+ * because Sumi opens charts in split-adjusted (`ADJ`) mode by default.
+ */
+export function normalizeDrawingAdjustment(
+  adj: string | null | undefined,
+): CanonicalDrawingAdjustment {
+  if (!adj) return 'splits'
+  const low = adj.trim().toLowerCase()
+  if (low === 'none' || low === 'unadjusted' || low === 'raw') return 'none'
+  return 'splits'
+}
+
+export function extractRecordDrawnAdjustment(
+  rec: Pick<SavedDrawingRecord, 'styles' | 'extendData'> & { drawnAdjustment?: unknown },
+): CanonicalDrawingAdjustment {
+  if (typeof rec.drawnAdjustment === 'string') {
+    return normalizeDrawingAdjustment(rec.drawnAdjustment)
+  }
+  if (rec.styles && typeof rec.styles === 'object') {
+    const fromStyles = (rec.styles as Record<string, unknown>).drawnAdjustment
+    if (typeof fromStyles === 'string') {
+      return normalizeDrawingAdjustment(fromStyles)
+    }
+  }
+  if (rec.extendData && typeof rec.extendData === 'object' && !Array.isArray(rec.extendData)) {
+    const fromExt = (rec.extendData as Record<string, unknown>).drawnAdjustment
+    if (typeof fromExt === 'string') {
+      return normalizeDrawingAdjustment(fromExt)
+    }
+  }
+  return 'splits'
+}
+
+function snapBarIndexByTimestamp<T extends { timestamp: number }>(
+  bars: ReadonlyArray<T>,
+  tsMs: number,
+): number {
+  let lo = 0
+  let hi = bars.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (bars[mid]!.timestamp < tsMs) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  const candPrev = lo > 0 ? lo - 1 : lo
+  return Math.abs(bars[candPrev]!.timestamp - tsMs) <= Math.abs(bars[lo]!.timestamp - tsMs)
+    ? candPrev
+    : lo
+}
+
+export function resolveSplitRatioAtTimestamp(
+  tsMs: number,
+  adjBars: ReadonlyArray<Pick<KLineData, 'timestamp' | 'close'>> | null | undefined,
+  rawBars: ReadonlyArray<Pick<KLineData, 'timestamp' | 'close'>> | null | undefined,
+): number | null {
+  if (!adjBars || !rawBars || adjBars.length === 0 || rawBars.length === 0) return null
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return null
+  const aBar = adjBars[snapBarIndexByTimestamp(adjBars, tsMs)]
+  if (!aBar || typeof aBar.close !== 'number' || !Number.isFinite(aBar.close) || aBar.close <= 0) {
+    return null
+  }
+  const rBar = rawBars[snapBarIndexByTimestamp(rawBars, aBar.timestamp)]
+  if (!rBar || typeof rBar.close !== 'number' || !Number.isFinite(rBar.close) || rBar.close <= 0) {
+    return null
+  }
+  if (Math.abs(rBar.timestamp - aBar.timestamp) > 7 * 86_400_000) {
+    return null
+  }
+  const ratio = aBar.close / rBar.close
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : null
+}
+
+/**
+ * Rescales `candle_pane` user drawing control points across `[ADJ] ('splits') <-> [RAW] ('none')`
+ * using the exact contemporaneous `adjBar.close / rawBar.close` split ratio at each anchor `point.timestamp`.
+ * Sub-pane indicator drawings (`paneId !== 'candle_pane'`, e.g. `RSI` / `MACD`) are strictly preserved untouched.
+ */
+export function rescaleDrawingPointsForAdjustment(
+  rec: Pick<SavedDrawingRecord, 'paneId' | 'points' | 'styles' | 'extendData' | 'updatedAtMs'> & {
+    drawnAdjustment?: unknown
+  },
+  options?: {
+    targetAdjustment?: string | null
+    adjBars?: ReadonlyArray<Pick<KLineData, 'timestamp' | 'close'>> | null
+    rawBars?: ReadonlyArray<Pick<KLineData, 'timestamp' | 'close'>> | null
+    splitRatioAtTimestamp?: ((tsMs: number) => number | null) | null
+  },
+): Array<{ timestamp?: number; dataIndex?: number; value?: number }> {
+  const basePoints = rec.points.map((p) => ({
+    timestamp: p.timestamp,
+    dataIndex: p.dataIndex,
+    value: p.value,
+  }))
+  if (!options?.targetAdjustment) return basePoints
+  const paneId = rec.paneId || 'candle_pane'
+  if (paneId !== 'candle_pane') return basePoints
+
+  const drawnAdj = extractRecordDrawnAdjustment(rec)
+  const targetAdj = normalizeDrawingAdjustment(options.targetAdjustment)
+  if (drawnAdj === targetAdj) return basePoints
+
+  const fallbackAnchorTs =
+    rec.points.find((pt) => typeof pt.timestamp === 'number' && Number.isFinite(pt.timestamp) && pt.timestamp > 0)
+      ?.timestamp ??
+    (typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs) && rec.updatedAtMs > 0
+      ? rec.updatedAtMs
+      : null)
+
+  return basePoints.map((pt) => {
+    if (typeof pt.value !== 'number' || !Number.isFinite(pt.value)) {
+      return pt
+    }
+    const anchorTs =
+      typeof pt.timestamp === 'number' && Number.isFinite(pt.timestamp) && pt.timestamp > 0
+        ? pt.timestamp
+        : fallbackAnchorTs
+    if (anchorTs === null) return pt
+
+    const splitRatio =
+      options.splitRatioAtTimestamp?.(anchorTs) ??
+      resolveSplitRatioAtTimestamp(anchorTs, options.adjBars, options.rawBars)
+    if (splitRatio === null || !Number.isFinite(splitRatio) || splitRatio <= 0) {
+      return pt
+    }
+    // `splitRatio = adjClose / rawClose`:
+    //   - `splits -> none` (`ADJ -> RAW`): `rawVal = adjVal / splitRatio`
+    //   - `none -> splits` (`RAW -> ADJ`): `adjVal = rawVal * splitRatio`
+    const scaledVal =
+      drawnAdj === 'splits' && targetAdj === 'none'
+        ? pt.value / splitRatio
+        : pt.value * splitRatio
+    return Number.isFinite(scaledVal) ? { ...pt, value: scaledVal } : pt
+  })
+}
+
+export function overlayToRecord(
+  ov: Overlay,
+  ticker: string,
+  nowMs = Date.now(),
+  currentAdjustment?: string | null,
+): SavedDrawingRecord {
+  const drawnAdj = normalizeDrawingAdjustment(currentAdjustment)
+  const rawStyles = (ov.styles as Record<string, unknown> | null) ?? null
+  const stylesWithMeta: Record<string, unknown> = {
+    ...(rawStyles ?? {}),
+    drawnAdjustment: drawnAdj,
+  }
+  const rawExt = ov.extendData ?? null
+  const extendWithMeta =
+    rawExt && typeof rawExt === 'object' && !Array.isArray(rawExt)
+      ? { ...(rawExt as Record<string, unknown>), drawnAdjustment: drawnAdj }
+      : rawExt
   return {
     id: ov.id,
     ticker,
@@ -102,8 +260,8 @@ export function overlayToRecord(ov: Overlay, ticker: string, nowMs = Date.now())
       dataIndex: p.dataIndex,
       value: p.value,
     })),
-    styles: (ov.styles as Record<string, unknown> | null) ?? null,
-    extendData: ov.extendData ?? null,
+    styles: stylesWithMeta,
+    extendData: extendWithMeta,
     lock: ov.lock,
     visible: ov.visible,
     mode: ov.mode,
@@ -117,6 +275,10 @@ export function recordToOverlayCreate(
     drawingsLocked?: boolean
     drawingsHidden?: boolean
     fallbackMagnetMode?: MagnetMode
+    targetAdjustment?: string | null
+    adjBars?: ReadonlyArray<Pick<KLineData, 'timestamp' | 'close'>> | null
+    rawBars?: ReadonlyArray<Pick<KLineData, 'timestamp' | 'close'>> | null
+    splitRatioAtTimestamp?: ((tsMs: number) => number | null) | null
   },
 ): OverlayCreate {
   const drawingsLocked = Boolean(options?.drawingsLocked)
@@ -126,16 +288,18 @@ export function recordToOverlayCreate(
     rec.mode === 'normal' || rec.mode === 'weak_magnet' || rec.mode === 'strong_magnet'
       ? rec.mode
       : fallbackMagnetMode
+  const points = rescaleDrawingPointsForAdjustment(rec, {
+    targetAdjustment: options?.targetAdjustment,
+    adjBars: options?.adjBars,
+    rawBars: options?.rawBars,
+    splitRatioAtTimestamp: options?.splitRatioAtTimestamp,
+  })
   return {
     id: rec.id,
     name: rec.name,
     groupId: rec.groupId || 'user_drawings',
     paneId: rec.paneId || 'candle_pane',
-    points: rec.points.map((p) => ({
-      timestamp: p.timestamp,
-      dataIndex: p.dataIndex,
-      value: p.value,
-    })),
+    points,
     styles: (rec.styles ?? undefined) as OverlayCreate['styles'],
     extendData: rec.extendData ?? undefined,
     lock: Boolean(rec.lock) || drawingsLocked,

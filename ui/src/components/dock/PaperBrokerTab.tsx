@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Calculator, RefreshCw, RotateCcw, ShieldAlert, Wallet, X } from 'lucide-react'
 import * as api from '../../api/tauri'
-import { useWorkspaceStore } from '../../store/workspaceStore'
+import { resolveEffectiveActiveSlotId, useWorkspaceStore } from '../../store/workspaceStore'
 import type {
   ChecklistState,
   DomLadderSnapshot,
@@ -86,6 +86,7 @@ function fmtTs(secs: number): string {
 }
 
 export const PaperBrokerTab: React.FC = () => {
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const initialized = useWorkspaceStore((s) => s.initialized)
@@ -100,7 +101,8 @@ export const PaperBrokerTab: React.FC = () => {
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
-  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const effectiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
+  const activePane = panes.find((p) => p.slotId === effectiveSlotId) ?? panes[0]
   const isBlindUnrevealed = Boolean(
     replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
   )

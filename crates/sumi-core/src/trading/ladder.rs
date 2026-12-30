@@ -841,8 +841,21 @@ pub fn stage_ladder_order(input: &LadderStageInput) -> Result<OrderRequest, DomL
     }
 
     let board_lot = input.venue.board_lot();
-    let qty = floor_to_board_lot(input.venue, input.quantity);
-    if !qty.is_finite() || qty < board_lot - PRICE_EQ_EPS || qty <= 0.0 {
+    let is_exempt_close_sell = input.venue.is_vn_cash_equity()
+        && input.side == OrderSide::Sell
+        && super::portfolio::is_valid_vn_board_lot_order_qty(
+            OrderSide::Sell,
+            input.quantity,
+            board_lot,
+            input.open_position.as_ref(),
+            None,
+        );
+    let qty = if is_exempt_close_sell {
+        input.quantity.round()
+    } else {
+        floor_to_board_lot(input.venue, input.quantity)
+    };
+    if !qty.is_finite() || (!is_exempt_close_sell && qty < board_lot - PRICE_EQ_EPS) || qty <= 0.0 {
         return Err(DomLadderError::InvalidQuantity {
             requested: input.quantity,
             board_lot,

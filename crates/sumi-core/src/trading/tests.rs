@@ -2034,3 +2034,154 @@ fn rescale_for_blind_reveal_rescales_commands_and_guards_invalid_inv_scale() {
     assert_eq!(pos.stop_loss, Some(45_500.0));
     assert_eq!(pos.take_profit, Some(55_000.0));
 }
+
+#[test]
+fn rescale_for_blind_reveal_snaps_vn_equity_orders_and_brackets_to_hose_hnx_upcom_ticks() {
+    use crate::journal::ExchangeVenue;
+    // Non-round scale (`inv_scale = 467.5767835`):
+    // - `91.0 * inv_scale = 42,549.4873` (`HOSE 50đ` -> `42,550.0`, `HNX/UPCOM 100đ` -> `42,500.0`)
+    // - `110.0 * inv_scale = 51,433.4462` (`HOSE/HNX/UPCOM 100đ` -> `51,400.0`)
+    // - `18.0 * inv_scale = 8,416.3821` (`HOSE <10k 10đ` -> `8,420.0`, `HNX/UPCOM 100đ` -> `8,400.0`)
+    let inv_scale = 467.576_783_5_f64;
+    let masked = vec![
+        candle(1_000, 100.0, 101.0, 99.0, 100.0),
+        candle(1_086_400, 100.0, 102.0, 99.5, 101.0),
+    ];
+    let real_candles: Vec<Candle> = masked
+        .iter()
+        .map(|c| {
+            candle(
+                c.timestamp + 86_400,
+                c.open * inv_scale,
+                c.high * inv_scale,
+                c.low * inv_scale,
+                c.close * inv_scale,
+            )
+        })
+        .collect();
+
+    let build_blind_session = || {
+        let mut sess = TradingSession::new(AccountConfig {
+            initial_cash: 100_000.0,
+            slippage_bps: 0.0,
+            commission_bps: 0.0,
+            allow_short: false,
+            enforce_vn_t2_lot_lock: true,
+            venue: ExchangeVenue::UsEquities,
+            ..AccountConfig::default()
+        });
+        assert_eq!(sess.config.effective_board_lot(), 100.0);
+        sess.reset_at(&masked, 0);
+        // Market buy 100 shares @ 100.0 with SL = 91.0, TP = 110.0, plus resting Limit Buy @ 18.0
+        sess.submit_order(
+            OrderRequest {
+                side: OrderSide::Buy,
+                kind: OrderKind::Market,
+                quantity: 100.0,
+                stop_loss: Some(91.0),
+                take_profit: Some(110.0),
+            },
+            &masked,
+            0,
+        )
+        .unwrap();
+        sess.submit_order(
+            OrderRequest {
+                side: OrderSide::Buy,
+                kind: OrderKind::Limit { limit_price: 18.0 },
+                quantity: 100.0,
+                stop_loss: None,
+                take_profit: None,
+            },
+            &masked,
+            1,
+        )
+        .unwrap();
+        sess
+    };
+
+    // 1. Reveal onto `HOSE` (`10 / 50 / 100 VND` tiers)
+    let mut hose_sess = build_blind_session();
+    let mut hose_cfg = hose_sess.config;
+    hose_cfg.venue = ExchangeVenue::Hose;
+    hose_cfg.initial_cash *= inv_scale;
+    hose_sess.rescale_for_blind_reveal(hose_cfg, inv_scale, &real_candles, 1);
+    let hose_pos = hose_sess.open_position().unwrap();
+    assert_eq!(hose_pos.stop_loss, Some(42_550.0));
+    assert_eq!(hose_pos.take_profit, Some(51_400.0));
+    let hose_pending = hose_sess.pending_orders().next().unwrap();
+    assert_eq!(
+        hose_pending.kind,
+        OrderKind::Limit {
+            limit_price: 8_420.0
+        }
+    );
+
+    // 2. Reveal onto `HNX` and `UPCOM` (`100 VND` flat tick)
+    for flat_venue in [ExchangeVenue::Hnx, ExchangeVenue::Upcom] {
+        let mut sess = build_blind_session();
+        let mut cfg = sess.config;
+        cfg.venue = flat_venue;
+        cfg.initial_cash *= inv_scale;
+        sess.rescale_for_blind_reveal(cfg, inv_scale, &real_candles, 1);
+        let pos = sess.open_position().unwrap();
+        assert_eq!(pos.stop_loss, Some(42_500.0));
+        assert_eq!(pos.take_profit, Some(51_400.0));
+        let pending = sess.pending_orders().next().unwrap();
+        assert_eq!(
+            pending.kind,
+            OrderKind::Limit {
+                limit_price: 8_400.0
+            }
+        );
+    }
+}
+
+#[test]
+fn vn_board_lot_validator_enforces_100_on_buys_and_permits_odd_lot_or_full_close_sells() {
+    use crate::journal::ExchangeVenue;
+    let t0 = 1_750_000_000_i64;
+    let bars = vec![
+        candle(t0, 50_000.0, 51_000.0, 49_000.0, 50_000.0),
+        candle(t0 + 4 * 86_400, 50_000.0, 52_000.0, 49_500.0, 51_000.0),
+    ];
+    let mut sess = TradingSession::new(AccountConfig {
+        initial_cash: 500_000_000.0,
+        venue: ExchangeVenue::Hose,
+        enforce_vn_t2_lot_lock: true,
+        allow_short: false,
+        ..AccountConfig::default()
+    });
+    sess.reset_at(&bars, 0);
+
+    // Without open position: BUY 250 / BUY 50 / SELL 50 MUST be rejected; BUY 200 is valid.
+    assert!(!sess.is_valid_order_board_lot_at(OrderSide::Buy, 250.0, bars[0].timestamp));
+    assert!(!sess.is_valid_order_board_lot_at(OrderSide::Buy, 50.0, bars[0].timestamp));
+    assert!(!sess.is_valid_order_board_lot_at(OrderSide::Sell, 50.0, bars[0].timestamp));
+    assert!(sess.is_valid_order_board_lot_at(OrderSide::Buy, 200.0, bars[0].timestamp));
+
+    // Simulate a legacy Blind-Reveal or stock-dividend 250-share position once T+2 settled:
+    sess.submit_order(
+        OrderRequest {
+            side: OrderSide::Buy,
+            kind: OrderKind::Market,
+            quantity: 250.0,
+            stop_loss: None,
+            take_profit: None,
+        },
+        &bars,
+        0,
+    )
+    .unwrap();
+    sess.advance_through_bars(&bars, 1, 1);
+
+    // On 250 settled shares:
+    // - SELL 250 (full close), SELL 50 (odd portion -> 200), SELL 150 (odd+round -> 100), SELL 200 (round) are ALL valid!
+    // - Arbitrary SELL 37 or BUY 50 remain invalid!
+    assert!(sess.is_valid_order_board_lot_at(OrderSide::Sell, 250.0, bars[1].timestamp));
+    assert!(sess.is_valid_order_board_lot_at(OrderSide::Sell, 50.0, bars[1].timestamp));
+    assert!(sess.is_valid_order_board_lot_at(OrderSide::Sell, 150.0, bars[1].timestamp));
+    assert!(sess.is_valid_order_board_lot_at(OrderSide::Sell, 200.0, bars[1].timestamp));
+    assert!(!sess.is_valid_order_board_lot_at(OrderSide::Sell, 37.0, bars[1].timestamp));
+    assert!(!sess.is_valid_order_board_lot_at(OrderSide::Buy, 50.0, bars[1].timestamp));
+}

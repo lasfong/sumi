@@ -166,6 +166,28 @@ impl AccountConfig {
         self.allow_short && self.venue.allows_short()
     }
 
+    /// Effective settlement & board-lot venue (`ExchangeVenue::Hose` when Blind Drill runs normalized
+    /// `100.00` decimal prices under `UsEquities` with `enforce_vn_t2_lot_lock == true`).
+    #[inline]
+    #[must_use]
+    pub const fn effective_settlement_venue(&self) -> crate::journal::ExchangeVenue {
+        if self.enforce_vn_t2_lot_lock
+            && matches!(self.venue, crate::journal::ExchangeVenue::UsEquities)
+        {
+            crate::journal::ExchangeVenue::Hose
+        } else {
+            self.venue
+        }
+    }
+
+    /// Effective round-lot step size (`100.0` shares on VN cash equities including Blind Drill on
+    /// `HOSE / HNX / UPCOM`, `1.0` contract on `VN30F1!` / US equities, `0.001` crypto, `[P1-12]`).
+    #[inline]
+    #[must_use]
+    pub const fn effective_board_lot(&self) -> f64 {
+        self.effective_settlement_venue().board_lot()
+    }
+
     /// Computes total execution fee (`commission + sell transfer tax`) respecting `contract_multiplier` (`BUG-001`).
     #[inline]
     #[must_use]

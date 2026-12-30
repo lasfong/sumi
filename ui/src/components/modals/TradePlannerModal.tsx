@@ -1,7 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Calculator, Send, ShieldAlert, ShieldCheck, Wallet, X } from 'lucide-react'
 import * as api from '../../api/tauri'
-import { useWorkspaceStore, type TradePlannerDraft } from '../../store/workspaceStore'
+import {
+  resolveEffectiveActiveSlotId,
+  useWorkspaceStore,
+  type TradePlannerDraft,
+} from '../../store/workspaceStore'
 import type {
   CompanionRoutineStatusDto,
   PreTradeDejaVuGuardVerdictDto,
@@ -317,6 +321,7 @@ export const TradePlannerModal: React.FC = () => {
   const open = useWorkspaceStore((s) => s.tradePlannerOpen)
   const draft = useWorkspaceStore((s) => s.tradePlannerDraft)
   const closeTradePlanner = useWorkspaceStore((s) => s.closeTradePlanner)
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const broker = useWorkspaceStore((s) => s.broker)
@@ -331,7 +336,8 @@ export const TradePlannerModal: React.FC = () => {
   const upsertSymbolPlanNote = useWorkspaceStore((s) => s.upsertSymbolPlanNote)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
-  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const effectiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
+  const activePane = panes.find((p) => p.slotId === effectiveSlotId) ?? panes[0]
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const backdropPointerDownOutsideRef = useRef<boolean>(false)
   const hydratedDraftKeyRef = useRef<string | null>(null)

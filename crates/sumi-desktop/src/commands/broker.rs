@@ -714,7 +714,7 @@ pub(crate) fn build_broker_snapshot(
         ticker: broker.ticker.clone(),
         interval: broker.interval.as_str().to_owned(),
         venue,
-        board_lot: venue.board_lot(),
+        board_lot: broker.session.config.effective_board_lot(),
         contract_multiplier: broker.session.config.effective_contract_multiplier(),
         allows_short: broker.session.config.effective_allow_short(),
         enforce_vn_t2_lot_lock: broker.session.config.enforce_vn_t2_lot_lock,
@@ -739,18 +739,33 @@ pub async fn broker_get_state(
     ticker: String,
     interval: String,
 ) -> DesktopResult<BrokerStateSnapshot> {
-    let replay_linked = ensure_broker_synced(&state, &ticker, &interval).await?;
+    broker_get_state_inner(&state, ticker, interval).await
+}
+
+pub(crate) async fn broker_get_state_inner(
+    state: &AppState,
+    ticker: String,
+    interval: String,
+) -> DesktopResult<BrokerStateSnapshot> {
+    let replay_linked = ensure_broker_synced(state, &ticker, &interval).await?;
     let broker = if replay_linked {
         state.replay_broker.lock().await
     } else {
         state.broker.lock().await
     };
-    build_broker_snapshot(&state, &broker, replay_linked)
+    build_broker_snapshot(state, &broker, replay_linked)
 }
 
 #[tauri::command]
 pub async fn broker_submit_order(
     state: State<'_, AppState>,
+    input: SubmitPaperOrderInput,
+) -> DesktopResult<BrokerStateSnapshot> {
+    broker_submit_order_inner(&state, input).await
+}
+
+pub(crate) async fn broker_submit_order_inner(
+    state: &AppState,
     input: SubmitPaperOrderInput,
 ) -> DesktopResult<BrokerStateSnapshot> {
     if is_market_index_ticker(&input.ticker) {
@@ -760,7 +775,7 @@ pub async fn broker_submit_order(
         )));
     }
 
-    let replay_linked = ensure_broker_synced(&state, &input.ticker, &input.interval).await?;
+    let replay_linked = ensure_broker_synced(state, &input.ticker, &input.interval).await?;
     let mut broker = if replay_linked {
         state.replay_broker.lock().await
     } else {
@@ -790,22 +805,32 @@ pub async fn broker_submit_order(
         ));
     }
 
-    // 1. Statutory Vietnam 100-share board lot check (HOSE / HNX / UPCOM cash equities).
-    if venue.is_vn_cash_equity() {
-        let rounded = input.quantity.round();
-        if (input.quantity - rounded).abs() > 1e-6 || (rounded as i64) % 100 != 0 {
+    let idx = broker
+        .cursor_index
+        .min(broker.base_candles.len().saturating_sub(1));
+
+    // 1. Statutory Vietnam 100-share board lot check (`HOSE / HNX / UPCOM` cash equities + Blind Dojo
+    //    on VN equities, while exempting full-close / odd-lot-cleaning `SELL` orders — `[P1-12]`).
+    let effective_lot = broker.session.config.effective_board_lot();
+    if venue.is_vn_cash_equity() || effective_lot >= 100.0 {
+        let candle_ts = broker.base_candles[idx].timestamp;
+        if !broker
+            .session
+            .is_valid_order_board_lot_at(side, input.quantity, candle_ts)
+        {
+            let venue_label = if venue.is_vn_cash_equity() {
+                venue.short_label()
+            } else {
+                "TTCK VN"
+            };
             return Err(DesktopError::Validation(format!(
-                "Sàn {}: khối lượng phải là bội số lô chẵn 100 cổ phiếu (nhập {:.0})",
-                venue.short_label(),
-                input.quantity
+                "Sàn {}: khối lượng phải là bội số lô chẵn {:.0} cổ phiếu (nhập {:.0})",
+                venue_label, effective_lot, input.quantity
             )));
         }
     }
 
-    let idx = broker
-        .cursor_index
-        .min(broker.base_candles.len().saturating_sub(1));
-    let ref_price = resolve_daily_reference_price(&state, &broker, idx);
+    let ref_price = resolve_daily_reference_price(state, &broker, idx);
 
     // 2. Statutory Vietnam ceiling/floor band + tick-size validation & distinct ATO/ATC/MP handling (`BUG-009`).
     let vn_order_type = input.vn_order_type.trim().to_ascii_uppercase();
@@ -883,9 +908,9 @@ pub async fn broker_submit_order(
 
     broker.order_types_meta.insert(order_id, vn_order_type);
     if !replay_linked {
-        persist_broker_snapshot(&state, &broker);
+        persist_broker_snapshot(state, &broker);
     }
-    build_broker_snapshot(&state, &broker, replay_linked)
+    build_broker_snapshot(state, &broker, replay_linked)
 }
 
 pub(crate) fn vn_tick_size_at_price(venue: ExchangeVenue, price: f64) -> Option<f64> {
@@ -1173,5 +1198,217 @@ mod tests {
         let m26 = cfg.required_margin_for(1_780.2, 26.0);
         assert!(m16 < 500_000_000.0);
         assert!(m26 > 500_000_000.0);
+    }
+
+    #[tokio::test]
+    async fn blind_dojo_enforces_100_lot_on_vn_equities_1_lot_on_vn30f_snaps_reveal_ticks_and_never_traps_250_odd_lot_sell()
+     {
+        use sumi_core::replay::ReplayController;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(
+            dir.path().join("mkt_broker_dojo.db"),
+            dir.path().join("ws_broker_dojo.db"),
+        )
+        .unwrap();
+        state.set_offline(true);
+
+        // 1. Seed `HOSE:FPT` with non-round close (`46,757.67835 VND`) so `price_scale = 100 / 46,757.67835`
+        //    would leave `91.0 * inv_scale = 42,549.4873 VND` if not tick-snapped!
+        let day_ms = 86_400_000_i64;
+        let t0 = 1_704_067_200_000_i64; // 2024-01-01 (Monday)
+        let raw_bars: Vec<OhlcvBar> = (0..10)
+            .map(|i| {
+                let px = 46_757.678_35;
+                OhlcvBar::new(t0 + i * day_ms, px, px + 500.0, px - 500.0, px, 500_000.0)
+            })
+            .collect();
+        let sym = SymbolKey::parse("HOSE:FPT").unwrap();
+        state
+            .market_store
+            .upsert_bars(
+                &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                &raw_bars,
+                "test",
+                Some(true),
+            )
+            .unwrap();
+
+        let cut_idx = 2_usize;
+        let price_scale = 100.0 / raw_bars[cut_idx].close;
+        let time_shift_ms = 300_000_000_000_i64;
+        let scaled_bars =
+            crate::state::scale_and_shift_ohlcv_bars(&raw_bars, price_scale, 1.0, time_shift_ms);
+        let scaled_candles: Vec<Candle> = scaled_bars
+            .iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
+
+        // A. `VN30F1!` Blind Drill (`enforce_vn_t2_lot_lock = false`) -> `board_lot == 1.0`
+        let vn30f_snap = reset_replay_broker_for_blind_drill(
+            &state,
+            "MÃ ẨN #3001",
+            Interval::D1,
+            scaled_bars.clone(),
+            scaled_candles.clone(),
+            cut_idx,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(vn30f_snap.board_lot, 1.0);
+
+        // B. `HOSE:FPT` Blind Drill (`enforce_vn_t2_lot_lock = true`) -> `board_lot == 100.0` immediately!
+        let mut ctrl = ReplayController::new();
+        ctrl.start_at_base_index(&scaled_candles, cut_idx);
+        *state.replay.lock().await = Some(crate::state::ReplayRuntime {
+            ticker: "HOSE:FPT".to_owned(),
+            interval: Interval::D1,
+            tracked_intervals: vec![Interval::D1],
+            base_bars: scaled_bars.clone(),
+            base_candles: scaled_candles.clone(),
+            raw_base_bars: Some(raw_bars.clone()),
+            controller: ctrl,
+            speed_multiplier: 1.0,
+            blind_drill: Some(crate::state::BlindDrillMeta {
+                enabled: true,
+                alias_code: "MÃ ẨN #9304".to_owned(),
+                price_scale,
+                volume_scale: 1.0,
+                revealed: false,
+                real_ticker: "HOSE:FPT".to_owned(),
+                cut_date: "2024-01-03".to_owned(),
+                time_shift_ms,
+            }),
+            replay_fired_once_alert_ids: std::collections::HashSet::new(),
+            replay_last_fired_bar_idx: HashMap::new(),
+        });
+        let blind_snap = reset_replay_broker_for_blind_drill(
+            &state,
+            "MÃ ẨN #9304",
+            Interval::D1,
+            scaled_bars.clone(),
+            scaled_candles.clone(),
+            cut_idx,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blind_snap.board_lot, 100.0);
+
+        // Odd-lot BUY (`250 CP` or `50 CP`) during Blind Drill on VN equity MUST be rejected!
+        assert!(
+            broker_submit_order_inner(
+                &state,
+                SubmitPaperOrderInput {
+                    ticker: "MÃ ẨN #9304".to_owned(),
+                    interval: "1D".to_owned(),
+                    side: "BUY".to_owned(),
+                    vn_order_type: "MP".to_owned(),
+                    quantity: 250.0,
+                    price: None,
+                    stop_loss: Some(91.0),
+                    take_profit: Some(110.0),
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Round-lot BUY `200 CP` with `SL = 91.0` (`42,549.4873 VND` raw) and `TP = 110.0` (`51,433.446 VND` raw) succeeds
+        broker_submit_order_inner(
+            &state,
+            SubmitPaperOrderInput {
+                ticker: "MÃ ẨN #9304".to_owned(),
+                interval: "1D".to_owned(),
+                side: "BUY".to_owned(),
+                vn_order_type: "MP".to_owned(),
+                quantity: 200.0,
+                price: None,
+                stop_loss: Some(91.0),
+                take_profit: Some(110.0),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Also inject a 50-share legacy/dividend odd fill directly into session (`200 + 50 = 250 CP` total)
+        // and advance 4 trading days (`cut_idx + 4 = 6`) so T+2 settlement completes before Reveal!
+        {
+            let mut broker = state.replay_broker.lock().await;
+            let c_clone = broker.base_candles.clone();
+            broker
+                .session
+                .submit_order(
+                    OrderRequest {
+                        side: OrderSide::Buy,
+                        kind: OrderKind::Market,
+                        quantity: 50.0,
+                        stop_loss: None,
+                        take_profit: None,
+                    },
+                    &c_clone,
+                    cut_idx,
+                )
+                .unwrap();
+        }
+
+        let reveal_idx = 6_usize;
+        let raw_candles: Vec<Candle> = raw_bars
+            .iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
+        {
+            let mut rg = state.replay.lock().await;
+            let rt = rg.as_mut().unwrap();
+            rt.blind_drill.as_mut().unwrap().revealed = true;
+            rt.base_bars = raw_bars.clone();
+            rt.base_candles = raw_candles.clone();
+            rt.controller
+                .jump_to_base_index(&rt.base_candles, reveal_idx);
+        }
+
+        let revealed = rescale_replay_broker_on_blind_reveal(
+            &state,
+            "HOSE:FPT",
+            Interval::D1,
+            raw_bars,
+            raw_candles,
+            reveal_idx,
+            price_scale,
+        )
+        .await
+        .unwrap();
+        assert_eq!(revealed.venue, ExchangeVenue::Hose);
+        assert_eq!(revealed.board_lot, 100.0);
+        let open_pos = revealed.open_position.expect("250 CP open position");
+        assert!((open_pos.quantity - 250.0).abs() < 1e-6);
+        // `42,549.4873 VND` -> snapped to exact HOSE `50 VND` tick `42,550.0`!
+        assert_eq!(open_pos.stop_loss, Some(42_550.0));
+        // `51,433.4462 VND` -> snapped to exact HOSE `100 VND` tick `51,400.0`!
+        assert_eq!(open_pos.take_profit, Some(51_400.0));
+
+        // C. Full liquidation `SELL 250 MP` on `HOSE:FPT` MUST succeed without any `bội số lô chẵn 100` lockup trap!
+        let closed_snap = broker_submit_order_inner(
+            &state,
+            SubmitPaperOrderInput {
+                ticker: "HOSE:FPT".to_owned(),
+                interval: "1D".to_owned(),
+                side: "SELL".to_owned(),
+                vn_order_type: "MP".to_owned(),
+                quantity: 250.0,
+                price: None,
+                stop_loss: None,
+                take_profit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            closed_snap.open_position.is_none(),
+            "250 CP odd-lot position must close cleanly to flat on HOSE"
+        );
+        assert_eq!(closed_snap.closed_trades.len(), 1);
+        assert!((closed_snap.closed_trades[0].trade.quantity - 250.0).abs() < 1e-6);
     }
 }

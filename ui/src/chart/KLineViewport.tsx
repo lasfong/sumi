@@ -47,7 +47,15 @@ import {
   setVnindexBenchmarkBars,
 } from './indicators/customIndicators'
 import { COMPARE_COLORS, setCompareSeriesCache } from './indicators/fundamentalIndicators'
-import { ensureQmvFallbackSlotGearbox, setQmvRealSeriesCache } from './indicators/qmvRealIndicators'
+import { ensureQmvFallbackSlotGearbox } from './indicators/qmvRealIndicators'
+import {
+  fetchQmvRealSeriesSingleFlight,
+  getFundamentalsCache,
+  getQmvRealSeriesCache,
+  resolveEffectiveCausalAsOf,
+  setActiveCausalAsOf,
+} from '../utils/indicatorSeriesCache'
+import { resolveEffectiveActiveSlotId } from '../store/workspaceStore'
 import {
   isCustomRegisteredIndicatorName,
   registerAllCustomIndicators,
@@ -76,6 +84,7 @@ import {
   resolveEffectiveShowVnBands,
   shouldShowDailyVnPriceBands,
   snapPriceToVenueTick,
+  timestampMsToIctYmd,
 } from '../utils/vnMarket'
 import {
   BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS,
@@ -103,15 +112,19 @@ import {
   buildRealHoldingOverlaySpecs,
   buildSymbolPlanNoteOverlaySpecs,
   buildWeeklyScenarioPlanOverlaySpecs,
+  extractRecordDrawnAdjustment,
   extractSelectedState,
   formatScissorDate,
   guessPrecision,
   hexToRgba,
+  normalizeDrawingAdjustment,
   overlayToRecord,
   planNoteStanceShortVi,
   recordToOverlayCreate,
+  rescaleDrawingPointsForAdjustment,
   resolveDataSourceBadgeLabel,
   resolveEffectiveTimezone,
+  resolveSplitRatioAtTimestamp,
   snapNearestBarByTimestamp,
   type AutonomousEventPinOverlaySpec,
   type BacktestTradeMarkerOverlaySpec,
@@ -134,17 +147,21 @@ export {
   buildWeeklyScenarioPlanOverlaySpecs,
   computeSubPaneHeightBudget,
   deriveFailClosedFallbackSlotGearbox,
+  extractRecordDrawnAdjustment,
   extractSelectedState,
   filterMountablePaneIndicators,
   formatScissorDate,
   guessPrecision,
   hexToRgba,
+  normalizeDrawingAdjustment,
   overlayToRecord,
   planNoteStanceShortVi,
   recordToOverlayCreate,
+  rescaleDrawingPointsForAdjustment,
   resolveDataSourceBadgeLabel,
   resolveEffectiveShowVnBands,
   resolveEffectiveTimezone,
+  resolveSplitRatioAtTimestamp,
   resolveValidMaximizedPaneId,
   shouldShowDailyVnPriceBands,
   snapNearestBarByTimestamp,
@@ -315,7 +332,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const theme = useWorkspaceStore((s) => s.theme)
   const proZenMode = useWorkspaceStore((s) => s.proZenMode)
   const toggleZenChartMode = useWorkspaceStore((s) => s.toggleZenChartMode)
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
+  const revealedBlindDrawings = useWorkspaceStore((s) => s.revealedBlindDrawings)
   const alerts = useWorkspaceStore((s) => s.alerts)
   const companionRoutineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
   const yumekoContext = useWorkspaceStore((s) => s.yumekoContext)
@@ -429,6 +449,32 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const isThisPaneReplaying = Boolean(
     replay?.active && replay.ticker.toUpperCase() === pane.ticker.toUpperCase(),
   )
+  const effectiveActiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
+  const workspaceEffectiveCausalAsOf = useMemo(
+    () => resolveEffectiveCausalAsOf(yumekoAsOf, replay),
+    [yumekoAsOf, replay?.active, replay?.cutoffTimestampMs, replay?.cutoffBar?.timestamp],
+  )
+  const effectiveCausalAsOf = useMemo(
+    () => resolveEffectiveCausalAsOf(yumekoAsOf, isThisPaneReplaying ? replay : null),
+    [
+      yumekoAsOf,
+      isThisPaneReplaying,
+      replay?.active,
+      replay?.cutoffTimestampMs,
+      replay?.cutoffBar?.timestamp,
+    ],
+  )
+  const effectiveCausalAsOfRef = useRef<string | null>(effectiveCausalAsOf)
+  effectiveCausalAsOfRef.current = effectiveCausalAsOf
+  useEffect(() => {
+    setActiveCausalAsOf(workspaceEffectiveCausalAsOf)
+  }, [workspaceEffectiveCausalAsOf])
+
+  const drawingSplitPairCacheRef = useRef<{
+    key: string
+    adjBars: KLineData[] | null
+    rawBars: KLineData[] | null
+  }>({ key: '', adjBars: null, rawBars: null })
   const replaySelectingCutRef = useRef(replaySelectingCut)
   replaySelectingCutRef.current = replaySelectingCut
   const replayActiveRef = useRef(isThisPaneReplaying)
@@ -617,10 +663,37 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     [],
   )
 
+  const resolveDrawingAdjustmentPair = useCallback(() => {
+    const targetNorm = normalizeDrawingAdjustment(paneRef.current.adjustment)
+    const chartBars = chartRef.current?.getDataList() ?? []
+    const pairKey = `${paneRef.current.ticker.toUpperCase()}|${effectiveCausalAsOfRef.current ?? 'LIVE'}`
+    const cached =
+      drawingSplitPairCacheRef.current.key === pairKey ? drawingSplitPairCacheRef.current : null
+    if (paneRef.current.interval === '1D' && chartBars.length > 0) {
+      return {
+        targetNorm,
+        pairKey,
+        adjBars: targetNorm === 'splits' ? chartBars : (cached?.adjBars ?? null),
+        rawBars: targetNorm === 'none' ? chartBars : (cached?.rawBars ?? null),
+      }
+    }
+    return {
+      targetNorm,
+      pairKey,
+      adjBars: cached?.adjBars ?? null,
+      rawBars: cached?.rawBars ?? null,
+    }
+  }, [])
+
   const persistOverlayToDb = useCallback((event: OverlayEvent<unknown>) => {
     const ov = event.overlay
     if (ov.groupId !== 'user_drawings') return
-    const record = overlayToRecord(ov, paneRef.current.ticker)
+    const record = overlayToRecord(
+      ov,
+      paneRef.current.ticker,
+      Date.now(),
+      paneRef.current.adjustment,
+    )
     void api.upsertDrawing(record)
     drawingSyncBus.emit({
       kind: 'upsert',
@@ -643,17 +716,28 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       },
       onPressedMoveStart: (ev: OverlayEvent<unknown>) => {
         if (ev.overlay.groupId !== 'user_drawings') return
-        dragBeforeRef.current.set(ev.overlay.id, overlayToRecord(ev.overlay, paneRef.current.ticker))
+        dragBeforeRef.current.set(
+          ev.overlay.id,
+          overlayToRecord(ev.overlay, paneRef.current.ticker, Date.now(), paneRef.current.adjustment),
+        )
       },
       onPressedPointMoveStart: (ev: OverlayEvent<unknown>) => {
         if (ev.overlay.groupId !== 'user_drawings') return
-        dragBeforeRef.current.set(ev.overlay.id, overlayToRecord(ev.overlay, paneRef.current.ticker))
+        dragBeforeRef.current.set(
+          ev.overlay.id,
+          overlayToRecord(ev.overlay, paneRef.current.ticker, Date.now(), paneRef.current.adjustment),
+        )
       },
       onPressedMoveEnd: (ev: OverlayEvent<unknown>) => {
         if (ev.overlay.groupId === 'user_drawings') {
           const before = dragBeforeRef.current.get(ev.overlay.id)
           dragBeforeRef.current.delete(ev.overlay.id)
-          const after = overlayToRecord(ev.overlay, paneRef.current.ticker)
+          const after = overlayToRecord(
+            ev.overlay,
+            paneRef.current.ticker,
+            Date.now(),
+            paneRef.current.adjustment,
+          )
           if (before) {
             undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'modified', before, after }]
             redoStackRef.current = []
@@ -668,7 +752,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         if (ev.overlay.groupId === 'user_drawings') {
           const before = dragBeforeRef.current.get(ev.overlay.id)
           dragBeforeRef.current.delete(ev.overlay.id)
-          const after = overlayToRecord(ev.overlay, paneRef.current.ticker)
+          const after = overlayToRecord(
+            ev.overlay,
+            paneRef.current.ticker,
+            Date.now(),
+            paneRef.current.adjustment,
+          )
           if (before) {
             undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'modified', before, after }]
             redoStackRef.current = []
@@ -704,7 +793,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         ? {
             onDrawEnd: (ev: OverlayEvent<unknown>) => {
               inProgressDrawingIdRef.current = null
-              const rec = overlayToRecord(ev.overlay, paneRef.current.ticker)
+              const rec = overlayToRecord(
+                ev.overlay,
+                paneRef.current.ticker,
+                Date.now(),
+                paneRef.current.adjustment,
+              )
               undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'created', record: rec }]
               redoStackRef.current = []
               void api.upsertDrawing(rec)
@@ -729,16 +823,20 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       const chart = chartRef.current
       if (!chart) return
       const ws = useWorkspaceStore.getState()
+      const { adjBars, rawBars } = resolveDrawingAdjustmentPair()
       chart.createOverlay({
         ...recordToOverlayCreate(rec, {
           drawingsLocked: ws.drawingsLocked,
           drawingsHidden: ws.drawingsHidden,
           fallbackMagnetMode: ws.magnetMode,
+          targetAdjustment: paneRef.current.adjustment ?? 'splits',
+          adjBars,
+          rawBars,
         }),
         ...attachDrawingCallbacks(false),
       })
     },
-    [attachDrawingCallbacks],
+    [attachDrawingCallbacks, resolveDrawingAdjustmentPair],
   )
 
   const handleResetView = useCallback(() => {
@@ -793,7 +891,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       if (!chart) return
       const [existing] = chart.getOverlays({ id, groupId: 'user_drawings' })
       if (existing) {
-        const snap = overlayToRecord(existing, paneRef.current.ticker)
+        const snap = overlayToRecord(
+          existing,
+          paneRef.current.ticker,
+          Date.now(),
+          paneRef.current.adjustment,
+        )
         undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'deleted', record: snap }]
         redoStackRef.current = []
       }
@@ -1772,8 +1875,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   ])
 
   const fallbackSlotGearbox = useMemo(
-    () => deriveFailClosedFallbackSlotGearbox(companionRoutineStatus, yumekoContext),
-    [companionRoutineStatus, yumekoContext],
+    () =>
+      deriveFailClosedFallbackSlotGearbox(
+        companionRoutineStatus,
+        yumekoContext,
+        effectiveCausalAsOf,
+      ),
+    [companionRoutineStatus, yumekoContext, effectiveCausalAsOf],
   )
 
   // 5. Reconcile active indicators & sub-pane window lifecycle on this chart pane
@@ -1787,7 +1895,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     )
 
     if (!isBlindPane && pane.ticker && isVietnamTicker(pane.ticker)) {
-      ensureQmvFallbackSlotGearbox(pane.ticker, fallbackSlotGearbox)
+      ensureQmvFallbackSlotGearbox(pane.ticker, fallbackSlotGearbox, effectiveCausalAsOf)
     }
 
     const liveContainerH =
@@ -1916,6 +2024,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         isMultiPane,
         isBlindPane,
         replayCursorMs,
+        effectiveAsOf: effectiveCausalAsOf,
         hasActivePositionOrPlan,
         fallbackSlotGearbox,
         yumekoSeriesVersion,
@@ -2175,7 +2284,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
   }, [pane.ticker])
 
-  // 5a1b. Hydrate QMV / Sumi v4 Signature 1D cache per pane ticker (supports 4-Grid multi-symbol isolation & Replay cut)
+  // 5a1b. Hydrate QMV / Sumi v4 Signature 1D cache per pane ticker (supports 4-Grid multi-symbol isolation & Replay cut).
+  // `replay?.cursorIndex` is intentionally EXCLUDED (`[P1-PERF-05]` / `[P1-13]`): during `10x–20x` playback we hold the
+  // causal Replay anchor date instead of firing a 707ms SQLite IPC on every stepped bar, refreshing cleanly on pause/cut/step.
+  const latchedQmvAsOfRef = useRef<string | null>(effectiveCausalAsOf)
+  if (!isThisPaneReplaying || !replayPlaying) {
+    latchedQmvAsOfRef.current = effectiveCausalAsOf
+  }
+  const qmvTargetAsOf = isThisPaneReplaying && replayPlaying ? latchedQmvAsOfRef.current : effectiveCausalAsOf
+  const lastQmvSyncRevisionRef = useRef<string>('')
   useEffect(() => {
     const needsQmvSeries = pane.indicators.some(
       (i) =>
@@ -2193,12 +2310,18 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     if (!needsQmvSeries || !pane.ticker || blindLocked || !isVietnamTicker(pane.ticker)) {
       return
     }
+    const syncRev = `${eodSyncCompletedNonce}:${unadjSyncedNonce}`
+    const syncUnchanged = lastQmvSyncRevisionRef.current === syncRev
+    lastQmvSyncRevisionRef.current = syncRev
+    if (syncUnchanged && getQmvRealSeriesCache(pane.ticker, qmvTargetAsOf)) {
+      return
+    }
     let cancelled = false
-    void api
-      .yumekoGetQmvSeries(pane.ticker, yumekoAsOf)
-      .then((series) => {
+    void fetchQmvRealSeriesSingleFlight(pane.ticker, qmvTargetAsOf, (tk, eff) =>
+      api.yumekoGetQmvSeries(tk, eff),
+    )
+      .then(() => {
         if (cancelled) return
-        setQmvRealSeriesCache(pane.ticker, series)
         setPaneQmvNonce((v) => v + 1)
       })
       .catch(() => {
@@ -2210,24 +2333,49 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   }, [
     pane.indicators,
     pane.ticker,
-    yumekoAsOf,
+    qmvTargetAsOf,
     isThisPaneReplaying,
-    replay?.cursorIndex,
+    replayResetNonce,
     replay?.blindDrill?.enabled,
     replay?.blindDrill?.revealed,
     eodSyncCompletedNonce,
     unadjSyncedNonce,
   ])
 
-  // 5a2. Ensure fundamentals cache is hydrated whenever any `FIN_*` indicator is active on this pane (Wave 4)
+  // 5a2. Ensure fundamentals cache is hydrated whenever any `FIN_*` indicator is active on this pane (Wave 4, PIT-locked)
+  const latchedFinAsOfRef = useRef<string | null>(effectiveCausalAsOf)
+  if (!isThisPaneReplaying || !replayPlaying) {
+    latchedFinAsOfRef.current = effectiveCausalAsOf
+  } else if (
+    effectiveCausalAsOf &&
+    latchedFinAsOfRef.current &&
+    effectiveCausalAsOf.slice(0, 7) !== latchedFinAsOfRef.current.slice(0, 7)
+  ) {
+    latchedFinAsOfRef.current = effectiveCausalAsOf
+  }
+  const finTargetAsOf = isThisPaneReplaying && replayPlaying ? latchedFinAsOfRef.current : effectiveCausalAsOf
   useEffect(() => {
     const hasFin = pane.indicators.some(
       (i) => i.name === 'FIN_PE' || i.name === 'FIN_PB' || i.name === 'FIN_ROE' || i.name === 'FIN_EPS_YOY',
     )
-    if (hasFin && pane.ticker) {
-      void loadFundamentalsForTicker(pane.ticker)
+    const blindLocked = Boolean(
+      (isThisPaneReplaying && replay?.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+        pane.ticker.startsWith('MÃ ẨN'),
+    )
+    if (hasFin && pane.ticker && !blindLocked) {
+      if (!getFundamentalsCache(pane.ticker, finTargetAsOf)) {
+        void loadFundamentalsForTicker(pane.ticker, finTargetAsOf)
+      }
     }
-  }, [pane.indicators, pane.ticker, loadFundamentalsForTicker])
+  }, [
+    pane.indicators,
+    pane.ticker,
+    finTargetAsOf,
+    isThisPaneReplaying,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
+    loadFundamentalsForTicker,
+  ])
 
   // 5a3. Multi-Symbol Causal Rebased Comparison Overlay (`COMPARE_OVERLAY`, Wave 4)
   useEffect(() => {
@@ -2284,7 +2432,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     scheduleSafeResize()
   }, [isMultiPane, gridLayout, dataReadyNonce, scheduleSafeResize])
 
-  // 6. Load & restore persistent SQLite drawings (filtering future-anchored drawings in Blind Replay — `BUG-042`).
+  // 6. Load & restore persistent SQLite drawings (filtering future-anchored drawings in Blind Replay — `BUG-042`,
+  // immediate Blind-Dojo reveal hydration — `P1-11`, and `[ADJ] <-> [RAW]` split-ratio rescaling — `P1-14`).
   // Depends on `replayResetNonce` (start/cut/rewind/stop) instead of per-step `cutoffTimestampMs` so
   // stepping forward at 20x NEVER flickers or tears down drawings on every bar.
   useEffect(() => {
@@ -2296,8 +2445,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       isThisPaneReplaying && replayBlindMode ? (repState?.cutoffTimestampMs ?? null) : null
     removeUserOverlaysProgrammatically(chart, { groupId: 'user_drawings' })
 
-    void api.getDrawings(pane.ticker).then((records) => {
+    const mountRecords = (records: SavedDrawingRecord[]) => {
       if (cancelled || !chartRef.current) return
+      removeUserOverlaysProgrammatically(chartRef.current, { groupId: 'user_drawings' })
+      const visibleCandleRecords: SavedDrawingRecord[] = []
       for (const rec of records) {
         if (!isDrawingVisibleOnInterval(rec.extendData, pane.interval)) {
           continue
@@ -2309,23 +2460,108 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           if (hasFuturePoint) continue
         }
         recreateOverlayFromRecord(rec)
+        if ((rec.paneId || 'candle_pane') === 'candle_pane') {
+          visibleCandleRecords.push(rec)
+        }
       }
+
+      // If any `candle_pane` drawing was created in the opposite adjustment plane (`ADJ` vs `RAW`),
+      // ensure both `1D` `splits` & `none` bars are cached and re-project `points` seamlessly!
+      const isBlindNow = Boolean(
+        (isThisPaneReplaying && repState?.blindDrill?.enabled && !repState.blindDrill.revealed) ||
+          pane.ticker.startsWith('MÃ ẨN'),
+      )
+      const { targetNorm, pairKey, adjBars, rawBars } = resolveDrawingAdjustmentPair()
+      const needsSplitPair =
+        !isBlindNow &&
+        isVietnamTicker(pane.ticker) &&
+        visibleCandleRecords.some((r) => extractRecordDrawnAdjustment(r) !== targetNorm) &&
+        (!adjBars || !rawBars)
+      if (needsSplitPair) {
+        const limit1D = Math.max(historyLimitRef.current, 1800)
+        const asOf1D = effectiveCausalAsOfRef.current
+        const pAdj = adjBars
+          ? Promise.resolve(adjBars)
+          : api
+              .getBars({
+                ticker: pane.ticker,
+                interval: '1D',
+                mode: 'init',
+                limit: limit1D,
+                adjustment: 'splits',
+                asOfDate: asOf1D,
+              })
+              .then((r) => r.bars as unknown as KLineData[])
+              .catch(() => null)
+        const pRaw = rawBars
+          ? Promise.resolve(rawBars)
+          : api
+              .getBars({
+                ticker: pane.ticker,
+                interval: '1D',
+                mode: 'init',
+                limit: limit1D,
+                adjustment: 'none',
+                asOfDate: asOf1D,
+              })
+              .then((r) => r.bars as unknown as KLineData[])
+              .catch(() => null)
+        void Promise.all([pAdj, pRaw]).then(([loadedAdj, loadedRaw]) => {
+          if (cancelled || !chartRef.current || !loadedAdj || !loadedRaw) return
+          if (loadedAdj.length === 0 || loadedRaw.length === 0) return
+          drawingSplitPairCacheRef.current = {
+            key: pairKey,
+            adjBars: loadedAdj,
+            rawBars: loadedRaw,
+          }
+          for (const rec of visibleCandleRecords) {
+            if (extractRecordDrawnAdjustment(rec) === targetNorm) continue
+            chartRef.current.overrideOverlay({
+              id: rec.id,
+              groupId: 'user_drawings',
+              points: rescaleDrawingPointsForAdjustment(rec, {
+                targetAdjustment: curAdj,
+                adjBars: loadedAdj,
+                rawBars: loadedRaw,
+              }),
+            })
+          }
+        })
+      }
+    }
+
+    if (
+      revealedBlindDrawings &&
+      revealedBlindDrawings.slotId === pane.slotId &&
+      revealedBlindDrawings.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
+      revealedBlindDrawings.records.length > 0
+    ) {
+      mountRecords(revealedBlindDrawings.records)
+    }
+
+    void api.getDrawings(pane.ticker).then((records) => {
+      mountRecords(records)
     })
     return () => {
       cancelled = true
     }
   }, [
+    pane.slotId,
     pane.ticker,
     pane.interval,
+    curAdj,
+    dataReadyNonce,
     isThisPaneReplaying,
     replayBlindMode,
     replayResetNonce,
+    revealedBlindDrawings?.nonce,
     chatHydrationNonce,
     recreateOverlayFromRecord,
     removeUserOverlaysProgrammatically,
+    resolveDrawingAdjustmentPair,
   ])
 
-  // 6b. Real-time Multi-Pane & Multi-Window Drawing Sync (`BUG-027` + `BUG-043` + Object Tree v2.2)
+  // 6b. Real-time Multi-Pane & Multi-Window Drawing Sync (`BUG-027` + `BUG-043` + Object Tree v2.2 + `ADJ <-> RAW`)
   useEffect(() => {
     return drawingSyncBus.subscribe(pane.slotId, (ev) => {
       const chart = chartRef.current
@@ -2340,9 +2576,14 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           return
         }
         if (existing) {
+          const { adjBars, rawBars } = resolveDrawingAdjustmentPair()
           chart.overrideOverlay({
             id: ev.record.id,
-            points: ev.record.points,
+            points: rescaleDrawingPointsForAdjustment(ev.record, {
+              targetAdjustment: paneRef.current.adjustment ?? 'splits',
+              adjBars,
+              rawBars,
+            }),
             styles: ev.record.styles ?? undefined,
             extendData: ev.record.extendData ?? undefined,
             lock: ev.record.lock || useWorkspaceStore.getState().drawingsLocked,
@@ -2361,7 +2602,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         setSelectedDrawing(null)
       }
     })
-  }, [pane.slotId, recreateOverlayFromRecord, removeUserOverlaysProgrammatically])
+  }, [pane.slotId, recreateOverlayFromRecord, removeUserOverlaysProgrammatically, resolveDrawingAdjustmentPair])
 
   // 7. Trigger interactive drawing tool when selected in Left Drawing Rail (active pane only)
   useEffect(() => {
@@ -3289,7 +3530,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const chart = chartRef.current
     if (!cur || !chart) return
     const [existing] = chart.getOverlays({ id: cur.id, groupId: 'user_drawings' })
-    const beforeRec = existing ? overlayToRecord(existing, paneRef.current.ticker) : null
+    const beforeRec = existing
+      ? overlayToRecord(existing, paneRef.current.ticker, Date.now(), paneRef.current.adjustment)
+      : null
     const next: SelectedDrawingState = { ...cur, ...patch }
     const styles = buildDrawingStylesPatch(next.color, next.size, next.lineStyle)
     chart.overrideOverlay({
@@ -3301,7 +3544,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     setSelectedDrawing(next)
     const [updated] = chart.getOverlays({ id: cur.id, groupId: 'user_drawings' })
     if (updated) {
-      const afterRec = overlayToRecord(updated, paneRef.current.ticker)
+      const afterRec = overlayToRecord(
+        updated,
+        paneRef.current.ticker,
+        Date.now(),
+        paneRef.current.adjustment,
+      )
       if (beforeRec) {
         undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'modified', before: beforeRec, after: afterRec }]
         redoStackRef.current = []
@@ -3321,7 +3569,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const chart = chartRef.current
     if (!cur || !chart) return
     const [existing] = chart.getOverlays({ id: cur.id, groupId: 'user_drawings' })
-    const beforeRec = existing ? overlayToRecord(existing, paneRef.current.ticker) : null
+    const beforeRec = existing
+      ? overlayToRecord(existing, paneRef.current.ticker, Date.now(), paneRef.current.adjustment)
+      : null
     chart.overrideOverlay({
       id: cur.id,
       groupId: 'user_drawings',
@@ -3330,7 +3580,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     setSelectedDrawing({ ...cur, text: nextText })
     const [updated] = chart.getOverlays({ id: cur.id, groupId: 'user_drawings' })
     if (updated) {
-      const afterRec = overlayToRecord(updated, paneRef.current.ticker)
+      const afterRec = overlayToRecord(
+        updated,
+        paneRef.current.ticker,
+        Date.now(),
+        paneRef.current.adjustment,
+      )
       if (beforeRec) {
         undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'modified', before: beforeRec, after: afterRec }]
         redoStackRef.current = []
@@ -3399,7 +3654,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     if (typeof created === 'string') {
       const [ov] = chart.getOverlays({ id: created, groupId: 'user_drawings' })
       if (ov) {
-        const rec = overlayToRecord(ov, paneRef.current.ticker)
+        const rec = overlayToRecord(
+          ov,
+          paneRef.current.ticker,
+          Date.now(),
+          paneRef.current.adjustment,
+        )
         undoStackRef.current = [...undoStackRef.current.slice(-29), { kind: 'created', record: rec }]
         redoStackRef.current = []
         void api.upsertDrawing(rec)
@@ -3655,9 +3915,19 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           !isSyntheticFormulaTicker(pane.ticker) &&
           rawShort !== 'VNINDEX' &&
           rawShort !== 'VN30'
-        const savedNote = canShowPlanNote
+        const rawSavedNote = canShowPlanNote
           ? resolveSymbolPlanNote(symbolPlanNotes, pane.ticker)
           : null
+        const replayQuickAsOf = replay?.active ? workspaceEffectiveCausalAsOf : null
+        const savedNoteYmd = rawSavedNote ? timestampMsToIctYmd(rawSavedNote.updatedAtMs) : null
+        const suppressFuturePlanNoteInReplay = Boolean(
+          replay?.active &&
+            replayQuickAsOf &&
+            rawSavedNote &&
+            savedNoteYmd &&
+            savedNoteYmd > replayQuickAsOf,
+        )
+        const savedNote = suppressFuturePlanNoteInReplay ? null : rawSavedNote
         const fmtNoteVnd = (v: number | null) =>
           v && v > 0 ? formatPlanPriceLabel(v, pane.ticker) : null
         const openEditor = (ev: React.MouseEvent) => {
@@ -3697,7 +3967,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
         const isCandleMaximized = pane.maximizedPaneId === 'candle_pane'
         const showZenRestoreHere =
-          proZenMode && (!isMultiPane || pane.slotId === activeSlotId)
+          proZenMode && (!isMultiPane || pane.slotId === effectiveActiveSlotId)
 
         return (
           <div
@@ -3732,7 +4002,22 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 </button>
               )}
 
-              {canShowPlanNote && (
+              {replay?.active && !isBlindUnrevealedNow && replayQuickAsOf && (
+                <span
+                  data-testid="chart-replay-pit-badge"
+                  className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded text-[11px] font-semibold shrink-0 tabular-nums"
+                  style={{
+                    backgroundColor: 'var(--tv-accent-soft)',
+                    color: 'var(--tv-accent-text)',
+                    border: '1px solid var(--tv-accent)',
+                  }}
+                  title={`Tường lửa nhân quả Bar Replay đang khóa tại mốc ${replayQuickAsOf} — tự động ẩn ghi chú/kế hoạch tương lai`}
+                >
+                  <span>⏪ Replay PIT: {replayQuickAsOf}</span>
+                </span>
+              )}
+
+              {canShowPlanNote && !suppressFuturePlanNoteInReplay && (
                 <div
                   ref={planPopoverWrapRef}
                   data-testid="chart-sticky-plan-note"

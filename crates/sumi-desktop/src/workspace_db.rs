@@ -34,6 +34,195 @@ fn default_alert_frequency() -> String {
     "once".to_owned()
 }
 
+#[inline]
+pub(crate) fn is_ephemeral_blind_ticker(ticker: &str) -> bool {
+    let upper = ticker.trim().to_ascii_uppercase();
+    upper.starts_with("MÃ ẨN #") || upper.starts_with("MA AN #")
+}
+
+/// Exact `1:1` inverse of Blind Drill price normalization (`masked_price = real_price * price_scale`),
+/// guarded so non-finite or non-positive `price_scale` never produces `NaN`/`Infinity` (`[P1-11]`).
+#[inline]
+#[must_use]
+pub(crate) fn inverse_blind_price(masked_price: f64, price_scale: f64) -> f64 {
+    if masked_price.is_finite() && price_scale.is_finite() && price_scale > 1e-12 {
+        masked_price / price_scale
+    } else {
+        masked_price
+    }
+}
+
+/// Exact `1:1` inverse of Blind Drill epoch shift (`masked_ts_ms = real_ts_ms.saturating_sub(time_shift_ms)`
+/// in `scale_and_shift_ohlcv_bars`, so `real_ts_ms = masked_ts_ms.saturating_add(time_shift_ms)`).
+#[inline]
+#[must_use]
+pub(crate) fn inverse_blind_timestamp_ms(masked_ts_ms: i64, time_shift_ms: i64) -> i64 {
+    masked_ts_ms.saturating_add(time_shift_ms)
+}
+
+/// Transforms a `SavedDrawingRecord` drawn on `MÃ ẨN #XXXX` into the unmasked coordinate system of
+/// `real_ticker`, rescaling price-pane coordinates (`value`/`price`), shifting timestamps across all
+/// panes, preserving raw-string `extendData` on `simpleAnnotation` / `simpleTag`, and stamping
+/// `drawnAdjustment` (`"splits"`) on object `extendData` (`[P1-11]`).
+#[must_use]
+pub(crate) fn inverse_map_blind_drawing_record(
+    src: &SavedDrawingRecord,
+    real_ticker: &str,
+    price_scale: f64,
+    volume_scale: f64,
+    time_shift_ms: i64,
+    drawn_adjustment: &str,
+) -> SavedDrawingRecord {
+    let pane_trimmed = src.pane_id.trim();
+    let is_price_pane =
+        pane_trimmed.is_empty() || pane_trimmed == "candle_pane" || pane_trimmed == "main";
+    let is_volume_pane = !is_price_pane && pane_trimmed.to_ascii_lowercase().contains("vol");
+    let effective_y_scale = if is_price_pane {
+        price_scale
+    } else if is_volume_pane {
+        volume_scale
+    } else {
+        1.0
+    };
+
+    let points = match &src.points {
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|pt_val| {
+                    let Some(obj) = pt_val.as_object() else {
+                        return pt_val.clone();
+                    };
+                    let mut next_pt = obj.clone();
+                    if let Some(ts_val) = obj.get("timestamp") {
+                        if let Some(ts_i64) = ts_val.as_i64() {
+                            next_pt.insert(
+                                "timestamp".to_owned(),
+                                Value::from(inverse_blind_timestamp_ms(ts_i64, time_shift_ms)),
+                            );
+                        } else if let Some(ts_f64) = ts_val.as_f64()
+                            && ts_f64.is_finite()
+                        {
+                            let shifted = ts_f64 + (time_shift_ms as f64);
+                            if let Some(num) = serde_json::Number::from_f64(shifted) {
+                                next_pt.insert("timestamp".to_owned(), Value::Number(num));
+                            }
+                        }
+                    }
+                    if effective_y_scale.is_finite()
+                        && effective_y_scale > 1e-12
+                        && (effective_y_scale - 1.0).abs() > 1e-15
+                    {
+                        for price_key in ["value", "price"] {
+                            if let Some(v) = obj.get(price_key).and_then(Value::as_f64)
+                                && v.is_finite()
+                            {
+                                let unscaled = inverse_blind_price(v, effective_y_scale);
+                                if let Some(num) = serde_json::Number::from_f64(unscaled) {
+                                    next_pt.insert(price_key.to_owned(), Value::Number(num));
+                                }
+                            }
+                        }
+                    }
+                    Value::Object(next_pt)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+
+    let styles = src.styles.as_ref().map(|st| {
+        let Some(obj) = st.as_object() else {
+            return st.clone();
+        };
+        let mut next_st = obj.clone();
+        if is_price_pane && price_scale.is_finite() && price_scale > 1e-12 {
+            for k in [
+                "price",
+                "stopPrice",
+                "targetPrice",
+                "entryPrice",
+                "triggerPrice",
+            ] {
+                if let Some(v) = obj.get(k).and_then(Value::as_f64)
+                    && v.is_finite()
+                    && let Some(num) =
+                        serde_json::Number::from_f64(inverse_blind_price(v, price_scale))
+                {
+                    next_st.insert(k.to_owned(), Value::Number(num));
+                }
+            }
+        }
+        Value::Object(next_st)
+    });
+
+    let is_raw_text_overlay = matches!(src.name.as_str(), "simpleAnnotation" | "simpleTag")
+        || matches!(src.extend_data, Some(Value::String(_)));
+    let extend_data = if is_raw_text_overlay {
+        src.extend_data.clone()
+    } else {
+        let mut ext_map = match &src.extend_data {
+            Some(Value::Object(m)) => m.clone(),
+            _ => serde_json::Map::new(),
+        };
+        if is_price_pane && price_scale.is_finite() && price_scale > 1e-12 {
+            for k in [
+                "price",
+                "stopPrice",
+                "targetPrice",
+                "entryPrice",
+                "triggerPrice",
+                "lowPrice",
+                "highPrice",
+                "stopLoss",
+                "takeProfit",
+            ] {
+                if let Some(v) = ext_map.get(k).and_then(Value::as_f64)
+                    && v.is_finite()
+                    && let Some(num) =
+                        serde_json::Number::from_f64(inverse_blind_price(v, price_scale))
+                {
+                    ext_map.insert(k.to_owned(), Value::Number(num));
+                }
+            }
+        }
+        for ts_k in ["timestamp", "timestampMs", "startTimestamp", "endTimestamp"] {
+            if let Some(ts_i64) = ext_map.get(ts_k).and_then(Value::as_i64) {
+                ext_map.insert(
+                    ts_k.to_owned(),
+                    Value::from(inverse_blind_timestamp_ms(ts_i64, time_shift_ms)),
+                );
+            } else if let Some(ts_f64) = ext_map.get(ts_k).and_then(Value::as_f64)
+                && ts_f64.is_finite()
+                && let Some(num) = serde_json::Number::from_f64(ts_f64 + (time_shift_ms as f64))
+            {
+                ext_map.insert(ts_k.to_owned(), Value::Number(num));
+            }
+        }
+        if !drawn_adjustment.trim().is_empty() {
+            ext_map.insert(
+                "drawnAdjustment".to_owned(),
+                Value::String(drawn_adjustment.trim().to_owned()),
+            );
+        }
+        Some(Value::Object(ext_map))
+    };
+
+    SavedDrawingRecord {
+        id: src.id.clone(),
+        ticker: real_ticker.trim().to_ascii_uppercase(),
+        name: src.name.clone(),
+        pane_id: src.pane_id.clone(),
+        group_id: src.group_id.clone(),
+        points,
+        styles,
+        extend_data,
+        lock: src.lock,
+        visible: src.visible,
+        mode: src.mode.clone(),
+        updated_at_ms: src.updated_at_ms,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedDrawingRecord {
@@ -758,14 +947,16 @@ impl WorkspaceStore {
             "DELETE FROM drawings WHERE ticker = ?1 AND id = ?2",
             params![&normalized, id],
         )?;
-        let _ = conn.execute(
-            r#"
-            INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
-            VALUES ('drawing', ?1, ?2)
-            ON CONFLICT(entity_kind, entity_key) DO UPDATE SET deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
-            "#,
-            params![format!("{normalized}::{id}"), now_ms],
-        );
+        if !is_ephemeral_blind_ticker(&normalized) {
+            let _ = conn.execute(
+                r#"
+                INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                VALUES ('drawing', ?1, ?2)
+                ON CONFLICT(entity_kind, entity_key) DO UPDATE SET deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
+                "#,
+                params![format!("{normalized}::{id}"), now_ms],
+            );
+        }
         Ok(())
     }
 
@@ -786,17 +977,231 @@ impl WorkspaceStore {
             "DELETE FROM drawings WHERE ticker = ?1",
             params![&normalized],
         )?;
-        for id in ids {
-            let _ = conn.execute(
-                r#"
-                INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
-                VALUES ('drawing', ?1, ?2)
-                ON CONFLICT(entity_kind, entity_key) DO UPDATE SET deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
-                "#,
-                params![format!("{normalized}::{id}"), now_ms],
-            );
+        if !is_ephemeral_blind_ticker(&normalized) {
+            for id in ids {
+                let _ = conn.execute(
+                    r#"
+                    INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_at_ms)
+                    VALUES ('drawing', ?1, ?2)
+                    ON CONFLICT(entity_kind, entity_key) DO UPDATE SET deleted_at_ms = MAX(deleted_at_ms, excluded.deleted_at_ms)
+                    "#,
+                    params![format!("{normalized}::{id}"), now_ms],
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Directly deletes any ephemeral `MÃ ẨN #XXXX` drawing rows without creating `sync_tombstones` (`[P1-11]`).
+    pub fn purge_ephemeral_blind_drawings(&self) -> DesktopResult<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let deleted = conn.execute(
+            "DELETE FROM drawings WHERE ticker LIKE 'MÃ ẨN #%' OR ticker LIKE 'MA AN #%'",
+            [],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_kind = 'drawing' AND (entity_key LIKE 'MÃ ẨN #%::%' OR entity_key LIKE 'MA AN #%::%')",
+            [],
+        );
+        Ok(deleted)
+    }
+
+    /// Atomically inverse-maps all `SavedDrawingRecord`s drawn during a Blind Dojo session (`blind_ticker`,
+    /// e.g. `"MÃ ẨN #9304"`) onto `real_ticker` (e.g. `"HOSE:FPT"`), assigning collision-free IDs so
+    /// pre-existing drawings on `real_ticker` are never overwritten, stamping `drawnAdjustment`, and
+    /// deleting all `MÃ ẨN #XXXX` rows directly without creating garbage `sync_tombstones` (`[P1-11]`).
+    pub fn migrate_blind_drill_drawings_on_reveal(
+        &self,
+        blind_ticker: &str,
+        real_ticker: &str,
+        price_scale: f64,
+        volume_scale: f64,
+        time_shift_ms: i64,
+        drawn_adjustment: &str,
+    ) -> DesktopResult<Vec<SavedDrawingRecord>> {
+        let blind_norm = blind_ticker.trim().to_ascii_uppercase();
+        let real_norm = real_ticker.trim().to_ascii_uppercase();
+        if blind_norm.is_empty() || real_norm.is_empty() || blind_norm == real_norm {
+            return Ok(Vec::new());
+        }
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let tx = conn.transaction()?;
+
+        let blind_records: Vec<SavedDrawingRecord> = {
+            let mut stmt = tx.prepare(
+                r#"
+                SELECT id, ticker, name, pane_id, group_id, points_json, styles_json,
+                       extend_data_json, locked, visible, mode, updated_at_ms
+                FROM drawings
+                WHERE ticker = ?1
+                ORDER BY updated_at_ms ASC, id ASC
+                "#,
+            )?;
+            let iter = stmt.query_map(params![&blind_norm], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)? != 0,
+                    row.get::<_, i64>(9)? != 0,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, i64>(11)?,
+                ))
+            })?;
+            let mut rows = Vec::new();
+            for item in iter {
+                let (
+                    id,
+                    ticker_val,
+                    name,
+                    pane_id,
+                    group_id,
+                    points_raw,
+                    styles_raw,
+                    extend_raw,
+                    lock,
+                    visible,
+                    mode,
+                    updated_at_ms,
+                ) = item?;
+                rows.push(SavedDrawingRecord {
+                    id,
+                    ticker: ticker_val,
+                    name,
+                    pane_id,
+                    group_id,
+                    points: serde_json::from_str(&points_raw)?,
+                    styles: styles_raw
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()?,
+                    extend_data: extend_raw
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()?,
+                    lock,
+                    visible,
+                    mode,
+                    updated_at_ms,
+                });
+            }
+            rows
+        };
+
+        let mut existing_ids: std::collections::HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM drawings WHERE ticker = ?1")?;
+            let rows = stmt.query_map(params![&real_norm], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let alias_digits: String = blind_norm.chars().filter(char::is_ascii_digit).collect();
+        let alias_tag = if alias_digits.is_empty() {
+            "blind"
+        } else {
+            alias_digits.as_str()
+        };
+
+        let mut migrated = Vec::with_capacity(blind_records.len());
+        for (idx, src) in blind_records.iter().enumerate() {
+            let mut transformed = inverse_map_blind_drawing_record(
+                src,
+                &real_norm,
+                price_scale,
+                volume_scale,
+                time_shift_ms,
+                drawn_adjustment,
+            );
+
+            // Guarantee collision-free `id` so sequential KLineChart IDs (`overlay_1`, `overlay_2`, ...)
+            // drawn during Blind Dojo never overwrite pre-existing drawings on `real_ticker`.
+            let base_id = if existing_ids.contains(&src.id) || src.id.starts_with("overlay_") {
+                format!("dojo_{alias_tag}_{idx}_{}", src.id)
+            } else {
+                src.id.clone()
+            };
+            let mut candidate_id = base_id.clone();
+            let mut suffix = 1_usize;
+            while existing_ids.contains(&candidate_id) {
+                candidate_id = format!("{base_id}_{suffix}");
+                suffix += 1;
+            }
+            existing_ids.insert(candidate_id.clone());
+            transformed.id = candidate_id;
+            let tomb_key = format!("{real_norm}::{}", transformed.id);
+            transformed.updated_at_ms = Self::next_causal_ts_locked(&tx, "drawing", &tomb_key);
+
+            let points_json = serde_json::to_string(&transformed.points)?;
+            let styles_json = transformed
+                .styles
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let extend_json = transformed
+                .extend_data
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            tx.execute(
+                r#"
+                INSERT INTO drawings (
+                    id, ticker, name, pane_id, group_id, points_json, styles_json,
+                    extend_data_json, locked, visible, mode, updated_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(ticker, id) DO UPDATE SET
+                    name = excluded.name,
+                    pane_id = excluded.pane_id,
+                    group_id = excluded.group_id,
+                    points_json = excluded.points_json,
+                    styles_json = excluded.styles_json,
+                    extend_data_json = excluded.extend_data_json,
+                    locked = excluded.locked,
+                    visible = excluded.visible,
+                    mode = excluded.mode,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![
+                    transformed.id,
+                    transformed.ticker,
+                    transformed.name,
+                    transformed.pane_id,
+                    transformed.group_id,
+                    points_json,
+                    styles_json,
+                    extend_json,
+                    i64::from(transformed.lock),
+                    i64::from(transformed.visible),
+                    transformed.mode,
+                    transformed.updated_at_ms,
+                ],
+            )?;
+            migrated.push(transformed);
+        }
+
+        // Purge `blind_norm` and any lingering `MÃ ẨN #%` orphan rows directly WITHOUT writing `sync_tombstones`.
+        tx.execute(
+            "DELETE FROM drawings WHERE ticker = ?1 OR ticker LIKE 'MÃ ẨN #%' OR ticker LIKE 'MA AN #%'",
+            params![&blind_norm],
+        )?;
+        let blind_tomb_pattern = format!("{blind_norm}::%");
+        let _ = tx.execute(
+            "DELETE FROM sync_tombstones WHERE entity_kind = 'drawing' AND (entity_key LIKE ?1 OR entity_key LIKE 'MÃ ẨN #%::%' OR entity_key LIKE 'MA AN #%::%')",
+            params![blind_tomb_pattern],
+        );
+
+        tx.commit()?;
+        Ok(migrated)
     }
 
     // ─── Indicators per Pane Slot ────────────────────────────────────────────
@@ -2908,5 +3313,205 @@ mod tests {
                 .iter()
                 .any(|t| t.entity_kind == "symbol_flag" && t.entity_key == "HOSE:FPT")
         );
+    }
+
+    #[test]
+    fn blind_drill_reveal_migrates_drawings_1_to_1_preserves_existing_ids_and_writes_zero_tombstones()
+     {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+
+        // 1. Pre-existing drawing `overlay_1` on `HOSE:FPT` MUST never be overwritten!
+        store
+            .upsert_drawing(SavedDrawingRecord {
+                id: "overlay_1".to_owned(),
+                ticker: "HOSE:FPT".to_owned(),
+                name: "horizontalStraightLine".to_owned(),
+                pane_id: "candle_pane".to_owned(),
+                group_id: "user_drawings".to_owned(),
+                points: json!([{ "timestamp": 1_700_000_000_000_i64, "dataIndex": 10, "value": 95_000.0 }]),
+                styles: None,
+                extend_data: None,
+                lock: false,
+                visible: true,
+                mode: "weak_magnet".to_owned(),
+                updated_at_ms: 100,
+            })
+            .unwrap();
+
+        // 2. Forward Blind Drill mapping: `real_cut_close = 50,808.0` -> `price_scale = 100.0 / 50_808.0`,
+        //    `real_ts = 1_686_096_000_000` (`2023-06-07`), `time_shift_ms = 738_892_800_000`
+        let real_cut_close = 50_808.0_f64;
+        let price_scale = 100.0 / real_cut_close;
+        let time_shift_ms = 738_892_800_000_i64;
+        let real_ts_a = 1_685_491_200_000_i64;
+        let real_ts_b = 1_686_096_000_000_i64;
+        let masked_ts_a = real_ts_a - time_shift_ms;
+        let masked_ts_b = real_ts_b - time_shift_ms;
+
+        // Drawing A: Horizontal Ray at `98.17` (`98.17 / price_scale = 49,878.2136`) with colliding `id = "overlay_1"`
+        store
+            .upsert_drawing(SavedDrawingRecord {
+                id: "overlay_1".to_owned(),
+                ticker: "MÃ ẨN #9304".to_owned(),
+                name: "horizontalRayLine".to_owned(),
+                pane_id: "candle_pane".to_owned(),
+                group_id: "user_drawings".to_owned(),
+                points: json!([{ "timestamp": masked_ts_a, "dataIndex": 80, "value": 98.17 }]),
+                styles: Some(json!({ "line": { "color": "#2962FF", "size": 2 } })),
+                extend_data: Some(json!({ "visibleTimeframes": "all" })),
+                lock: false,
+                visible: true,
+                mode: "weak_magnet".to_owned(),
+                updated_at_ms: 200,
+            })
+            .unwrap();
+
+        // Drawing B: Long Position R:R Box (`Entry 100.00`, `TP 115.00`, `SL 94.00`) + `simpleAnnotation` + `pane_rsi`
+        store
+            .upsert_drawing(SavedDrawingRecord {
+                id: "overlay_2".to_owned(),
+                ticker: "MÃ ẨN #9304".to_owned(),
+                name: "longPosition".to_owned(),
+                pane_id: "candle_pane".to_owned(),
+                group_id: "user_drawings".to_owned(),
+                points: json!([
+                    { "timestamp": masked_ts_b, "dataIndex": 85, "value": 100.00 },
+                    { "timestamp": masked_ts_b + 5 * 86_400_000, "dataIndex": 90, "value": 115.00 },
+                    { "timestamp": masked_ts_b + 5 * 86_400_000, "dataIndex": 90, "value": 94.00 }
+                ]),
+                styles: None,
+                extend_data: Some(
+                    json!({ "entryPrice": 100.0, "stopPrice": 94.0, "targetPrice": 115.0 }),
+                ),
+                lock: false,
+                visible: true,
+                mode: "normal".to_owned(),
+                updated_at_ms: 210,
+            })
+            .unwrap();
+        store
+            .upsert_drawing(SavedDrawingRecord {
+                id: "note_1".to_owned(),
+                ticker: "MÃ ẨN #9304".to_owned(),
+                name: "simpleAnnotation".to_owned(),
+                pane_id: "candle_pane".to_owned(),
+                group_id: "user_drawings".to_owned(),
+                points: json!([{ "timestamp": masked_ts_b, "dataIndex": 85, "value": 101.0 }]),
+                styles: None,
+                extend_data: Some(Value::String("Pocket Pivot chuẩn QMV".to_owned())),
+                lock: false,
+                visible: true,
+                mode: "normal".to_owned(),
+                updated_at_ms: 215,
+            })
+            .unwrap();
+        store
+            .upsert_drawing(SavedDrawingRecord {
+                id: "rsi_line".to_owned(),
+                ticker: "MÃ ẨN #9304".to_owned(),
+                name: "horizontalStraightLine".to_owned(),
+                pane_id: "pane_rsi".to_owned(),
+                group_id: "user_drawings".to_owned(),
+                points: json!([{ "timestamp": masked_ts_b, "dataIndex": 85, "value": 70.0 }]),
+                styles: None,
+                extend_data: None,
+                lock: false,
+                visible: true,
+                mode: "normal".to_owned(),
+                updated_at_ms: 220,
+            })
+            .unwrap();
+
+        // Guard test for invalid `price_scale` (`0.0`, `-2.0`, `NaN`, `INFINITY`)
+        for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            assert!((inverse_blind_price(100.0, bad) - 100.0).abs() < 1e-12);
+        }
+
+        let migrated = store
+            .migrate_blind_drill_drawings_on_reveal(
+                "MÃ ẨN #9304",
+                "HOSE:FPT",
+                price_scale,
+                1.0,
+                time_shift_ms,
+                "splits",
+            )
+            .unwrap();
+        assert_eq!(migrated.len(), 4);
+
+        // Orphan `MÃ ẨN #9304` rows MUST be completely deleted with `0` tombstones!
+        assert!(store.list_drawings("MÃ ẨN #9304").unwrap().is_empty());
+        assert!(
+            !store
+                .list_tombstones()
+                .unwrap()
+                .iter()
+                .any(|t| t.entity_key.contains("MÃ ẨN")),
+            "Blind Drill drawing cleanup must NEVER write ephemeral tombstones"
+        );
+
+        let fpt_drawings = store.list_drawings("HOSE:FPT").unwrap();
+        assert_eq!(
+            fpt_drawings.len(),
+            5,
+            "1 pre-existing + 4 migrated Blind Dojo drawings"
+        );
+
+        // Pre-existing `overlay_1` on `HOSE:FPT` stays intact at `95,000`
+        let orig = fpt_drawings.iter().find(|d| d.id == "overlay_1").unwrap();
+        assert!((orig.points[0]["value"].as_f64().unwrap() - 95_000.0).abs() < 1e-6);
+
+        // Migrated ray line got non-colliding ID `dojo_9304_0_overlay_1`, exact timestamp & VND price, and `drawnAdjustment = "splits"`
+        let ray = fpt_drawings
+            .iter()
+            .find(|d| d.name == "horizontalRayLine")
+            .unwrap();
+        assert_ne!(ray.id, "overlay_1");
+        assert_eq!(ray.points[0]["timestamp"].as_i64(), Some(real_ts_a));
+        assert!((ray.points[0]["value"].as_f64().unwrap() - (98.17 / price_scale)).abs() < 1e-6);
+        assert_eq!(
+            ray.extend_data.as_ref().unwrap()["drawnAdjustment"].as_str(),
+            Some("splits")
+        );
+        assert_eq!(
+            ray.extend_data.as_ref().unwrap()["visibleTimeframes"].as_str(),
+            Some("all")
+        );
+
+        // Migrated R:R box rescaled all 3 points + extendData price fields
+        let rr = fpt_drawings
+            .iter()
+            .find(|d| d.name == "longPosition")
+            .unwrap();
+        assert_eq!(rr.points[0]["timestamp"].as_i64(), Some(real_ts_b));
+        assert!((rr.points[0]["value"].as_f64().unwrap() - real_cut_close).abs() < 1e-6);
+        assert!((rr.points[1]["value"].as_f64().unwrap() - (115.0 / price_scale)).abs() < 1e-6);
+        assert!((rr.points[2]["value"].as_f64().unwrap() - (94.0 / price_scale)).abs() < 1e-6);
+        assert!(
+            (rr.extend_data.as_ref().unwrap()["stopPrice"]
+                .as_f64()
+                .unwrap()
+                - (94.0 / price_scale))
+                .abs()
+                < 1e-6
+        );
+
+        // `simpleAnnotation` kept raw string `extendData` (no `[object Object]` regression!)
+        let note = fpt_drawings
+            .iter()
+            .find(|d| d.name == "simpleAnnotation")
+            .unwrap();
+        assert_eq!(
+            note.extend_data.as_ref().and_then(Value::as_str),
+            Some("Pocket Pivot chuẩn QMV")
+        );
+
+        // `pane_rsi` shifted timestamp to `real_ts_b` while keeping oscillator `value == 70.0` untouched
+        let rsi = fpt_drawings
+            .iter()
+            .find(|d| d.pane_id == "pane_rsi")
+            .unwrap();
+        assert_eq!(rsi.points[0]["timestamp"].as_i64(), Some(real_ts_b));
+        assert!((rsi.points[0]["value"].as_f64().unwrap() - 70.0).abs() < 1e-9);
     }
 }

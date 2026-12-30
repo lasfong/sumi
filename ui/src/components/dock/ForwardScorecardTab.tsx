@@ -9,7 +9,7 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import * as api from '../../api/tauri'
-import { useWorkspaceStore } from '../../store/workspaceStore'
+import { resolveEffectiveActiveSlotId, useWorkspaceStore } from '../../store/workspaceStore'
 import type { ForwardScorecardDashboardDto, ForwardShadowEntryDto } from '../../types/market'
 
 function fmtPrice(v: number | null | undefined): string {
@@ -33,12 +33,15 @@ function pctColor(v: number | null | undefined): string {
 }
 
 export const ForwardScorecardTab: React.FC = () => {
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
+  const replay = useWorkspaceStore((s) => s.replay)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
-  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const effectiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
+  const activePane = panes.find((p) => p.slotId === effectiveSlotId) ?? panes[0]
   const activeTicker = activePane?.ticker ?? 'HOSE:FPT'
 
   const [sealMode, setSealMode] = useState<'live_eod' | 'replay_60d_audit'>('live_eod')

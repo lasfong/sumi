@@ -491,13 +491,43 @@ impl TradingSession {
     #[inline]
     #[must_use]
     pub const fn effective_settlement_venue(&self) -> crate::journal::ExchangeVenue {
-        if self.config.enforce_vn_t2_lot_lock
-            && matches!(self.config.venue, crate::journal::ExchangeVenue::UsEquities)
-        {
-            crate::journal::ExchangeVenue::Hose
-        } else {
-            self.config.venue
-        }
+        self.config.effective_settlement_venue()
+    }
+
+    /// Validates whether `requested_qty` satisfies the effective board-lot rule (`100` shares on
+    /// `HOSE / HNX / UPCOM`, including Blind Drill on VN equities) while ALWAYS permitting a closing
+    /// or odd-lot-cleaning `SELL` (`qty == open_position.quantity`, `qty == available_sellable`, or
+    /// `qty == odd_remainder` / leaving a clean multiple of `board_lot`) so an odd-lot position
+    /// (`250 CP` or stock-dividend odd shares) can never be trapped (`[P1-12]`).
+    #[must_use]
+    pub fn is_valid_order_board_lot_at(
+        &self,
+        side: OrderSide,
+        requested_qty: f64,
+        candle_timestamp: i64,
+    ) -> bool {
+        let board_lot = self.config.effective_board_lot();
+        let pending_sell_qty: f64 = self
+            .orders
+            .iter()
+            .filter(|o| {
+                o.status == OrderStatus::Pending
+                    && o.side == OrderSide::Sell
+                    && o.quantity.is_finite()
+                    && o.quantity > 0.0
+            })
+            .map(|o| o.quantity)
+            .sum();
+        let available_sellable = self
+            .available_settled_long_qty_at(candle_timestamp)
+            .map(|settled| (settled - pending_sell_qty).max(0.0));
+        is_valid_vn_board_lot_order_qty(
+            side,
+            requested_qty,
+            board_lot,
+            self.open_position.as_ref(),
+            available_sellable,
+        )
     }
 
     #[inline]
@@ -600,8 +630,10 @@ impl TradingSession {
         self.sanitize_and_rebuild(base_candles, cursor_base_index);
     }
 
-    /// Rescales all recorded order/bracket prices by `inv_scale` and deterministically rebuilds
-    /// the session against unmasked `base_candles` upon Blind Drill reveal.
+    /// Rescales all recorded order/bracket prices by `inv_scale`, snaps working/bracket prices to
+    /// statutory Vietnam exchange ticks (`10 / 50 / 100 VND` on `HOSE`, `100 VND` on `HNX / UPCOM`,
+    /// `0.1` pt on `VN30F1!`) when revealing onto a VN venue (`[P1-12]`), and deterministically
+    /// rebuilds the session against unmasked `base_candles` upon Blind Drill reveal.
     /// Non-finite or non-positive `inv_scale` values fall back to `1.0` so recorded commands can
     /// never be poisoned with `0.0`, negative, `NaN`, or `Infinity` prices.
     pub fn rescale_for_blind_reveal(
@@ -616,35 +648,68 @@ impl TradingSession {
         } else {
             1.0
         };
+        let venue = config.venue;
         let start_idx = self.session_start_base_index.min(cursor_base_index);
         let rescaled_commands: Vec<RecordedCommand> = self
             .commands
             .iter()
             .cloned()
             .map(|mut cmd| {
+                let bar_close = base_candles.get(cmd.base_index).map_or(0.0, |c| c.close);
                 match &mut cmd.kind {
                     RecordedCommandKind::SubmitOrder(req) => {
                         req.kind = match req.kind {
                             OrderKind::Market => OrderKind::Market,
                             OrderKind::Limit { limit_price } => OrderKind::Limit {
-                                limit_price: limit_price * scale,
+                                limit_price: snap_revealed_venue_price(limit_price * scale, venue),
                             },
                             OrderKind::Stop { stop_price } => OrderKind::Stop {
-                                stop_price: stop_price * scale,
+                                stop_price: snap_revealed_venue_price(stop_price * scale, venue),
                             },
                         };
-                        req.stop_loss = req.stop_loss.map(|v| v * scale);
-                        req.take_profit = req.take_profit.map(|v| v * scale);
+                        let ref_px = match req.kind {
+                            OrderKind::Market => {
+                                apply_slippage(bar_close, req.side, config.slippage_bps)
+                            }
+                            OrderKind::Limit { limit_price } => limit_price,
+                            OrderKind::Stop { stop_price } => stop_price,
+                        };
+                        let (snapped_sl, snapped_tp) = snap_revealed_bracket_pair(
+                            req.side.to_position_side(),
+                            ref_px,
+                            req.stop_loss.map(|v| v * scale),
+                            req.take_profit.map(|v| v * scale),
+                            venue,
+                        );
+                        req.stop_loss = snapped_sl;
+                        req.take_profit = snapped_tp;
                     }
                     RecordedCommandKind::ModifyOrderPrice { new_price, .. } => {
-                        *new_price *= scale;
+                        *new_price = snap_revealed_venue_price(*new_price * scale, venue);
                     }
                     RecordedCommandKind::UpdateBrackets {
                         stop_loss,
                         take_profit,
                     } => {
-                        *stop_loss = stop_loss.map(|v| v * scale);
-                        *take_profit = take_profit.map(|v| v * scale);
+                        let raw_sl = stop_loss.map(|v| v * scale);
+                        let raw_tp = take_profit.map(|v| v * scale);
+                        let inferred_side = if !config.effective_allow_short()
+                            || raw_sl.is_some_and(|s| bar_close > 0.0 && s < bar_close)
+                            || raw_tp.is_some_and(|t| bar_close > 0.0 && t > bar_close)
+                        {
+                            PositionSide::Long
+                        } else {
+                            PositionSide::Short
+                        };
+                        let (snapped_sl, snapped_tp) = snap_revealed_bracket_pair(
+                            inferred_side,
+                            bar_close,
+                            raw_sl,
+                            raw_tp,
+                            venue,
+                        );
+                        *stop_loss = snapped_sl;
+                        *take_profit = snapped_tp;
                     }
                     RecordedCommandKind::CancelOrder { .. }
                     | RecordedCommandKind::FlattenPosition => {}
@@ -2297,4 +2362,180 @@ fn evaluate_pending_trigger_on_segment(
         }
         _ => None,
     }
+}
+
+/// Validates whether `requested_qty` satisfies the exchange board-lot requirement (`100` shares on
+/// Vietnam stock exchanges `HOSE / HNX / UPCOM`), while explicitly permitting closing or odd-lot
+/// reducing `SELL` orders (`qty == open_position.quantity`, `qty == available_sellable_qty`, or
+/// `qty == odd_remainder` / leaving a clean multiple of `board_lot`) so odd-lot positions (`250 CP`
+/// or stock-dividend odd shares) can always be liquidated cleanly (`[P1-12]`).
+#[must_use]
+pub fn is_valid_vn_board_lot_order_qty(
+    side: OrderSide,
+    requested_qty: f64,
+    board_lot: f64,
+    open_position: Option<&Position>,
+    available_sellable_qty: Option<f64>,
+) -> bool {
+    if !requested_qty.is_finite() || requested_qty <= 0.0 {
+        return false;
+    }
+    if !board_lot.is_finite() || board_lot <= 1.0 + 1e-6 {
+        return true;
+    }
+    let lot_rounded = board_lot.round();
+    if (board_lot - lot_rounded).abs() > 1e-6 || (lot_rounded as i64) <= 1 {
+        return true;
+    }
+    let lot_i64 = lot_rounded as i64;
+
+    let qty_rounded = requested_qty.round();
+    if (requested_qty - qty_rounded).abs() > 1e-6 || (qty_rounded as i64) <= 0 {
+        return false;
+    }
+    let qty_i64 = qty_rounded as i64;
+    if qty_i64 % lot_i64 == 0 {
+        return true;
+    }
+
+    if side == OrderSide::Sell {
+        if let Some(pos) = open_position
+            && pos.side == PositionSide::Long
+            && pos.quantity.is_finite()
+            && pos.quantity > 0.0
+        {
+            let open_rounded = pos.quantity.round();
+            if (pos.quantity - open_rounded).abs() <= 1e-6 {
+                let open_i64 = open_rounded as i64;
+                if qty_i64 <= open_i64 {
+                    let odd_rem = open_i64 % lot_i64;
+                    if qty_i64 == open_i64
+                        || (odd_rem > 0
+                            && (qty_i64 == odd_rem || (open_i64 - qty_i64) % lot_i64 == 0))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(sellable) = available_sellable_qty
+            && sellable.is_finite()
+            && sellable > 0.0
+        {
+            let sell_rounded = sellable.round();
+            if (sellable - sell_rounded).abs() <= 1e-6 {
+                let sell_i64 = sell_rounded as i64;
+                if qty_i64 <= sell_i64 {
+                    let avail_odd = sell_i64 % lot_i64;
+                    if qty_i64 == sell_i64
+                        || (avail_odd > 0
+                            && (qty_i64 == avail_odd || (sell_i64 - qty_i64) % lot_i64 == 0))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn snap_revealed_venue_price(price: f64, venue: crate::journal::ExchangeVenue) -> f64 {
+    if !price.is_finite() || price <= 0.0 {
+        return price;
+    }
+    if venue.is_vn_cash_equity() {
+        crate::journal::snap_to_nearest_tick(
+            price,
+            venue,
+            crate::journal::ResolvedVnPriceUnit::RawVnd,
+        )
+    } else if venue == crate::journal::ExchangeVenue::Vn30Futures {
+        crate::journal::snap_to_nearest_tick(
+            price,
+            venue,
+            crate::journal::ResolvedVnPriceUnit::ThousandVnd,
+        )
+    } else {
+        price
+    }
+}
+
+fn snap_revealed_bracket_pair(
+    side: PositionSide,
+    ref_price: f64,
+    raw_sl: Option<f64>,
+    raw_tp: Option<f64>,
+    venue: crate::journal::ExchangeVenue,
+) -> (Option<f64>, Option<f64>) {
+    if !venue.is_vn_cash_equity() && venue != crate::journal::ExchangeVenue::Vn30Futures {
+        return (raw_sl, raw_tp);
+    }
+    let unit = if venue == crate::journal::ExchangeVenue::Vn30Futures {
+        crate::journal::ResolvedVnPriceUnit::ThousandVnd
+    } else {
+        crate::journal::ResolvedVnPriceUnit::RawVnd
+    };
+    let has_ref = ref_price.is_finite() && ref_price > 0.0;
+
+    let snapped_sl = raw_sl.and_then(|s| {
+        if !s.is_finite() || s <= 0.0 {
+            return None;
+        }
+        let mut snapped = crate::journal::snap_to_nearest_tick(s, venue, unit);
+        if has_ref {
+            match side {
+                PositionSide::Long if s < ref_price && snapped >= ref_price - 1e-9 => {
+                    let down = crate::journal::round_down_to_tick(ref_price, venue, unit);
+                    snapped = if down < ref_price - 1e-9 {
+                        down
+                    } else {
+                        crate::journal::step_one_tick_below(ref_price, venue, unit)
+                    };
+                }
+                PositionSide::Short if s > ref_price && snapped <= ref_price + 1e-9 => {
+                    let up = crate::journal::round_up_to_tick(ref_price, venue, unit);
+                    snapped = if up > ref_price + 1e-9 {
+                        up
+                    } else {
+                        crate::journal::step_one_tick_above(ref_price, venue, unit)
+                    };
+                }
+                _ => {}
+            }
+        }
+        (snapped.is_finite() && snapped > 0.0).then_some(snapped)
+    });
+
+    let snapped_tp = raw_tp.and_then(|t| {
+        if !t.is_finite() || t <= 0.0 {
+            return None;
+        }
+        let mut snapped = crate::journal::snap_to_nearest_tick(t, venue, unit);
+        if has_ref {
+            match side {
+                PositionSide::Long if t > ref_price && snapped <= ref_price + 1e-9 => {
+                    let up = crate::journal::round_up_to_tick(ref_price, venue, unit);
+                    snapped = if up > ref_price + 1e-9 {
+                        up
+                    } else {
+                        crate::journal::step_one_tick_above(ref_price, venue, unit)
+                    };
+                }
+                PositionSide::Short if t < ref_price && snapped >= ref_price - 1e-9 => {
+                    let down = crate::journal::round_down_to_tick(ref_price, venue, unit);
+                    snapped = if down < ref_price - 1e-9 {
+                        down
+                    } else {
+                        crate::journal::step_one_tick_below(ref_price, venue, unit)
+                    };
+                }
+                _ => {}
+            }
+        }
+        (snapped.is_finite() && snapped > 0.0).then_some(snapped)
+    });
+
+    (snapped_sl, snapped_tp)
 }

@@ -19,8 +19,9 @@ pub use contract::{
 pub use corporate_safety::{
     AntiDelistingGateDto, BeneishMScoreDto, BeneishZone, BlackboxCalibrationReportDto,
     CalibrationCandidateScoreDto, CorporateSafetyAuditDto, DECHOW_F_UNCONDITIONAL_PROB,
-    DivisionSymbolEntryDto, PeriodFinancialInput, build_market_store_quarterly_valuations,
-    calibrate_blackbox_proxy_series, compute_beneish_m_score_pair, evaluate_corporate_safety_ro,
+    DivisionSymbolEntryDto, MAX_PIT_VALUATION_QUARTERS_HISTORY, PeriodFinancialInput,
+    build_market_store_quarterly_valuations, calibrate_blackbox_proxy_series,
+    compute_beneish_m_score_pair, evaluate_corporate_safety_ro,
     evaluate_full_pit_rows_corporate_safety, evaluate_market_store_corporate_safety,
     evaluate_market_store_corporate_safety_map, open_strict_readonly_sqlite,
     pit_three_statement_row_to_period_input, read_corporate_safety_map_ro,

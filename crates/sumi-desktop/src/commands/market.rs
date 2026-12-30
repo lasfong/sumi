@@ -2713,20 +2713,98 @@ pub struct CompareSeriesResponse {
     pub series: Vec<CompareSeriesItemDto>,
 }
 
-async fn is_unrevealed_blind_drill_ticker(state: &AppState, ticker: &str) -> bool {
-    if ticker.contains('#') {
+fn same_ticker_or_bare_symbol(a: &str, b: &str) -> bool {
+    let a_trim = a.trim();
+    let b_trim = b.trim();
+    if a_trim.eq_ignore_ascii_case(b_trim) {
         return true;
     }
+    let a_bare = a_trim.rsplit_once(':').map_or(a_trim, |(_, s)| s.trim());
+    let b_bare = b_trim.rsplit_once(':').map_or(b_trim, |(_, s)| s.trim());
+    !a_bare.is_empty() && a_bare.eq_ignore_ascii_case(b_bare)
+}
+
+/// Formats an epoch millisecond timestamp as a Vietnam exchange civil date (`ICT / UTC+7`, `YYYY-MM-DD`).
+pub(crate) fn timestamp_ms_to_ict_ymd(ts_ms: i64) -> Option<String> {
+    let vn_tz = chrono::FixedOffset::east_opt(7 * 3_600)?;
+    chrono::TimeZone::timestamp_millis_opt(&vn_tz, ts_ms)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+}
+
+/// Clamps caller `requested_as_of` against an active Bar Replay cursor (`effective_as_of = min(requested_as_of, replay_cursor_ymd)`
+/// in `ICT / UTC+7`), guaranteeing `as_of = None` (or a future/malformed `as_of`) can never leak post-cutoff BCTC (`[P0-02]`).
+pub(crate) fn clamp_pit_as_of_with_replay_cursor(
+    requested_as_of: Option<&str>,
+    replay_cursor_ts_ms: Option<i64>,
+) -> Option<String> {
+    let parsed_req_ymd = requested_as_of
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| {
+            let prefix = s.get(..10).unwrap_or(s);
+            chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d")
+                .ok()
+                .map(|d| d.format("%Y-%m-%d").to_string())
+        });
+    if let Some(cursor_ymd) = replay_cursor_ts_ms.and_then(timestamp_ms_to_ict_ymd) {
+        Some(match parsed_req_ymd {
+            Some(req_ymd) if req_ymd <= cursor_ymd => req_ymd,
+            _ => cursor_ymd,
+        })
+    } else {
+        parsed_req_ymd.or_else(|| {
+            requested_as_of
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    }
+}
+
+/// Inspects `state.replay` to enforce:
+/// 1. Full spoiler-free masking (`blind_blocked == true`) whenever an unrevealed Blind Drill is active and
+///    `ticker` refers to either the masked alias (`MÃ ẨN #XXXX`) or the underlying `real_ticker` (prefixed or bare).
+/// 2. Exact unshifted historical Replay cursor timestamp (`replay_cursor_ts_ms`) whenever Bar Replay is active.
+async fn inspect_replay_pit_gate_for_ticker(state: &AppState, ticker: &str) -> (bool, Option<i64>) {
+    let env_blind = std::env::var("SUMI_BLIND_LOCK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let trimmed = ticker.trim();
+    if env_blind || trimmed.contains('#') || trimmed.starts_with("MÃ ẨN") {
+        return (true, None);
+    }
     let guard = state.replay.lock().await;
-    guard.as_ref().is_some_and(|rt| {
-        rt.controller.is_active()
-            && rt.blind_drill.as_ref().is_some_and(|bd| {
-                bd.enabled
-                    && !bd.revealed
-                    && (bd.alias_code.eq_ignore_ascii_case(ticker)
-                        || rt.ticker.eq_ignore_ascii_case(ticker))
+    let Some(rt) = guard.as_ref().filter(|rt| rt.controller.is_active()) else {
+        return (false, None);
+    };
+    let idx = rt
+        .controller
+        .base_cursor_index
+        .min(rt.base_bars.len().saturating_sub(1));
+    let real_cursor_ts_ms = rt
+        .raw_base_bars
+        .as_ref()
+        .and_then(|raw| raw.get(idx))
+        .map(|b| b.timestamp)
+        .or_else(|| {
+            rt.base_bars.get(idx).map(|b| {
+                let shift = rt
+                    .blind_drill
+                    .as_ref()
+                    .filter(|bd| bd.enabled && !bd.revealed)
+                    .map_or(0, |bd| bd.time_shift_ms);
+                b.timestamp.saturating_add(shift)
             })
-    })
+        });
+    let blind_blocked = rt.blind_drill.as_ref().is_some_and(|bd| {
+        bd.enabled
+            && !bd.revealed
+            && (bd.alias_code.eq_ignore_ascii_case(trimmed)
+                || same_ticker_or_bare_symbol(&rt.ticker, trimmed)
+                || same_ticker_or_bare_symbol(&bd.real_ticker, trimmed))
+    });
+    (blind_blocked, real_cursor_ts_ms)
 }
 
 /// Returns auto-detected corporate action & earnings markers (`D` Dividend, `S` Split/Bonus, `E` Earnings/BCTC).
@@ -2735,18 +2813,34 @@ pub async fn get_corporate_events(
     state: State<'_, AppState>,
     ticker: String,
 ) -> DesktopResult<Vec<CorporateEventMarker>> {
-    if is_synthetic_expression(&ticker) || is_unrevealed_blind_drill_ticker(&state, &ticker).await {
+    if is_synthetic_expression(&ticker) {
         return Ok(Vec::new());
     }
+    let (blind_blocked, replay_cursor_ts_ms) =
+        inspect_replay_pit_gate_for_ticker(&state, &ticker).await;
+    if blind_blocked {
+        return Ok(Vec::new());
+    }
+    let replay_cutoff_ms = clamp_pit_as_of_with_replay_cursor(None, replay_cursor_ts_ms)
+        .as_deref()
+        .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms);
     let sym = SymbolKey::parse(&ticker)?;
     let store = state.market_store.clone();
     tokio::task::spawn_blocking(move || {
         let mut events = store.compute_corporate_events(&sym)?;
+        if let Some(cut_ms) = replay_cutoff_ms {
+            events.retain(|e| e.timestamp_ms <= cut_ms);
+        }
         let mut seen_e_dates: HashSet<String> = HashSet::new();
 
         // Merge `E` (Earnings / PIT BCTC disclosure) markers directly from `sumi_market.db` (`0` Yumeko BCTC read!)
-        if let Ok(pit_rows) = store.query_pit_quarterly_fundamentals_at(&sym.symbol, i64::MAX / 4) {
-            for q in pit_rows.into_iter().take(32) {
+        let pit_query_cut = replay_cutoff_ms.unwrap_or(i64::MAX / 4);
+        if let Ok(pit_rows) = store.query_pit_quarterly_fundamentals_at(&sym.symbol, pit_query_cut)
+        {
+            for q in pit_rows
+                .into_iter()
+                .take(sumi_yumeko_bridge::MAX_PIT_VALUATION_QUARTERS_HISTORY)
+            {
                 let iso = sumi_data::format_ymd_utc(q.public_visible_ts_ms);
                 if iso.len() < 10 || !seen_e_dates.insert(iso.clone()) {
                     continue;
@@ -2771,8 +2865,9 @@ pub async fn get_corporate_events(
             }
         }
 
-        // Fallback/supplement: TradingView cached `earnings_release_date`
-        if let Ok(Some(snap)) = store.get_fundamental_snapshot(&sym)
+        // Fallback/supplement: TradingView cached `earnings_release_date` (only when not PIT-gated by Replay)
+        if replay_cutoff_ms.is_none()
+            && let Ok(Some(snap)) = store.get_fundamental_snapshot(&sym)
             && let Some(ts_sec) = snap.earnings_release_date
             && ts_sec > 0
         {
@@ -2801,17 +2896,31 @@ pub async fn get_corporate_events(
     .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
-/// Returns unified fundamental metrics & 8-quarter DN01 time series for `ticker`:
-/// Priority 1: Read-only Yumeko DN01 (`symbol_valuation_snapshots`),
-/// Priority 2: Local `sumi_market.db` `fundamentals` / `ResolvedSymbol` cache.
+/// Returns unified causal Point-in-Time fundamental metrics & up to 72-quarter (`18`-year) valuation
+/// time series for `ticker`, clamping `effective_as_of = min(requested_as_of, replay_cursor_ymd)`
+/// whenever Bar Replay is active and masking all identity/future fields during unrevealed Blind Drill (`[P0-02]`).
 #[tauri::command]
 pub async fn get_symbol_fundamentals(
     state: State<'_, AppState>,
     ticker: String,
     as_of: Option<String>,
 ) -> DesktopResult<SymbolFundamentalsResponse> {
-    if is_synthetic_expression(&ticker) || is_unrevealed_blind_drill_ticker(&state, &ticker).await {
-        let is_blind = ticker.contains('#');
+    get_symbol_fundamentals_inner(&state, ticker, as_of).await
+}
+
+pub(crate) async fn get_symbol_fundamentals_inner(
+    state: &AppState,
+    ticker: String,
+    as_of: Option<String>,
+) -> DesktopResult<SymbolFundamentalsResponse> {
+    let is_expr = is_synthetic_expression(&ticker);
+    let (blind_blocked, replay_cursor_ts_ms) = if is_expr {
+        (false, None)
+    } else {
+        inspect_replay_pit_gate_for_ticker(state, &ticker).await
+    };
+    if is_expr || blind_blocked {
+        let is_blind = !is_expr;
         return Ok(SymbolFundamentalsResponse {
             ticker: ticker.clone(),
             symbol: ticker,
@@ -2838,7 +2947,8 @@ pub async fn get_symbol_fundamentals(
     }
     let sym = SymbolKey::parse(&ticker)?;
     let store = state.market_store.clone();
-    let cutoff_ms = as_of
+    let effective_as_of = clamp_pit_as_of_with_replay_cursor(as_of.as_deref(), replay_cursor_ts_ms);
+    let cutoff_ms = effective_as_of
         .as_deref()
         .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms);
 
@@ -2846,7 +2956,7 @@ pub async fn get_symbol_fundamentals(
     //    (`0` Yumeko BCTC dependency, `0` zero-day TradingView fundamental leak on VN equities!)
     let is_vn_equity = matches!(sym.exchange.as_str(), "HOSE" | "HNX" | "UPCOM");
     let sym_for_blocking = sym.clone();
-    let as_of_for_blocking = as_of.clone();
+    let as_of_for_blocking = effective_as_of.clone();
     let store_for_blocking = store.clone();
     let (
         local_snap,
@@ -3000,6 +3110,7 @@ pub async fn get_symbol_fundamentals(
         "none".to_owned()
     };
 
+    let allow_live_sym_metrics = cutoff_ms.is_none();
     let sector = local_snap
         .as_ref()
         .and_then(|s| s.sector.clone())
@@ -3012,11 +3123,19 @@ pub async fn get_symbol_fundamentals(
     let market_cap_basic = local_snap
         .as_ref()
         .and_then(|s| s.market_cap_basic)
-        .or_else(|| sym_cached.as_ref().and_then(|s| s.market_cap_basic));
+        .or_else(|| {
+            allow_live_sym_metrics
+                .then(|| sym_cached.as_ref().and_then(|s| s.market_cap_basic))
+                .flatten()
+        });
     let pe = latest_q
         .and_then(|q| q.pe)
         .or_else(|| local_snap.as_ref().and_then(|s| s.pe_ttm))
-        .or_else(|| sym_cached.as_ref().and_then(|s| s.price_earnings_ttm));
+        .or_else(|| {
+            allow_live_sym_metrics
+                .then(|| sym_cached.as_ref().and_then(|s| s.price_earnings_ttm))
+                .flatten()
+        });
     let pb = latest_q
         .and_then(|q| q.pb)
         .or_else(|| local_snap.as_ref().and_then(|s| s.pb));
@@ -3026,7 +3145,11 @@ pub async fn get_symbol_fundamentals(
     let eps = latest_q
         .and_then(|q| q.eps)
         .or_else(|| local_snap.as_ref().and_then(|s| s.eps))
-        .or_else(|| sym_cached.as_ref().and_then(|s| s.last_annual_eps));
+        .or_else(|| {
+            allow_live_sym_metrics
+                .then(|| sym_cached.as_ref().and_then(|s| s.last_annual_eps))
+                .flatten()
+        });
 
     Ok(SymbolFundamentalsResponse {
         ticker: sym.ticker(),
@@ -3048,15 +3171,27 @@ pub async fn get_symbol_fundamentals(
         total_revenue: local_snap
             .as_ref()
             .and_then(|s| s.total_revenue)
-            .or_else(|| sym_cached.as_ref().and_then(|s| s.total_revenue)),
+            .or_else(|| {
+                allow_live_sym_metrics
+                    .then(|| sym_cached.as_ref().and_then(|s| s.total_revenue))
+                    .flatten()
+            }),
         total_shares_outstanding: local_snap
             .as_ref()
             .and_then(|s| s.total_shares_outstanding)
-            .or_else(|| sym_cached.as_ref().and_then(|s| s.total_shares_outstanding)),
+            .or_else(|| {
+                allow_live_sym_metrics
+                    .then(|| sym_cached.as_ref().and_then(|s| s.total_shares_outstanding))
+                    .flatten()
+            }),
         earnings_release_date: local_snap
             .as_ref()
             .and_then(|s| s.earnings_release_date)
-            .or_else(|| sym_cached.as_ref().and_then(|s| s.earnings_release_date)),
+            .or_else(|| {
+                allow_live_sym_metrics
+                    .then(|| sym_cached.as_ref().and_then(|s| s.earnings_release_date))
+                    .flatten()
+            }),
         business_description: local_snap
             .as_ref()
             .and_then(|s| s.business_description.clone())
@@ -3547,6 +3682,209 @@ mod tests {
             assert!(
                 h_idx < abb_idx && abb_idx < foreign_idx,
                 "{hose_bank} (idx={h_idx}) must rank ahead of UPCOM:ABB ({abb_idx}) and EUROTLX:AAABANK ({foreign_idx})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_pit_firewall_clamps_symbol_fundamentals_as_of_and_masks_unrevealed_blind_drill()
+    {
+        use chrono::NaiveDate;
+        use sumi_core::replay::ReplayController;
+
+        // 1. Verify ICT (UTC+7) boundary (`2022-05-15T17:00:00Z` == `2022-05-16T00:00:00+07:00` -> `2022-05-16`)
+        let may16_ict_midnight_ms = NaiveDate::from_ymd_opt(2022, 5, 15)
+            .unwrap()
+            .and_hms_opt(17, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        assert_eq!(
+            timestamp_ms_to_ict_ymd(may16_ict_midnight_ms).as_deref(),
+            Some("2022-05-16")
+        );
+        assert_eq!(
+            clamp_pit_as_of_with_replay_cursor(None, Some(may16_ict_midnight_ms)).as_deref(),
+            Some("2022-05-16")
+        );
+        assert_eq!(
+            clamp_pit_as_of_with_replay_cursor(Some("2026-12-29"), Some(may16_ict_midnight_ms))
+                .as_deref(),
+            Some("2022-05-16")
+        );
+        assert_eq!(
+            clamp_pit_as_of_with_replay_cursor(Some("2020-06-30"), Some(may16_ict_midnight_ms))
+                .as_deref(),
+            Some("2020-06-30")
+        );
+        assert_eq!(
+            clamp_pit_as_of_with_replay_cursor(Some("malformed"), Some(may16_ict_midnight_ms))
+                .as_deref(),
+            Some("2022-05-16")
+        );
+
+        // 2. Initialize isolated temp AppState and seed `HOSE:ZZT` with 2013..2026 PIT BCTC + live 2026 `ResolvedSymbol`
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(
+            dir.path().join("mkt_pit_replay.db"),
+            dir.path().join("ws_pit_replay.db"),
+        )
+        .unwrap();
+        state.set_offline(true);
+
+        let mut test_sym = sumi_data::ResolvedSymbol::from_cafef_vn_ticker("HOSE", "ZZT", false);
+        test_sym.description = "Công ty Cổ phần Kiểm Thử PIT".to_owned();
+        test_sym.sector = Some("Công nghệ".to_owned());
+        test_sym.market_cap_basic = Some(195_000_000_000_000.0); // 2026 live mcap (must NOT leak in Replay!)
+        test_sym.total_revenue = Some(62_000_000_000_000.0);
+        test_sym.price_earnings_ttm = Some(24.9);
+        state.market_store.upsert_symbol(&test_sym).unwrap();
+
+        let day_ms = 86_400_000_i64;
+        let sym_key = SymbolKey::parse("HOSE:ZZT").unwrap();
+        let mut pit_rows = Vec::new();
+        let mut d1_bars = Vec::new();
+        for fy in 2013..=2026 {
+            for fq in 1..=4 {
+                let (m, d) = match fq {
+                    1 => (3, 31),
+                    2 => (6, 30),
+                    3 => (9, 30),
+                    _ => (12, 31),
+                };
+                let pend_ms = NaiveDate::from_ymd_opt(fy, m, d)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp_millis();
+                let vis_ms = pend_ms + 25 * day_ms;
+                pit_rows.push(sumi_data::EnrichedPitQuarterRow {
+                    exchange: "HOSE".to_owned(),
+                    symbol: "ZZT".to_owned(),
+                    fiscal_year: fy,
+                    fiscal_quarter: fq,
+                    fye_month: 12,
+                    period_end_ms: pend_ms,
+                    published_at_ms: Some(vis_ms),
+                    public_visible_ts_ms: vis_ms,
+                    equity_vnd: Some(20_000_000_000_000.0),
+                    charter_capital_vnd: Some(10_000_000_000_000.0),
+                    share_premium_vnd: Some(0.0),
+                    npat_parent_vnd: Some(1_000_000_000_000.0),
+                    npat_total_vnd: Some(1_000_000_000_000.0),
+                    eps_ttm: Some(3_000.0 + ((fy - 2013) as f64) * 200.0),
+                    eps_yoy_pct: Some(20.0),
+                    roe_pct: Some(22.5),
+                    net_profit_yoy_pct: Some(20.0),
+                    dilution_pct: Some(0.0),
+                    source: "vndirect_finfo_v4".to_owned(),
+                });
+                d1_bars.push(OhlcvBar::new(
+                    vis_ms, 50_000.0, 51_000.0, 49_000.0, 50_000.0, 800_000.0,
+                ));
+            }
+        }
+        state
+            .market_store
+            .upsert_enriched_pit_quarterly_fundamentals(&pit_rows, true, 500)
+            .unwrap();
+        state
+            .market_store
+            .upsert_bars(
+                &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits),
+                &d1_bars,
+                "tradingview",
+                Some(true),
+            )
+            .unwrap();
+        state
+            .market_store
+            .upsert_bars(
+                &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted),
+                &d1_bars,
+                "tradingview",
+                Some(true),
+            )
+            .unwrap();
+
+        // Find bar index corresponding to Q1/2022 disclosure (`~2022-04-25 <= 2022-05-16`)
+        let cut_idx = d1_bars
+            .iter()
+            .rposition(|b| b.timestamp <= may16_ict_midnight_ms)
+            .unwrap();
+        let base_candles: Vec<sumi_core::model::Candle> = d1_bars
+            .iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
+
+        // 3. Active Unrevealed Blind Drill: querying masked alias, `HOSE:ZZT`, OR bare `ZZT` MUST return empty BLIND response!
+        {
+            let time_shift_ms = 300_000_000_000_i64;
+            let scaled_bars =
+                crate::state::scale_and_shift_ohlcv_bars(&d1_bars, 0.002, 1.0, time_shift_ms);
+            let scaled_candles: Vec<sumi_core::model::Candle> = scaled_bars
+                .iter()
+                .map(|b| b.to_core_candle(Interval::D1))
+                .collect();
+            let mut ctrl = ReplayController::new();
+            ctrl.start_at_base_index(&scaled_candles, cut_idx);
+            *state.replay.lock().await = Some(crate::state::ReplayRuntime {
+                ticker: "HOSE:ZZT".to_owned(),
+                interval: Interval::D1,
+                tracked_intervals: vec![Interval::D1],
+                base_bars: scaled_bars,
+                base_candles: scaled_candles,
+                raw_base_bars: Some(d1_bars.clone()),
+                controller: ctrl,
+                speed_multiplier: 1.0,
+                blind_drill: Some(crate::state::BlindDrillMeta {
+                    enabled: true,
+                    alias_code: "MÃ ẨN #9304".to_owned(),
+                    price_scale: 0.002,
+                    volume_scale: 1.0,
+                    revealed: false,
+                    real_ticker: "HOSE:ZZT".to_owned(),
+                    cut_date: "2022-04-25".to_owned(),
+                    time_shift_ms,
+                }),
+                replay_fired_once_alert_ids: HashSet::new(),
+                replay_last_fired_bar_idx: HashMap::new(),
+            });
+        }
+
+        for probe in ["MÃ ẨN #9304", "HOSE:ZZT", "ZZT", "hose:zzt"] {
+            let masked = get_symbol_fundamentals_inner(&state, probe.to_owned(), None)
+                .await
+                .unwrap();
+            assert_eq!(masked.exchange, "BLIND");
+            assert_eq!(masked.source, "none");
+            assert!(masked.sector.is_none());
+            assert!(masked.pe.is_none());
+            assert!(masked.quarterly_valuations.is_empty());
+        }
+
+        // 4. Revealed / Regular Bar Replay at `2022-04-25`: even when caller passes `as_of = None` or `2026-12-29`,
+        //    `get_symbol_fundamentals_inner` MUST clamp to `2022-04-25` (`Q1/2022` latest, 2013..2022 Q1 full history, 0 leak of 2026!).
+        {
+            let mut rg = state.replay.lock().await;
+            let rt = rg.as_mut().unwrap();
+            rt.blind_drill.as_mut().unwrap().revealed = true;
+            rt.base_bars = d1_bars.clone();
+            rt.base_candles = base_candles.clone();
+            rt.controller.jump_to_base_index(&rt.base_candles, cut_idx);
+        }
+
+        for req_as_of in [None, Some("2026-12-29".to_owned())] {
+            let res = get_symbol_fundamentals_inner(&state, "HOSE:ZZT".to_owned(), req_as_of)
+                .await
+                .unwrap();
+            assert_eq!(res.quarterly_valuations.first().unwrap().period, "Q1/2022");
+            assert_eq!(res.quarterly_valuations.last().unwrap().period, "Q1/2013");
+            assert_eq!(res.quarterly_valuations.len(), 37);
+            assert!(
+                res.market_cap_basic.is_none() && res.total_revenue.is_none(),
+                "Live 2026 ResolvedSymbol snapshot metrics must never leak during historical Replay"
             );
         }
     }

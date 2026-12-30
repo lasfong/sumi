@@ -32,6 +32,7 @@ import type {
   QmvRealChartSeriesDto,
   RealTradeCampaignDto,
   ReplaySnapshotResponse,
+  SavedDrawingRecord,
   SavedIndicatorSpec,
   SavedLayoutRecord,
   SavedReplaySessionRecord,
@@ -53,7 +54,14 @@ import type {
   YumekoBridgeStatus,
 } from '../types/market'
 import * as api from '../api/tauri'
-import { setFundamentalsCache, setQmvRealSeriesCache } from '../utils/indicatorSeriesCache'
+import {
+  clampFundamentalsToCausalAsOf,
+  fetchQmvRealSeriesSingleFlight,
+  normalizeAsOfKey,
+  resolveEffectiveCausalAsOf,
+  setActiveCausalAsOf,
+  setFundamentalsCache,
+} from '../utils/indicatorSeriesCache'
 import { notifyAlertTriggered, setOsNotificationEnabled } from '../utils/alertSound'
 import {
   isSyntheticFormulaTicker,
@@ -323,6 +331,12 @@ export interface WorkspaceState {
   replayResetNonce: number
   replaySteppedBar: { bar: ReplaySnapshotResponse['steppedBar']; nonce: number } | null
   replayStepEvent: { ticker: string; barsByInterval: Record<string, OhlcvBar>; nonce: number } | null
+  revealedBlindDrawings: {
+    slotId: string
+    ticker: string
+    records: SavedDrawingRecord[]
+    nonce: number
+  } | null
 
   // Paper Broker state (synced with active chart & replay)
   broker: BrokerStateSnapshot | null
@@ -523,7 +537,10 @@ export interface WorkspaceState {
   addCompareTicker: (ticker: string, slotId?: string) => void
   removeCompareTicker: (ticker: string, slotId?: string) => void
   clearCompareTickers: (slotId?: string) => void
-  loadFundamentalsForTicker: (ticker: string) => Promise<SymbolFundamentalsResponse | null>
+  loadFundamentalsForTicker: (
+    ticker: string,
+    asOf?: string | null,
+  ) => Promise<SymbolFundamentalsResponse | null>
   refreshSavedScreens: () => Promise<void>
   saveScreenerPreset: (name: string, filterJson: Record<string, unknown>, id?: string) => Promise<void>
   deleteScreenerPreset: (id: string) => Promise<void>
@@ -673,6 +690,7 @@ function schedulePersistSettings(state: WorkspaceState): void {
 
 let inFlightBrokerKey: string | null = null
 let inFlightBrokerPromise: Promise<void> | null = null
+const inFlightFundamentalsByKey = new Map<string, Promise<SymbolFundamentalsResponse | null>>()
 let yumekoRequestSeq = 0
 let brokerRequestSeq = 0
 let pendingBarsRefreshedTimer: ReturnType<typeof setTimeout> | null = null
@@ -681,6 +699,25 @@ let startupScreenerPrewarmTimer: number | null = null
 let autonomousPostAtcSettleInFlight = false
 const pendingBarsRefreshedTickers = new Set<string>()
 const pendingBarsRefreshedResolvers: Array<() => void> = []
+
+/**
+ * Resolves the effective active chart slot across all 3 workspaces (`🧭 Hôm Nay`, `📈 Phân Tích`, `🧪 Luyện Tập`)
+ * and `Blind Dojo`: whenever `uiMode !== 'pro'` (single-pane `panes[0]` rendered) OR an active `Blind Dojo` drill
+ * is running, strictly locks to `'pane-0'` so TopHeader, Modals, and PaperBroker never mutate a hidden slot (`[P0-03]`).
+ */
+export function resolveEffectiveActiveSlotId(state: {
+  uiMode: UiMode
+  activeSlotId: string
+  replay?: ReplaySnapshotResponse | null
+}): string {
+  if (state.uiMode !== 'pro') {
+    return 'pane-0'
+  }
+  if (state.replay?.active && state.replay.blindDrill?.enabled) {
+    return 'pane-0'
+  }
+  return state.activeSlotId || 'pane-0'
+}
 
 const initialDeviceGeom = readDeviceLayoutGeometry()
 
@@ -787,6 +824,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   replayResetNonce: 0,
   replaySteppedBar: null,
   replayStepEvent: null,
+  revealedBlindDrawings: null,
 
   broker: null,
   toasts: [],
@@ -1051,13 +1089,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setActiveTicker: (ticker, slotId) => {
-    const targetSlot = slotId ?? get().activeSlotId
+    const targetSlot = slotId ?? resolveEffectiveActiveSlotId(get())
     const syncSymbol = get().sync.symbol
     const activeRep = get().replay
     if (activeRep?.active && activeRep.ticker.toUpperCase() !== ticker.toUpperCase()) {
       void get().stopReplay()
     }
     set((s) => ({
+      activeSlotId: slotId === undefined && s.uiMode !== 'pro' ? 'pane-0' : s.activeSlotId,
       replaySelectingCut: false,
       inspectedRealCampaign: null,
       panes: s.panes.map((p) =>
@@ -1084,7 +1123,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setActiveInterval: (interval, slotId) => {
-    const targetSlot = slotId ?? get().activeSlotId
+    const targetSlot = slotId ?? resolveEffectiveActiveSlotId(get())
     const syncIv = get().sync.interval
     const activeRep = get().replay
     const targetPane = get().panes.find((p) => p.slotId === targetSlot)
@@ -1096,6 +1135,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         targetPane.ticker.toUpperCase() === activeRep.ticker.toUpperCase(),
     )
     set((s) => ({
+      activeSlotId: slotId === undefined && s.uiMode !== 'pro' ? 'pane-0' : s.activeSlotId,
       replaySelectingCut: false,
       panes: s.panes.map((p) =>
         syncIv || p.slotId === targetSlot
@@ -1119,7 +1159,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setActiveChartStyle: (chartStyle) => {
-    const slot = get().activeSlotId
+    const slot = resolveEffectiveActiveSlotId(get())
     set((s) => ({
       panes: s.panes.map((p) => (p.slotId === slot ? { ...p, chartStyle } : p)),
     }))
@@ -1127,7 +1167,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setActivePriceScale: (priceScale) => {
-    const slot = get().activeSlotId
+    const slot = resolveEffectiveActiveSlotId(get())
     set((s) => ({
       panes: s.panes.map((p) => (p.slotId === slot ? { ...p, priceScale } : p)),
     }))
@@ -1135,7 +1175,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   togglePaneAdjustment: (slotId) => {
-    const slot = slotId ?? get().activeSlotId
+    const slot = slotId ?? resolveEffectiveActiveSlotId(get())
     set((s) => ({
       panes: s.panes.map((p) =>
         p.slotId === slot
@@ -1147,7 +1187,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   toggleActiveVnBands: () => {
-    const slot = get().uiMode !== 'pro' ? (get().panes[0]?.slotId ?? 'pane-0') : get().activeSlotId
+    const slot = resolveEffectiveActiveSlotId(get())
     get().togglePaneVnBands(slot)
   },
 
@@ -1242,7 +1282,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   toggleActiveCountdown: () => {
-    const slot = get().activeSlotId
+    const slot = resolveEffectiveActiveSlotId(get())
     set((s) => ({
       panes: s.panes.map((p) => (p.slotId === slot ? { ...p, showCountdown: !p.showCountdown } : p)),
     }))
@@ -1250,7 +1290,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   addIndicatorToActivePane: (spec, slotId) => {
-    const slot = slotId ?? get().activeSlotId
+    const slot = slotId ?? resolveEffectiveActiveSlotId(get())
     const targetPane = get().panes.find((p) => p.slotId === slot)
     const newItem = buildNewPaneIndicatorSpec(targetPane, spec)
     const prevIndicators = targetPane ? targetPane.indicators.map((i) => ({ ...i })) : []
@@ -1269,7 +1309,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   updateIndicatorInActivePane: (id, patch, slotId) => {
-    const slot = slotId ?? get().activeSlotId
+    const slot = slotId ?? resolveEffectiveActiveSlotId(get())
     const targetPane = get().panes.find((p) => p.slotId === slot)
     const prevIndicators = targetPane ? targetPane.indicators.map((i) => ({ ...i })) : []
     set((s) => ({
@@ -1297,7 +1337,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   removeIndicatorFromActivePane: (id, slotId) => {
-    const slot = slotId ?? get().activeSlotId
+    const slot = slotId ?? resolveEffectiveActiveSlotId(get())
     const targetPane = get().panes.find((p) => p.slotId === slot)
     const prevIndicators = targetPane ? targetPane.indicators.map((i) => ({ ...i })) : []
     set((s) => ({
@@ -1399,7 +1439,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   triggerExportPng: () => set((s) => ({ exportPngNonce: s.exportPngNonce + 1 })),
 
   scrollActiveChartToTimestamp: (timestampMs, requiredHistoryBars) => {
-    const slotId = get().activeSlotId
+    const slotId = resolveEffectiveActiveSlotId(get())
     set((s) => ({
       scrollToTimestampCmd: {
         slotId,
@@ -1691,7 +1731,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   submitQuickBracket: async (kind, rawPrice) => {
     const state = get()
     const broker = state.broker
-    const activePane = state.panes.find((p) => p.slotId === state.activeSlotId) ?? state.panes[0]
+    const effSlot = resolveEffectiveActiveSlotId(state)
+    const activePane = state.panes.find((p) => p.slotId === effSlot) ?? state.panes[0]
     if (!broker?.openPosition) {
       state.pushToast('warning', 'Chưa có vị thế mở để đặt Cắt lỗ (SL) / Chốt lời (TP)')
       return
@@ -1764,7 +1805,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   loadYumekoForActiveTicker: async () => {
     const state = get()
-    const activePane = state.panes.find((p) => p.slotId === state.activeSlotId) ?? state.panes[0]
+    const effSlot = resolveEffectiveActiveSlotId(state)
+    const activePane = state.panes.find((p) => p.slotId === effSlot) ?? state.panes[0]
     if (!activePane) return
     const ticker = activePane.ticker
     if (isSyntheticFormulaTicker(ticker)) {
@@ -1774,16 +1816,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
     if (ticker.startsWith('MÃ ẨN') && !state.replay?.active) return
     if (state.replay?.active && state.replay.blindDrill?.enabled && !state.replay.blindDrill.revealed) return
-    const asOf = state.yumekoAsOf
+    const asOf = resolveEffectiveCausalAsOf(state.yumekoAsOf, state.replay)
+    setActiveCausalAsOf(asOf)
     const reqSeq = ++yumekoRequestSeq
     set({ yumekoLoading: true })
     try {
       const [ctx, series] = await Promise.all([
         api.yumekoGetTopdownContext(ticker, asOf),
-        api.yumekoGetQmvSeries(ticker, asOf),
+        fetchQmvRealSeriesSingleFlight(ticker, asOf, (tk, eff) => api.yumekoGetQmvSeries(tk, eff)),
       ])
       if (reqSeq !== yumekoRequestSeq) return
-      setQmvRealSeriesCache(ticker, series)
       set((s) => ({
         yumekoContext: ctx,
         yumekoQmvSeries: series,
@@ -1800,7 +1842,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   exportActiveKt01Verdict: async (copyToYumekoDropzone = true) => {
     if (get().exportingKt01) return null
     const state = get()
-    const activePane = state.panes.find((p) => p.slotId === state.activeSlotId) ?? state.panes[0]
+    const effSlot = resolveEffectiveActiveSlotId(state)
+    const activePane = state.panes.find((p) => p.slotId === effSlot) ?? state.panes[0]
     if (!activePane) return null
     set({ exportingKt01: true })
     try {
@@ -2669,7 +2712,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   saveCurrentIndicatorTemplate: async (name, description) => {
-    const activePane = get().panes.find((p) => p.slotId === get().activeSlotId) ?? get().panes[0]
+    const effSlot = resolveEffectiveActiveSlotId(get())
+    const activePane = get().panes.find((p) => p.slotId === effSlot) ?? get().panes[0]
     try {
       const saved = await api.saveIndicatorTemplate(name, activePane.indicators, description)
       set((s) => ({
@@ -2683,7 +2727,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
 
   applyIndicatorTemplate: (tpl) => {
-    const slot = get().uiMode !== 'pro' ? (get().panes[0]?.slotId ?? 'pane-0') : get().activeSlotId
+    const slot = resolveEffectiveActiveSlotId(get())
     const curPane = get().panes.find((p) => p.slotId === slot)
     const prevIndicators = curPane ? curPane.indicators.map((i) => ({ ...i })) : []
     const freshIndicators = instantiateTemplateIndicators(tpl)
@@ -2919,7 +2963,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   startReplay: async (cutTimestampMs) => {
     const state = get()
-    const activePane = state.panes.find((p) => p.slotId === state.activeSlotId) ?? state.panes[0]
+    const effSlot = resolveEffectiveActiveSlotId(state)
+    const activePane = state.panes.find((p) => p.slotId === effSlot) ?? state.panes[0]
     const visibleCount =
       state.gridLayout === '1' ? 1 : state.gridLayout === '2v' || state.gridLayout === '2h' ? 2 : state.gridLayout === '3' ? 3 : 4
     // Collect ALL open visible panes sharing `activePane.ticker` so backend picks the finest TF (e.g. `1h` for `1h`+`4h` MTF Replay, `BUG-040`)!
@@ -2937,7 +2982,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
     try {
       const snap = await api.replayStart(activePane.ticker, activePane.interval, cutTimestampMs, siblingIntervals)
+      setActiveCausalAsOf(resolveEffectiveCausalAsOf(state.yumekoAsOf, snap))
       set((s) => ({
+        activeSlotId:
+          s.uiMode !== 'pro' ||
+          s.gridLayout === '1' ||
+          (s.panes[0]?.ticker.toUpperCase() ?? '') === activePane.ticker.toUpperCase()
+            ? 'pane-0'
+            : activePane.slotId,
         replay: snap,
         replaySelectingCut: false,
         replayPlaying: false,
@@ -2959,7 +3011,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   startRandomBlindDrill: async (theme) => {
     try {
-      const slot = get().uiMode !== 'pro' ? 'pane-0' : get().activeSlotId
+      const slot = 'pane-0'
       const curPane = get().panes.find((p) => p.slotId === slot) ?? get().panes[0]
       const savedOrigin =
         curPane && !curPane.ticker.startsWith('MÃ ẨN')
@@ -2972,7 +3024,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           : get().preBlindDrillState
       const snap = await api.replayStartRandomBlindDrill('1D', null, theme ?? null)
       set((s) => ({
+        activeSlotId: slot,
         preBlindDrillState: savedOrigin ?? s.preBlindDrillState,
+        revealedBlindDrawings: null,
         sumiAgentViewMode: 'drawer',
         panes: s.panes.map((p) =>
           p.slotId === slot
@@ -2999,7 +3053,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   startCampaignDojoBlindDrill: async (campaign, signalTimestampMs) => {
     try {
-      const slot = get().uiMode !== 'pro' ? 'pane-0' : get().activeSlotId
+      const slot = 'pane-0'
       const curPane = get().panes.find((p) => p.slotId === slot) ?? get().panes[0]
       const savedOrigin =
         curPane && !curPane.ticker.startsWith('MÃ ẨN')
@@ -3021,11 +3075,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         '1D',
       )
       set((s) => ({
+        activeSlotId: slot,
         inspectedAutonomousCampaign: null,
         bottomDockMaximized: false,
         bottomDockFullTableMode: false,
         sumiAgentViewMode: 'drawer',
         preBlindDrillState: savedOrigin ?? s.preBlindDrillState,
+        revealedBlindDrawings: null,
         panes: s.panes.map((p) =>
           p.slotId === slot
             ? { ...p, ticker: snap.ticker, interval: '1D', showVnBands: false }
@@ -3053,23 +3109,30 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     try {
       const snap = await api.replayRevealBlindDrill()
       const bd = snap.blindDrill
-      const slot = get().activeSlotId
+      const realTicker =
+        bd?.realTicker || (!snap.ticker.startsWith('MÃ ẨN') ? snap.ticker : '')
+      const slot = 'pane-0'
+      setActiveCausalAsOf(resolveEffectiveCausalAsOf(get().yumekoAsOf, snap))
+      const migratedDrawings = realTicker
+        ? await api.getDrawings(realTicker).catch(() => [] as SavedDrawingRecord[])
+        : ([] as SavedDrawingRecord[])
       set((s) => ({
+        activeSlotId: slot,
         preBlindDrillState: null,
         replay: snap,
         replayPlaying: false,
         replayBlindMode: false,
         debriefModalOpen: true,
         broker: snap.broker ?? s.broker,
-        panes: bd?.realTicker
+        panes: realTicker
           ? s.panes.map((p) =>
               p.slotId === slot
                 ? {
                     ...p,
-                    ticker: bd.realTicker,
+                    ticker: realTicker,
                     showVnBands: resolveEffectiveShowVnBands(
                       p.interval,
-                      bd.realTicker,
+                      realTicker,
                       p.vnBandsMode,
                       p.showVnBands,
                     ),
@@ -3078,11 +3141,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             )
           : s.panes,
         replayResetNonce: s.replayResetNonce + 1,
+        drawingsVersion: s.drawingsVersion + 1,
+        revealedBlindDrawings: realTicker
+          ? {
+              slotId: slot,
+              ticker: realTicker,
+              records: migratedDrawings,
+              nonce: (s.revealedBlindDrawings?.nonce ?? 0) + 1,
+            }
+          : null,
       }))
-      if (bd?.realTicker) {
+      if (realTicker) {
         get().pushToast(
           'info',
-          `👁 Đã lật mở đề — Mã gốc: ${bd.realTicker} (Mốc cắt lịch sử: ${bd.cutDate})`,
+          `👁 Đã lật mở đề — Mã gốc: ${realTicker} (Mốc cắt lịch sử: ${bd?.cutDate ?? 'PIT'})`,
         )
       }
       await get().completeDojoPracticeSession()
@@ -3167,9 +3239,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   stopReplay: async () => {
     await api.replayStop()
+    setActiveCausalAsOf(resolveEffectiveCausalAsOf(get().yumekoAsOf, null))
     set((s) => ({
       replay: null,
       preBlindDrillState: null,
+      revealedBlindDrawings: null,
       panes: restorePanesExitingBlindDrill(s.panes, s.preBlindDrillState, true),
       replaySelectingCut: false,
       replayPlaying: false,
@@ -3298,7 +3372,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   refreshBroker: async () => {
     const state = get()
-    const activePane = state.panes.find((p) => p.slotId === state.activeSlotId) ?? state.panes[0]
+    const effSlot = resolveEffectiveActiveSlotId(state)
+    const activePane = state.panes.find((p) => p.slotId === effSlot) ?? state.panes[0]
     if (activePane.ticker.startsWith('MÃ ẨN') && !state.replay?.active) return
     if (isSyntheticFormulaTicker(activePane.ticker)) {
       ++brokerRequestSeq
@@ -3336,7 +3411,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   addCompareTicker: (rawTicker, slotId) => {
     const clean = rawTicker.trim().toUpperCase()
     if (!clean) return
-    const targetSlot = slotId ?? get().activeSlotId
+    const targetSlot = slotId ?? resolveEffectiveActiveSlotId(get())
     const pane = get().panes.find((p) => p.slotId === targetSlot)
     const normalized =
       clean.includes(':') || /[/*+()-]/.test(clean) ? clean : `HOSE:${clean}`
@@ -3355,7 +3430,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   removeCompareTicker: (ticker, slotId) => {
-    const targetSlot = slotId ?? get().activeSlotId
+    const targetSlot = slotId ?? resolveEffectiveActiveSlotId(get())
     const up = ticker.trim().toUpperCase()
     set((s) => {
       const existing = s.compareTickersBySlot[targetSlot] ?? []
@@ -3368,27 +3443,55 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   clearCompareTickers: (slotId) => {
-    const targetSlot = slotId ?? get().activeSlotId
+    const targetSlot = slotId ?? resolveEffectiveActiveSlotId(get())
     set((s) => ({
       compareTickersBySlot: { ...s.compareTickersBySlot, [targetSlot]: [] },
       compareVersion: s.compareVersion + 1,
     }))
   },
 
-  loadFundamentalsForTicker: async (ticker) => {
+  loadFundamentalsForTicker: async (ticker, explicitAsOf) => {
     const key = ticker.trim().toUpperCase()
     if (!key) return null
-    try {
-      const data = await api.getSymbolFundamentals(key, get().yumekoAsOf)
-      setFundamentalsCache(key, data)
-      set((s) => ({
-        fundamentalsByTicker: { ...s.fundamentalsByTicker, [key]: data },
-        fundamentalsVersion: s.fundamentalsVersion + 1,
-      }))
-      return data
-    } catch {
-      return null
-    }
+    const state = get()
+    const effectiveAsOf =
+      explicitAsOf !== undefined
+        ? explicitAsOf
+        : resolveEffectiveCausalAsOf(state.yumekoAsOf, state.replay)
+    setActiveCausalAsOf(effectiveAsOf)
+    const normAsOf = normalizeAsOfKey(effectiveAsOf)
+    const scopedKey = `${key}|${normAsOf}`
+    const inFlight = inFlightFundamentalsByKey.get(scopedKey)
+    if (inFlight) return inFlight
+
+    const promise: Promise<SymbolFundamentalsResponse | null> = (async () => {
+      try {
+        const rawData = await api.getSymbolFundamentals(
+          key,
+          normAsOf === 'LIVE' ? null : normAsOf,
+        )
+        const data =
+          normAsOf === 'LIVE' ? rawData : clampFundamentalsToCausalAsOf(rawData, normAsOf)
+        setFundamentalsCache(key, data, normAsOf === 'LIVE' ? null : normAsOf)
+        set((s) => ({
+          fundamentalsByTicker: {
+            ...s.fundamentalsByTicker,
+            [scopedKey]: data,
+            ...(normAsOf === 'LIVE' ? { [key]: data } : {}),
+          },
+          fundamentalsVersion: s.fundamentalsVersion + 1,
+        }))
+        return data
+      } catch {
+        return null
+      }
+    })().finally(() => {
+      if (inFlightFundamentalsByKey.get(scopedKey) === promise) {
+        inFlightFundamentalsByKey.delete(scopedKey)
+      }
+    })
+    inFlightFundamentalsByKey.set(scopedKey, promise)
+    return promise
   },
 
   refreshSavedScreens: async () => {
@@ -3562,6 +3665,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => ({
       uiMode: mode,
       activeSlotId: mode === 'companion' || mode === 'lab' ? 'pane-0' : s.activeSlotId,
+      // Pause active Bar Replay playback when switching workspaces (`[P2-08]`) so unmount/remount never leaves a zombie timer!
+      replayPlaying: s.uiMode !== mode ? false : s.replayPlaying,
       sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
     }))
     schedulePersistSettings(get())
@@ -3570,6 +3675,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setActiveLabTool: (activeLabTool) => {
     set((s) => ({
       activeLabTool,
+      replayPlaying: activeLabTool !== 'dojo_t2' ? false : s.replayPlaying,
       sumiAgentViewMode: s.sumiAgentViewMode === 'fullscreen' ? 'drawer' : s.sumiAgentViewMode,
     }))
     schedulePersistSettings(get())
@@ -3577,14 +3683,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   openLabTool: (activeLabTool) => {
     writeCachedUiMode('lab')
-    set({
+    set((s) => ({
       uiMode: 'lab',
       activeLabTool,
       activeSlotId: 'pane-0',
+      replayPlaying: activeLabTool !== 'dojo_t2' ? false : s.replayPlaying,
       proZenMode: false,
       proZenRestoreSnapshot: null,
       sumiAgentViewMode: 'drawer',
-    })
+    }))
     schedulePersistSettings(get())
   },
 
@@ -4193,7 +4300,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       set({ inspectedRealCampaign: null })
       return
     }
-    const slot = get().activeSlotId
+    const slot = resolveEffectiveActiveSlotId(get())
     const tk = campaign.canonicalTicker || `HOSE:${campaign.symbol}`
     const isDeepHistory = campaign.entryTimestampMs < Date.now() - 3 * 365 * 86_400_000
     set((s) => {
@@ -4237,7 +4344,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   startRealCampaignDojoReplay: async (canonicalTicker, entryDate) => {
     try {
-      const slot = get().uiMode !== 'pro' ? 'pane-0' : get().activeSlotId
+      const slot = 'pane-0'
       const curPane = get().panes.find((p) => p.slotId === slot) ?? get().panes[0]
       const savedOrigin =
         curPane && !curPane.ticker.startsWith('MÃ ẨN')

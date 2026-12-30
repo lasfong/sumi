@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, Eye, EyeOff, Plus, Search, Settings, Sliders, Trash2, X } from 'lucide-react'
 import { INDICATOR_CATALOG, findIndicatorMeta, type IndicatorCatalogEntry } from '../../chart/indicators/catalog'
-import { INDICATOR_COLOR_PALETTE, useWorkspaceStore } from '../../store/workspaceStore'
+import {
+  INDICATOR_COLOR_PALETTE,
+  resolveEffectiveActiveSlotId,
+  useWorkspaceStore,
+} from '../../store/workspaceStore'
 import { matchesViQuery } from '../../utils/vnMarket'
 
 const CATEGORIES = [
@@ -23,14 +27,17 @@ const CATEGORY_SHORT_LABELS: Partial<Record<(typeof CATEGORIES)[number], string>
 export const IndicatorsModal: React.FC = () => {
   const open = useWorkspaceStore((s) => s.indicatorsModalOpen)
   const setIndicatorsModalOpen = useWorkspaceStore((s) => s.setIndicatorsModalOpen)
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
+  const replay = useWorkspaceStore((s) => s.replay)
   const addIndicatorToActivePane = useWorkspaceStore((s) => s.addIndicatorToActivePane)
   const updateIndicatorInActivePane = useWorkspaceStore((s) => s.updateIndicatorInActivePane)
   const removeIndicatorFromActivePane = useWorkspaceStore((s) => s.removeIndicatorFromActivePane)
   const openIndicatorSettings = useWorkspaceStore((s) => s.openIndicatorSettings)
 
-  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const effectiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
+  const activePane = panes.find((p) => p.slotId === effectiveSlotId) ?? panes[0]
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const searchRef = useRef<HTMLInputElement | null>(null)
 

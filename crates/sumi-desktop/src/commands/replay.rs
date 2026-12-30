@@ -516,6 +516,7 @@ pub async fn replay_start_random_blind_drill(
 
     let real_venue_enforce_t2 =
         crate::commands::broker::infer_venue_for_ticker(&real_ticker).is_vn_cash_equity();
+    let _ = state.workspace.purge_ephemeral_blind_drawings();
     {
         let mut rg = state.replay.lock().await;
         *rg = Some(ReplayRuntime {
@@ -707,6 +708,7 @@ pub async fn replay_start_campaign_blind_drill(
     let status = controller.status;
     let real_venue_enforce_t2 =
         crate::commands::broker::infer_venue_for_ticker(&real_ticker).is_vn_cash_equity();
+    let _ = state.workspace.purge_ephemeral_blind_drawings();
 
     {
         let mut rg = state.replay.lock().await;
@@ -758,56 +760,94 @@ pub async fn replay_start_campaign_blind_drill(
     })
 }
 
-/// Reveals the hidden real ticker, restores unscaled real VND bars & timestamps, and rescales
-/// the isolated Replay Broker cleanly so Debrief & subsequent orders match real market prices (`W6-03`).
+/// Reveals the hidden real ticker, restores unscaled real VND bars & timestamps, migrates all
+/// user-drawn `MÃ ẨN #XXXX` chart drawings onto `real_ticker` (`[P1-11]`), and rescales the
+/// isolated Replay Broker cleanly so Debrief & subsequent orders match real market prices (`W6-03`).
 #[tauri::command]
 pub async fn replay_reveal_blind_drill(
     state: State<'_, AppState>,
 ) -> DesktopResult<ReplaySnapshotResponse> {
+    replay_reveal_blind_drill_inner(&state).await
+}
+
+pub(crate) async fn replay_reveal_blind_drill_inner(
+    state: &AppState,
+) -> DesktopResult<ReplaySnapshotResponse> {
     type BlindRevealRestore = (String, Interval, Vec<OhlcvBar>, Vec<Candle>, usize, f64);
-    let reveal_restore: Option<BlindRevealRestore> = {
+    type BlindDrawingMigration = (String, String, f64, f64, i64);
+    let (reveal_restore, drawing_migration): (
+        Option<BlindRevealRestore>,
+        Option<BlindDrawingMigration>,
+    ) = {
         let mut rg = state.replay.lock().await;
         let rt = rg.as_mut().ok_or_else(|| {
             DesktopError::NotFound("Phiên Bar Replay chưa được khởi động".to_owned())
         })?;
         let mut restore = None;
+        let mut draw_mig = None;
         if let Some(bd) = rt.blind_drill.as_mut() {
             let was_unrevealed = bd.enabled && !bd.revealed;
             bd.revealed = true;
-            if was_unrevealed
-                && let Some(raw_bars) = rt.raw_base_bars.take()
-                && !raw_bars.is_empty()
-            {
-                let raw_candles: Vec<Candle> = raw_bars
-                    .iter()
-                    .map(|b| b.to_core_candle(rt.interval))
-                    .collect();
-                let cursor_idx = rt
-                    .controller
-                    .base_cursor_index
-                    .min(raw_bars.len().saturating_sub(1));
-                rt.base_bars = raw_bars.clone();
-                rt.base_candles = raw_candles.clone();
-                rt.controller
-                    .jump_to_base_index(&rt.base_candles, cursor_idx);
-                restore = Some((
+            if was_unrevealed {
+                draw_mig = Some((
+                    bd.alias_code.clone(),
                     rt.ticker.clone(),
-                    rt.interval,
-                    raw_bars,
-                    raw_candles,
-                    cursor_idx,
                     bd.price_scale,
+                    bd.volume_scale,
+                    bd.time_shift_ms,
                 ));
+                if let Some(raw_bars) = rt.raw_base_bars.take()
+                    && !raw_bars.is_empty()
+                {
+                    let raw_candles: Vec<Candle> = raw_bars
+                        .iter()
+                        .map(|b| b.to_core_candle(rt.interval))
+                        .collect();
+                    let cursor_idx = rt
+                        .controller
+                        .base_cursor_index
+                        .min(raw_bars.len().saturating_sub(1));
+                    rt.base_bars = raw_bars.clone();
+                    rt.base_candles = raw_candles.clone();
+                    rt.controller
+                        .jump_to_base_index(&rt.base_candles, cursor_idx);
+                    restore = Some((
+                        rt.ticker.clone(),
+                        rt.interval,
+                        raw_bars,
+                        raw_candles,
+                        cursor_idx,
+                        bd.price_scale,
+                    ));
+                }
             }
         }
-        restore
+        (restore, draw_mig)
     };
+
+    if let Some((blind_alias, real_ticker, price_scale, volume_scale, time_shift_ms)) =
+        drawing_migration
+    {
+        let ws = state.workspace.clone();
+        tokio::task::spawn_blocking(move || {
+            ws.migrate_blind_drill_drawings_on_reveal(
+                &blind_alias,
+                &real_ticker,
+                price_scale,
+                volume_scale,
+                time_shift_ms,
+                "splits",
+            )
+        })
+        .await
+        .map_err(|e| DesktopError::Internal(e.to_string()))??;
+    }
 
     let broker_snapshot =
         if let Some((real_ticker, iv, raw_bars, raw_candles, cursor_idx, scale)) = reveal_restore {
             Some(
                 rescale_replay_broker_on_blind_reveal(
-                    &state,
+                    state,
                     &real_ticker,
                     iv,
                     raw_bars,
@@ -821,7 +861,7 @@ pub async fn replay_reveal_blind_drill(
             None
         };
 
-    let mut snap = replay_get_state(state).await?;
+    let mut snap = replay_get_state_inner(state).await?;
     snap.broker = broker_snapshot;
     Ok(snap)
 }
@@ -1155,13 +1195,23 @@ pub async fn replay_set_speed(
 
 #[tauri::command]
 pub async fn replay_stop(state: State<'_, AppState>) -> DesktopResult<()> {
-    let mut rg = state.replay.lock().await;
-    *rg = None;
+    {
+        let mut rg = state.replay.lock().await;
+        *rg = None;
+    }
+    let ws = state.workspace.clone();
+    let _ = tokio::task::spawn_blocking(move || ws.purge_ephemeral_blind_drawings()).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn replay_get_state(state: State<'_, AppState>) -> DesktopResult<ReplaySnapshotResponse> {
+    replay_get_state_inner(&state).await
+}
+
+pub(crate) async fn replay_get_state_inner(
+    state: &AppState,
+) -> DesktopResult<ReplaySnapshotResponse> {
     let rg = state.replay.lock().await;
     let Some(rt) = rg.as_ref() else {
         return Ok(ReplaySnapshotResponse {
@@ -1202,7 +1252,7 @@ pub async fn replay_get_state(state: State<'_, AppState>) -> DesktopResult<Repla
     let band = if is_blind_masked {
         None
     } else {
-        compute_replay_vn_band(&state, &rt.ticker, &visible, rt.interval)
+        compute_replay_vn_band(state, &rt.ticker, &visible, rt.interval)
     };
     let tracked_strings = rt
         .tracked_intervals
@@ -1989,5 +2039,154 @@ mod tests {
         assert_eq!(meta.masked_for_ui().volume_scale, 1.0);
         meta.revealed = true;
         assert!((meta.masked_for_ui().volume_scale - vol_scale).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn replay_reveal_blind_drill_migrates_drawings_1_to_1_and_purges_blind_orphans() {
+        use crate::workspace_db::SavedDrawingRecord;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(
+            dir.path().join("mkt_reveal_draw.db"),
+            dir.path().join("ws_reveal_draw.db"),
+        )
+        .unwrap();
+        state.set_offline(true);
+
+        let day_ms = 86_400_000_i64;
+        let t0 = 1_685_318_400_000_i64; // 2023-05-29
+        let raw_bars: Vec<OhlcvBar> = (0..15)
+            .map(|i| {
+                let close = 50_000.0 + (i as f64) * 101.0;
+                OhlcvBar::new(
+                    t0 + i * day_ms,
+                    close - 200.0,
+                    close + 300.0,
+                    close - 300.0,
+                    close,
+                    400_000.0,
+                )
+            })
+            .collect();
+        let sym = SymbolKey::parse("HOSE:FPT").unwrap();
+        state
+            .market_store
+            .upsert_bars(
+                &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                &raw_bars,
+                "test",
+                Some(true),
+            )
+            .unwrap();
+
+        let cut_idx = 8_usize; // close = 50_808.0
+        let price_scale = 100.0 / raw_bars[cut_idx].close;
+        let vol_scale = compute_causal_blind_volume_scale(&raw_bars, cut_idx);
+        let time_shift_ms = compute_blind_time_shift_ms(raw_bars[0].timestamp);
+        let scaled_bars =
+            scale_and_shift_ohlcv_bars(&raw_bars, price_scale, vol_scale, time_shift_ms);
+        let scaled_candles: Vec<Candle> = scaled_bars
+            .iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
+
+        let mut ctrl = ReplayController::new();
+        ctrl.start_at_base_index(&scaled_candles, cut_idx);
+        *state.replay.lock().await = Some(ReplayRuntime {
+            ticker: "HOSE:FPT".to_owned(),
+            interval: Interval::D1,
+            tracked_intervals: vec![Interval::D1],
+            base_bars: scaled_bars.clone(),
+            base_candles: scaled_candles.clone(),
+            raw_base_bars: Some(raw_bars.clone()),
+            controller: ctrl,
+            speed_multiplier: 1.0,
+            blind_drill: Some(BlindDrillMeta {
+                enabled: true,
+                alias_code: "MÃ ẨN #9304".to_owned(),
+                price_scale,
+                volume_scale: vol_scale,
+                revealed: false,
+                real_ticker: "HOSE:FPT".to_owned(),
+                cut_date: "2023-06-06".to_owned(),
+                time_shift_ms,
+            }),
+            replay_fired_once_alert_ids: HashSet::new(),
+            replay_last_fired_bar_idx: HashMap::new(),
+        });
+        reset_replay_broker_for_blind_drill(
+            &state,
+            "MÃ ẨN #9304",
+            Interval::D1,
+            scaled_bars.clone(),
+            scaled_candles,
+            cut_idx,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // User draws trendline connecting bar 3 close -> bar 8 (`cut_idx`) close on `MÃ ẨN #9304`
+        let masked_p3 = raw_bars[3].close * price_scale;
+        let masked_p8 = raw_bars[cut_idx].close * price_scale;
+        state
+            .workspace
+            .upsert_drawing(SavedDrawingRecord {
+                id: "overlay_1".to_owned(),
+                ticker: "MÃ ẨN #9304".to_owned(),
+                name: "straightLine".to_owned(),
+                pane_id: "candle_pane".to_owned(),
+                group_id: "user_drawings".to_owned(),
+                points: json!([
+                    { "timestamp": scaled_bars[3].timestamp, "dataIndex": 3, "value": masked_p3 },
+                    { "timestamp": scaled_bars[cut_idx].timestamp, "dataIndex": cut_idx, "value": masked_p8 }
+                ]),
+                styles: None,
+                extend_data: None,
+                lock: false,
+                visible: true,
+                mode: "weak_magnet".to_owned(),
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+
+        let snap = replay_reveal_blind_drill_inner(&state).await.unwrap();
+        assert_eq!(snap.ticker, "HOSE:FPT");
+        assert!(snap.blind_drill.as_ref().unwrap().revealed);
+
+        // Orphan `MÃ ẨN #9304` rows must be 0, tombstones 0, and `HOSE:FPT` must hold the exact 1:1 unmasked trendline!
+        assert!(
+            state
+                .workspace
+                .list_drawings("MÃ ẨN #9304")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !state
+                .workspace
+                .list_tombstones()
+                .unwrap()
+                .iter()
+                .any(|t| t.entity_key.contains("MÃ ẨN"))
+        );
+        let fpt_drawings = state.workspace.list_drawings("HOSE:FPT").unwrap();
+        assert_eq!(fpt_drawings.len(), 1);
+        let line = &fpt_drawings[0];
+        assert_eq!(
+            line.points[0]["timestamp"].as_i64(),
+            Some(raw_bars[3].timestamp)
+        );
+        assert_eq!(
+            line.points[1]["timestamp"].as_i64(),
+            Some(raw_bars[cut_idx].timestamp)
+        );
+        assert!((line.points[0]["value"].as_f64().unwrap() - raw_bars[3].close).abs() < 1e-6);
+        assert!((line.points[1]["value"].as_f64().unwrap() - raw_bars[cut_idx].close).abs() < 1e-6);
+        assert_eq!(
+            line.extend_data.as_ref().unwrap()["drawnAdjustment"].as_str(),
+            Some("splits")
+        );
     }
 }

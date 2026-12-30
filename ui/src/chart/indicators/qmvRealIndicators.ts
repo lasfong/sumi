@@ -42,11 +42,12 @@ function isLightDocumentTheme(): boolean {
 }
 
 function shouldUpdateOnExtendRev<D>(prev: Indicator<D>, current: Indicator<D>): { calc: boolean; draw: boolean } {
-  const prevExt = prev.extendData as { calcRev?: unknown; ticker?: unknown } | null | undefined
-  const curExt = current.extendData as { calcRev?: unknown; ticker?: unknown } | null | undefined
+  const prevExt = prev.extendData as { calcRev?: unknown; ticker?: unknown; asOf?: unknown } | null | undefined
+  const curExt = current.extendData as { calcRev?: unknown; ticker?: unknown; asOf?: unknown } | null | undefined
   const calc =
     prevExt?.calcRev !== curExt?.calcRev ||
     prevExt?.ticker !== curExt?.ticker ||
+    prevExt?.asOf !== curExt?.asOf ||
     JSON.stringify(prev.calcParams) !== JSON.stringify(current.calcParams)
   const draw =
     calc ||
@@ -163,8 +164,9 @@ export const qmvStockBbIndicator: IndicatorTemplate<QmvStockBbChartPt> = {
     { key: 'dspi', title: 'DSPI: ', type: 'line', styles: () => ({ color: '#E040FB', size: 1.3, style: 'dashed' }) },
   ],
   calc: (dataList: KLineData[], indicator) => {
-    const symHint = (indicator.extendData as { ticker?: string } | undefined)?.ticker ?? ''
-    const cached = symHint ? getQmvRealSeriesCache(symHint) : undefined
+    const ext = indicator.extendData as { ticker?: string; asOf?: string | null } | undefined
+    const symHint = ext?.ticker ?? ''
+    const cached = symHint ? getQmvRealSeriesCache(symHint, ext?.asOf) : undefined
     if (cached && cached.isProviderProprietary && cached.stockBb.length > 0) {
       const byDate = new Map(cached.stockBb.map((p) => [p.date, p]))
       return dataList.map((bar) => {
@@ -279,8 +281,9 @@ export const qmvActiveMoneyIndicator: IndicatorTemplate<QmvActiveMoneyChartPt> =
     { key: 'sheep', title: 'Thỏ (Sheep): ', type: 'line', styles: () => ({ color: '#F23645', size: 1.3 }) },
   ],
   calc: (dataList: KLineData[], indicator) => {
-    const symHint = (indicator.extendData as { ticker?: string } | undefined)?.ticker ?? ''
-    const cached = symHint ? getQmvRealSeriesCache(symHint) : undefined
+    const ext = indicator.extendData as { ticker?: string; asOf?: string | null } | undefined
+    const symHint = ext?.ticker ?? ''
+    const cached = symHint ? getQmvRealSeriesCache(symHint, ext?.asOf) : undefined
     if (!cached || cached.activeMoney.length === 0) {
       return dataList.map(() => ({ isReal: 0 }))
     }
@@ -344,8 +347,9 @@ export const qmvForeignFlowIndicator: IndicatorTemplate<QmvForeignFlowChartPt> =
     },
   ],
   calc: (dataList: KLineData[], indicator) => {
-    const symHint = (indicator.extendData as { ticker?: string } | undefined)?.ticker ?? ''
-    const cached = symHint ? getQmvRealSeriesCache(symHint) : undefined
+    const ext = indicator.extendData as { ticker?: string; asOf?: string | null } | undefined
+    const symHint = ext?.ticker ?? ''
+    const cached = symHint ? getQmvRealSeriesCache(symHint, ext?.asOf) : undefined
     if (!cached || cached.foreignFlow.length === 0) {
       return dataList.map(() => ({ isReal: 0 }))
     }

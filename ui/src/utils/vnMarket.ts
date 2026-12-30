@@ -3,6 +3,7 @@ import type {
   MatchedSymbolPastLossDto,
   OhlcvBar,
   RealHoldingShieldItemDto,
+  SymbolPlanNoteStance,
   ThemeMode,
   VnBandsDisplayMode,
   WatchlistQuoteSnapshot,
@@ -725,4 +726,102 @@ export function resolveEffectiveHoldingLiveMetrics(
     effDistToSlPct: h.distToStopLossPct ?? null,
     navDeltaFromBaseVnd: 0,
   }
+}
+
+const WEEKLY_FOCUS_ROLE_TAG_VI_MAP: Readonly<Record<string, string>> = {
+  trim_or_exit: 'Canh hạ / Thoát',
+  trim_exit: 'Canh hạ / Thoát',
+  exit: 'Canh hạ / Thoát',
+  sell_or_exit: 'Canh hạ / Thoát',
+  buy_on_pullback: 'Canh mua nhịp rũ',
+  pullback_buy: 'Canh mua nhịp rũ',
+  second_touch_buy: 'Canh mua nhịp rũ',
+  second_touch: 'Canh mua chạm 2',
+  flip_zone_touch2: 'Canh mua chạm 2',
+  rebalance_t0: 'Lướt T0 hạ giá vốn',
+  t0_rebalance: 'Lướt T0 hạ giá vốn',
+  hold: 'Nắm giữ',
+  keep_holding: 'Nắm giữ',
+  trailing_hold: 'Nắm giữ dời SL',
+  watch: 'Quan sát',
+  monitor: 'Quan sát',
+  observe: 'Quan sát',
+  wait: 'Quan sát chờ điểm',
+  avoid: 'Đứng ngoài',
+  veto: 'Đứng ngoài',
+  do_not_buy: 'Đứng ngoài',
+  forbid_buy: 'Đứng ngoài',
+  stand_aside: 'Đứng ngoài',
+  stand_aside_or_reduce: 'Đứng ngoài / Hạ tỷ trọng',
+  cash_defense: 'Phòng thủ tiền mặt',
+  defensive: 'Phòng thủ',
+  reduce: 'Hạ tỷ trọng',
+  trim: 'Hạ tỷ trọng',
+  partial_trim: 'Hạ tỷ trọng từng phần',
+  scale_down: 'Hạ tỷ trọng',
+  accumulate: 'Tích lũy',
+  scale_in: 'Tích lũy từng phần',
+  add_on_pullback: 'Gia tăng nhịp rũ',
+  leader_dt1: 'Dẫn dắt DT1',
+  dt1_leader: 'Dẫn dắt DT1',
+  rotate_in: 'Đón sóng xoay ngành',
+  rotation_target: 'Đón sóng xoay ngành',
+  hedge_short: 'Phòng vệ Short',
+}
+
+/**
+ * Translates raw English `role_tag` / scenario action enum slugs (`trim_or_exit`, `buy_on_pullback`,
+ * `hold`, `watch`, `avoid`, `stand_aside`, `reduce`, `accumulate`, `rebalance_t0`, ...) into natural
+ * trader Vietnamese while preserving already-localized Vietnamese phrases (`Chạm 2 Flip-Zone`, `Leader RS20`).
+ */
+export function formatWeeklyFocusRoleTagVi(rawTag: string | null | undefined): string {
+  const trimmed = (rawTag ?? '').trim()
+  if (!trimmed) return 'Quan sát'
+  const key = trimmed.toLowerCase().replace(/[\s-]+/g, '_')
+  const mapped = WEEKLY_FOCUS_ROLE_TAG_VI_MAP[key]
+  if (mapped) return mapped
+  if (/^[a-z0-9_]+$/i.test(trimmed) && trimmed.includes('_')) {
+    if (key.includes('trim') || key.includes('exit')) return 'Canh hạ / Thoát'
+    if (key.includes('reduce')) return 'Hạ tỷ trọng'
+    if (key.includes('pullback') || key.includes('touch')) return 'Canh mua nhịp rũ'
+    if (key.includes('accum') || key.includes('buy')) return 'Tích lũy'
+    if (key.includes('avoid') || key.includes('aside') || key.includes('veto')) return 'Đứng ngoài'
+    if (key.includes('hold')) return 'Nắm giữ'
+    if (key.includes('watch')) return 'Quan sát'
+  }
+  return trimmed
+}
+
+export function inferPlanNoteStanceFromRoleTag(
+  rawTag: string | null | undefined,
+): SymbolPlanNoteStance {
+  const key = (rawTag ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_')
+  if (
+    key === 'trim_or_exit' ||
+    key === 'trim_exit' ||
+    key === 'exit' ||
+    key === 'reduce' ||
+    key === 'trim' ||
+    key === 'partial_trim' ||
+    key === 'scale_down' ||
+    key === 'stand_aside_or_reduce'
+  ) {
+    return 'TRIM_WATCH'
+  }
+  if (
+    key === 'avoid' ||
+    key === 'stand_aside' ||
+    key === 'veto' ||
+    key === 'do_not_buy' ||
+    key === 'forbid_buy' ||
+    key === 'watch' ||
+    key === 'monitor' ||
+    key === 'observe'
+  ) {
+    return 'OBSERVE'
+  }
+  if (key === 'hold' || key === 'keep_holding' || key === 'trailing_hold') {
+    return 'HOLD'
+  }
+  return 'BUY_WATCH'
 }

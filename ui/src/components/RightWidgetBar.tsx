@@ -23,7 +23,11 @@ import * as api from '../api/tauri'
 import { drawingSyncBus } from '../chart/drawingSyncBus'
 import { INDICATOR_CATALOG } from '../chart/indicators/catalog'
 import { setOsNotificationEnabled } from '../utils/alertSound'
-import { useWorkspaceStore } from '../store/workspaceStore'
+import { resolveEffectiveActiveSlotId, useWorkspaceStore } from '../store/workspaceStore'
+import {
+  normalizeAsOfKey,
+  resolveEffectiveCausalAsOf,
+} from '../utils/indicatorSeriesCache'
 import type {
   AlertDeliveryConfig,
   AlertTriggerLogRecord,
@@ -298,9 +302,12 @@ export const RightWidgetBar: React.FC = () => {
   const quotesMap = useWorkspaceStore((s) => s.quotesMap)
   const quoteFlashMap = useWorkspaceStore((s) => s.quoteFlashMap)
   const alerts = useWorkspaceStore((s) => s.alerts)
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
+  const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const replay = useWorkspaceStore((s) => s.replay)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
   const replayBlindMode = useWorkspaceStore((s) => s.replayBlindMode)
 
   const setActiveWatchlistId = useWorkspaceStore((s) => s.setActiveWatchlistId)
@@ -333,9 +340,15 @@ export const RightWidgetBar: React.FC = () => {
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
 
-  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const effectiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
+  const activePane = panes.find((p) => p.slotId === effectiveSlotId) ?? panes[0]
   const activeWatchlist = watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0]
-  const activeFunda = fundamentalsByTicker[activePane.ticker.trim().toUpperCase()]
+  const effectiveAsOf = resolveEffectiveCausalAsOf(yumekoAsOf, replay)
+  const normEffectiveAsOf = normalizeAsOfKey(effectiveAsOf)
+  const activeTickerUpper = activePane.ticker.trim().toUpperCase()
+  const activeFunda =
+    fundamentalsByTicker[`${activeTickerUpper}|${normEffectiveAsOf}`] ??
+    (normEffectiveAsOf === 'LIVE' ? fundamentalsByTicker[activeTickerUpper] : undefined)
   const nowSessionCheckMs = Date.now()
   const maxActiveVnSessionYmd = latestActiveOrCompletedVnSessionYmd(nowSessionCheckMs)
   const maxCompletedEodVnSessionYmd = lastCompletedVnEodSessionYmd(nowSessionCheckMs)
@@ -363,40 +376,94 @@ export const RightWidgetBar: React.FC = () => {
     return null
   }
 
-  useEffect(() => {
-    if (!activePane.ticker || isSyntheticFormulaTicker(activePane.ticker)) return
-    void loadFundamentalsForTicker(activePane.ticker)
-  }, [activePane.ticker, loadFundamentalsForTicker])
+  const latchedFundaAsOfRef = useRef<string | null>(effectiveAsOf)
+  if (!replay?.active || !replayPlaying) {
+    latchedFundaAsOfRef.current = effectiveAsOf
+  } else if (
+    effectiveAsOf &&
+    latchedFundaAsOfRef.current &&
+    effectiveAsOf.slice(0, 7) !== latchedFundaAsOfRef.current.slice(0, 7)
+  ) {
+    latchedFundaAsOfRef.current = effectiveAsOf
+  }
+  const fundaQueryAsOf = replay?.active && replayPlaying ? latchedFundaAsOfRef.current : effectiveAsOf
 
-  // Blind Practice Mode (`BUG-041`): when Bar Replay is active on a ticker, substitute historical
-  // `cutoffBar` + `replay.vnBand` in place of live market quotes so future prices NEVER spoil practice!
+  const isBlindDojoUnrevealed = Boolean(
+    (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+      activePane.ticker.startsWith('MÃ ẨN'),
+  )
+
+  useEffect(() => {
+    if (!activePane.ticker || isSyntheticFormulaTicker(activePane.ticker) || isBlindDojoUnrevealed) {
+      return
+    }
+    void loadFundamentalsForTicker(activePane.ticker, fundaQueryAsOf)
+  }, [activePane.ticker, fundaQueryAsOf, isBlindDojoUnrevealed, loadFundamentalsForTicker])
+
+  // Causal Replay & Blind Practice Firewall (`BUG-041` + `[P2-01]`): whenever Bar Replay is active on a ticker
+  // (whether `replayBlindMode` is true OR false!), substitute the historical Replay cursor bar + `replay.vnBand`
+  // so 2026 live prices/ceiling/floor NEVER leak while replaying historical sessions (e.g. 2023)!
+  const activeReplayTickerUpper = replay?.active ? replay.ticker.toUpperCase() : null
   const replayMaskTicker = replay?.active && replayBlindMode ? replay.ticker.toUpperCase() : null
-  const buildEffectiveQuote = (ticker: string): WatchlistQuoteSnapshot | undefined => {
+  const buildEffectiveQuote = (ticker: string, stripFutureLiveInReplay = false): WatchlistQuoteSnapshot | undefined => {
     const live = quotesMap[ticker]
-    if (!replayMaskTicker || ticker.toUpperCase() !== replayMaskTicker || !replay?.cutoffBar) {
-      return live
+    const tkUpper = ticker.toUpperCase()
+    if (activeReplayTickerUpper && tkUpper === activeReplayTickerUpper) {
+      const bar =
+        replay?.cutoffBar ??
+        replay?.steppedBar ??
+        (replay?.visibleBars && replay.visibleBars.length > 0
+          ? replay.visibleBars[replay.visibleBars.length - 1]
+          : null)
+      if (!bar) {
+        return live
+          ? {
+              ...live,
+              lastPrice: null,
+              prevClose: null,
+              change: null,
+              changePercent: null,
+              volume: null,
+              vnBand: null,
+            }
+          : undefined
+      }
+      const prev = replay?.prevCutoffClose ?? bar.open
+      const chg = bar.close - prev
+      const chgPct = prev > 0 ? (chg / prev) * 100 : 0
+      return {
+        ticker,
+        exchange: live?.exchange ?? ticker.split(':')[0] ?? '',
+        symbol: live?.symbol ?? ticker.split(':')[1] ?? ticker,
+        description: isBlindDojoUnrevealed ? ticker : (live?.description ?? ticker),
+        lastPrice: bar.close,
+        prevClose: prev,
+        change: chg,
+        changePercent: chgPct,
+        volume: bar.volume,
+        pricePrecision: live?.pricePrecision ?? (ticker.includes('VN30F') ? 1 : 0),
+        vnBand: replay?.vnBand ?? null,
+        timestampMs: bar.timestamp,
+      }
     }
-    const bar = replay.cutoffBar
-    const prev = replay.prevCutoffClose ?? bar.open
-    const chg = bar.close - prev
-    const chgPct = prev > 0 ? (chg / prev) * 100 : 0
-    return {
-      ticker,
-      exchange: live?.exchange ?? ticker.split(':')[0] ?? '',
-      symbol: live?.symbol ?? ticker.split(':')[1] ?? ticker,
-      description: live?.description ?? ticker,
-      lastPrice: bar.close,
-      prevClose: prev,
-      change: chg,
-      changePercent: chgPct,
-      volume: bar.volume,
-      pricePrecision: live?.pricePrecision ?? (ticker.includes('VN30F') ? 1 : 0),
-      vnBand: replay.vnBand ?? null,
-      timestampMs: bar.timestamp,
+    if (stripFutureLiveInReplay && replay?.active && effectiveAsOf && live) {
+      const liveYmd = timestampMsToIctYmd(live.timestampMs)
+      if (!liveYmd || liveYmd > effectiveAsOf) {
+        return {
+          ...live,
+          lastPrice: null,
+          prevClose: null,
+          change: null,
+          changePercent: null,
+          volume: null,
+          vnBand: null,
+        }
+      }
     }
+    return live
   }
 
-  const activeQuote = buildEffectiveQuote(activePane.ticker)
+  const activeQuote = buildEffectiveQuote(activePane.ticker, true)
   const isActiveBlindReplay = Boolean(
     replayMaskTicker && activePane.ticker.toUpperCase() === replayMaskTicker,
   )
@@ -1123,7 +1190,7 @@ export const RightWidgetBar: React.FC = () => {
               backgroundColor: 'var(--tv-bg-elevated)',
             }}
           >
-            {isActiveBlindReplay && (
+            {isActiveBlindReplay ? (
               <div
                 className="flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-semibold"
                 style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
@@ -1131,7 +1198,15 @@ export const RightWidgetBar: React.FC = () => {
                 <EyeOff className="w-3 h-3" aria-hidden="true" />
                 <span>Chế độ Luyện mù — Đang hiển thị giá tại mốc Replay</span>
               </div>
-            )}
+            ) : replay?.active && effectiveAsOf ? (
+              <div
+                data-testid="rightbar-replay-pit-badge"
+                className="flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-semibold tabular-nums"
+                style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent-text)' }}
+              >
+                <span>⏪ Replay PIT: {effectiveAsOf}</span>
+              </div>
+            ) : null}
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
@@ -1231,8 +1306,8 @@ export const RightWidgetBar: React.FC = () => {
               </span>
             </div>
 
-            {/* Compact Fundamental & Valuation Card (DN01 / TradingView Cache, Wave 4) */}
-            {activeFunda && activeFunda.source !== 'none' && !isActiveBlindReplay && (
+            {/* Compact Fundamental & Valuation Card (DN01 / TradingView Cache, Wave 4, PIT-locked to `effectiveAsOf`) */}
+            {activeFunda && activeFunda.source !== 'none' && !isBlindDojoUnrevealed && (
               <div
                 className="pt-1.5 border-t space-y-1 text-[11px] tabular-nums"
                 style={{ borderColor: 'var(--tv-border)' }}

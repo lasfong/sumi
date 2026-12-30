@@ -194,17 +194,26 @@ export function computeSubPaneHeightBudget(
 export function deriveFailClosedFallbackSlotGearbox(
   routineStatus: CompanionRoutineStatusDto | null | undefined,
   topDownContext: TopDownSymbolContextDto | null | undefined,
+  effectiveAsOf?: string | null,
 ): MarketSlotGearboxSnapshotDto {
-  const weeklyPlan = topDownContext?.activeWeeklyScenarioPlan ?? null
+  const clampedRoutine =
+    effectiveAsOf && routineStatus?.tradingDate && routineStatus.tradingDate > effectiveAsOf
+      ? null
+      : routineStatus
+  const rawWeeklyPlan = topDownContext?.activeWeeklyScenarioPlan ?? null
+  const weeklyPlan =
+    effectiveAsOf && rawWeeklyPlan?.as_of && rawWeeklyPlan.as_of > effectiveAsOf
+      ? null
+      : rawWeeklyPlan
   const activeBranch = weeklyPlan?.scenarios?.find(
     (b) => b.scenario_code === weeklyPlan.active_scenario_code,
   )
   const branchSlots = activeBranch?.max_slots
   let maxSlots = 0
-  if (routineStatus?.urgentOverrideActive || routineStatus?.guardChangeAlert) {
+  if (clampedRoutine?.urgentOverrideActive || clampedRoutine?.guardChangeAlert) {
     maxSlots = 0
   } else {
-    const code = (routineStatus?.nineBallCeilingCode ?? '').trim()
+    const code = (clampedRoutine?.nineBallCeilingCode ?? '').trim()
     let routineSlots: number | null = null
     if (code === '3/3') routineSlots = 6
     else if (code === '2/3') routineSlots = 4
@@ -319,6 +328,7 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
   isMultiPane: boolean
   isBlindPane: boolean
   replayCursorMs: number | null
+  effectiveAsOf?: string | null
   hasActivePositionOrPlan: boolean
   fallbackSlotGearbox: MarketSlotGearboxSnapshotDto
   yumekoSeriesVersion: number
@@ -338,6 +348,7 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
     isMultiPane,
     isBlindPane,
     replayCursorMs,
+    effectiveAsOf,
     hasActivePositionOrPlan,
     fallbackSlotGearbox,
     yumekoSeriesVersion,
@@ -350,8 +361,9 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
   const isYumekoRealInd = isYumekoRealIndicatorName(spec.name)
   const isFinInd = isFundamentalIndicatorName(spec.name)
 
-  const qmvRevKey = `${ticker}:${yumekoSeriesVersion}:${paneQmvNonce}:${fallbackSlotGearbox.maxSlots}`
-  const fundaRevKey = `${ticker}:${fundamentalsVersion}`
+  const asOfTag = effectiveAsOf ?? 'LIVE'
+  const qmvRevKey = `${ticker}:${asOfTag}:${yumekoSeriesVersion}:${paneQmvNonce}:${fallbackSlotGearbox.maxSlots}`
+  const fundaRevKey = `${ticker}:${asOfTag}:${curAdj}:${fundamentalsVersion}`
   const sumiV4CalcRev = `${qmvRevKey}:${interval}:${curAdj}:${isBlindPane ? 1 : 0}:${replayCursorMs ?? 'live'}`
 
   const extendData: Record<string, unknown> | undefined = isSumiV4SigInd
@@ -361,14 +373,15 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
         isMultiPane,
         isBlindDrill: isBlindPane,
         replayCursorMs,
+        asOf: effectiveAsOf ?? null,
         hasActivePositionOrPlan,
         marketSlotGearbox: fallbackSlotGearbox,
         calcRev: sumiV4CalcRev,
       }
     : isYumekoRealInd
-      ? { ticker, calcRev: qmvRevKey }
+      ? { ticker, asOf: effectiveAsOf ?? null, calcRev: qmvRevKey }
       : isFinInd
-        ? { ticker, calcRev: fundaRevKey }
+        ? { ticker, asOf: effectiveAsOf ?? null, calcRev: fundaRevKey }
         : undefined
 
   const signature = JSON.stringify({

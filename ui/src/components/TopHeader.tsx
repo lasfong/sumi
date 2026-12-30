@@ -49,6 +49,7 @@ import { COMPARE_COLORS } from '../chart/indicators/fundamentalIndicators'
 import { ALL_INTERVALS, QUICK_INTERVALS } from '../chart/periods'
 import {
   BUILTIN_SUMI_V4_INDICATOR_TEMPLATES,
+  resolveEffectiveActiveSlotId,
   useWorkspaceStore,
   type TimezoneMode,
 } from '../store/workspaceStore'
@@ -147,8 +148,8 @@ export const TopHeader: React.FC = () => {
   const clearCompareTickers = useWorkspaceStore((s) => s.clearCompareTickers)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
 
-  const activePane =
-    (uiMode !== 'pro' ? panes[0] : panes.find((p) => p.slotId === activeSlotId)) ?? panes[0]
+  const effectiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
+  const activePane = panes.find((p) => p.slotId === effectiveSlotId) ?? panes[0]
   const activeCompares = compareTickersBySlot[activePane.slotId] ?? []
   const [openMenu, setOpenMenu] = useState<
     'interval' | 'style' | 'templates' | 'axis' | 'layout' | 'saved' | 'data' | 'compare' | null

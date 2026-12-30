@@ -560,10 +560,11 @@ export const pathOverlay: OverlayTemplate = {
   },
 }
 
-/** Wave 5: Wide semi-transparent Highlighter marker stroke. */
+/** Wave 5: Wide semi-transparent Highlighter marker stroke (`totalStep: 2`, `drawingMode: 'continuous'` freehand drag parity with `brush`). */
 export const highlighter: OverlayTemplate = {
   name: 'highlighter',
-  totalStep: Number.MAX_SAFE_INTEGER,
+  totalStep: 2,
+  drawingMode: 'continuous',
   needDefaultPointFigure: false,
   needDefaultXAxisFigure: false,
   needDefaultYAxisFigure: false,
@@ -574,17 +575,27 @@ export const highlighter: OverlayTemplate = {
       style: 'solid',
     },
   },
-  createPointFigures: ({ coordinates }) => [
-    {
-      type: 'line',
-      attrs: { coordinates },
-      styles: {
-        color: 'rgba(251, 192, 45, 0.36)',
-        size: 14,
-        style: 'solid',
+  createPointFigures: ({ coordinates, overlay }) => {
+    if (coordinates.length < 2) {
+      return []
+    }
+    const lineStyle = (overlay?.styles as { line?: { color?: string; size?: number } } | undefined)
+      ?.line
+    return [
+      {
+        type: 'line',
+        attrs: { coordinates },
+        styles: {
+          color: lineStyle?.color ?? 'rgba(251, 192, 45, 0.36)',
+          size: lineStyle?.size ?? 14,
+          style: 'solid',
+          smooth: false,
+          lineCap: 'round',
+          lineJoin: 'round',
+        } as Record<string, unknown>,
       },
-    },
-  ],
+    ]
+  },
 }
 
 /** Wave 5: Andrews Pitchfork — 3-point median line + parallel upper/lower channel tines. */

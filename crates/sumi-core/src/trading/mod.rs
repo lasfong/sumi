@@ -35,4 +35,5 @@ pub use orders::{
 pub use portfolio::{
     ClosedTrade, DrawingTicketSync, EquityPoint, ExecutionFill, PortfolioMetrics, Position,
     RecordedCommand, RecordedCommandKind, TradingSession, extract_ticket_from_drawing,
+    is_valid_vn_board_lot_order_qty,
 };

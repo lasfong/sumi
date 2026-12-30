@@ -2711,20 +2711,36 @@ pub fn evaluate_market_store_corporate_safety_map(
     Ok(out)
 }
 
+pub const MAX_PIT_VALUATION_QUARTERS_HISTORY: usize = 72;
+const MAX_PIT_VALUATION_DAILY_BARS_HISTORY: usize = 6_000;
+
 /// Synthesizes causal Point-in-Time quarterly valuation snapshots (`P/E`, `P/B`, `EPS`, `BVPS`,
 /// `ROE`, `ROA`, `Debt/Equity`) for `sym` directly from `sumi_market.db` (`0` Yumeko DB access,
-/// `0` zero-day TradingView fundamental leak).
+/// `0` zero-day TradingView fundamental leak, up to `72` quarters = `18` years of PIT history).
 pub fn build_market_store_quarterly_valuations(
     store: &sumi_data::SqliteMarketStore,
     sym: &sumi_data::SymbolKey,
     as_of: Option<&str>,
 ) -> BridgeResult<Vec<ValuationQuarterDto>> {
-    let cutoff_ms = as_of
-        .and_then(vn_as_of_end_of_day_ms)
-        .unwrap_or(i64::MAX / 4);
+    let clean_as_of_ymd = as_of
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.get(..10).unwrap_or(s));
+    let resolved_cutoff_opt = clean_as_of_ymd.and_then(vn_as_of_end_of_day_ms);
+    let cutoff_ms = resolved_cutoff_opt.unwrap_or(i64::MAX / 4);
     let mut full_rows = store
         .query_full_pit_quarterly_fundamentals_at(&sym.symbol, cutoff_ms)
         .map_err(|e| crate::contract::BridgeError::Contract(e.to_string()))?;
+    // Enforce causal PIT cutoff (`effective_available_date <= as_of_ymd`) strictly BEFORE sorting
+    // and `.take(72)` truncation so historical Bar Replay (`2010–2023`) never leaks future quarters
+    // and never loses pre-2021 history behind later years (`[P0-02]`).
+    full_rows.retain(|r| {
+        r.base.public_visible_ts_ms <= cutoff_ms
+            && clean_as_of_ymd.is_none_or(|ymd| {
+                resolved_cutoff_opt.is_some()
+                    || sumi_data::format_ymd_utc(r.base.public_visible_ts_ms).as_str() <= ymd
+            })
+    });
     if full_rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -2741,8 +2757,8 @@ pub fn build_market_store_quarterly_valuations(
     let splits_bars = store
         .query_sourced_daily_valuation_bars(
             &sumi_data::SeriesKey::new(sym, sumi_data::Interval::D1, sumi_data::Adjustment::Splits),
-            as_of.and_then(vn_as_of_end_of_day_ms),
-            3_000,
+            resolved_cutoff_opt,
+            MAX_PIT_VALUATION_DAILY_BARS_HISTORY,
         )
         .unwrap_or_default();
     let unadj_bars = store
@@ -2752,15 +2768,19 @@ pub fn build_market_store_quarterly_valuations(
                 sumi_data::Interval::D1,
                 sumi_data::Adjustment::Unadjusted,
             ),
-            as_of.and_then(vn_as_of_end_of_day_ms),
-            3_000,
+            resolved_cutoff_opt,
+            MAX_PIT_VALUATION_DAILY_BARS_HISTORY,
         )
         .unwrap_or_default();
     let base_rows: Vec<sumi_data::EnrichedPitQuarterRow> =
         full_rows.iter().map(|r| r.base.clone()).collect();
 
-    let mut out = Vec::with_capacity(full_rows.len().min(24));
-    for (idx, full) in full_rows.iter().take(24).enumerate() {
+    let mut out = Vec::with_capacity(full_rows.len().min(MAX_PIT_VALUATION_QUARTERS_HISTORY));
+    for (idx, full) in full_rows
+        .iter()
+        .take(MAX_PIT_VALUATION_QUARTERS_HISTORY)
+        .enumerate()
+    {
         let r = &full.base;
         let x = &full.extra;
         let eval_ms = if idx == 0 {
@@ -4548,6 +4568,127 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn pit_quarterly_valuations_expands_to_72_quarters_and_filters_pit_before_truncation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            sumi_data::SqliteMarketStore::open(tmp.path().join("pit_72q_history.db")).unwrap();
+        let day_ms = 86_400_000_i64;
+        let sym = sumi_data::SymbolKey::parse("HOSE:FPT").unwrap();
+
+        // Seed 76 quarters (`2008 Q1 .. 2026 Q4`, 19 years) + matching 1D Splits & Unadjusted bars.
+        let mut pit_rows = Vec::new();
+        let mut d1_bars = Vec::new();
+        for fy in 2008..=2026 {
+            for fq in 1..=4 {
+                let (m, d) = match fq {
+                    1 => (3, 31),
+                    2 => (6, 30),
+                    3 => (9, 30),
+                    _ => (12, 31),
+                };
+                let pend_ms = NaiveDate::from_ymd_opt(fy, m, d)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp_millis();
+                let vis_ms = pend_ms + 25 * day_ms;
+                pit_rows.push(sumi_data::EnrichedPitQuarterRow {
+                    exchange: "HOSE".to_owned(),
+                    symbol: "FPT".to_owned(),
+                    fiscal_year: fy,
+                    fiscal_quarter: fq,
+                    fye_month: 12,
+                    period_end_ms: pend_ms,
+                    published_at_ms: Some(vis_ms),
+                    public_visible_ts_ms: vis_ms,
+                    equity_vnd: Some(20_000_000_000_000.0),
+                    charter_capital_vnd: Some(10_000_000_000_000.0),
+                    share_premium_vnd: Some(0.0),
+                    npat_parent_vnd: Some(1_000_000_000_000.0),
+                    npat_total_vnd: Some(1_000_000_000_000.0),
+                    eps_ttm: Some(4_000.0 + ((fy - 2008) as f64) * 100.0),
+                    eps_yoy_pct: Some(18.0),
+                    roe_pct: Some(20.0 + (fq as f64) * 0.5),
+                    net_profit_yoy_pct: Some(18.0),
+                    dilution_pct: Some(0.0),
+                    source: "vndirect_finfo_v4".to_owned(),
+                });
+                d1_bars.push(sumi_data::OhlcvBar::new(
+                    vis_ms,
+                    60_000.0,
+                    61_000.0,
+                    59_000.0,
+                    60_000.0,
+                    1_000_000.0,
+                ));
+            }
+        }
+        store
+            .upsert_enriched_pit_quarterly_fundamentals(&pit_rows, true, 500)
+            .unwrap();
+        store
+            .upsert_bars(
+                &sumi_data::SeriesKey::new(
+                    &sym,
+                    sumi_data::Interval::D1,
+                    sumi_data::Adjustment::Splits,
+                ),
+                &d1_bars,
+                "tradingview",
+                Some(true),
+            )
+            .unwrap();
+        store
+            .upsert_bars(
+                &sumi_data::SeriesKey::new(
+                    &sym,
+                    sumi_data::Interval::D1,
+                    sumi_data::Adjustment::Unadjusted,
+                ),
+                &d1_bars,
+                "tradingview",
+                Some(true),
+            )
+            .unwrap();
+
+        // 1. Live query (`as_of = None`) MUST return `72` quarters (`18` years: `Q4/2026 .. Q1/2009`), NOT `24`!
+        let live_vals = build_market_store_quarterly_valuations(&store, &sym, None).unwrap();
+        assert_eq!(live_vals.len(), MAX_PIT_VALUATION_QUARTERS_HISTORY);
+        assert_eq!(live_vals.first().unwrap().period, "Q4/2026");
+        assert_eq!(live_vals.last().unwrap().period, "Q1/2009");
+        assert!(live_vals.last().unwrap().pe.is_some());
+        assert!(live_vals.last().unwrap().pb.is_some());
+
+        // 2. Bar Replay at `2022-05-16`: Q1/2022 (vis ~2022-04-25) is visible, Q2/2022..Q4/2026 MUST be excluded,
+        //    and all 57 historical quarters (`Q1/2022` back to `Q1/2008`) MUST be returned cleanly!
+        let replay_2022 =
+            build_market_store_quarterly_valuations(&store, &sym, Some("2022-05-16")).unwrap();
+        assert_eq!(replay_2022.first().unwrap().period, "Q1/2022");
+        assert_eq!(replay_2022.last().unwrap().period, "Q1/2008");
+        assert_eq!(replay_2022.len(), 57);
+        assert!(
+            replay_2022
+                .iter()
+                .all(|q| q.content_date.as_deref().unwrap_or("") <= "2022-05-16"),
+            "Zero future BCTC quarters may leak past 2022-05-16"
+        );
+
+        // 3. Deep historical Bar Replay at `2015-08-20` (pre-2021 window): returns `Q2/2015 .. Q1/2008` (`30` quarters)
+        //    with full P/E, P/B, ROE, EPS (`0` blank FIN_* series before 2021!).
+        let replay_2015 =
+            build_market_store_quarterly_valuations(&store, &sym, Some("2015-08-20")).unwrap();
+        assert_eq!(replay_2015.first().unwrap().period, "Q2/2015");
+        assert_eq!(replay_2015.last().unwrap().period, "Q1/2008");
+        assert_eq!(replay_2015.len(), 30);
+        assert!(
+            replay_2015
+                .iter()
+                .all(|q| q.pe.is_some() && q.pb.is_some() && q.roe.is_some() && q.eps.is_some())
         );
     }
 }

@@ -1,9 +1,11 @@
 import React, { useEffect, useRef } from 'react'
 import { Briefcase, CalendarClock, CheckCircle2, Database, FileCheck2, Star } from 'lucide-react'
-import { useWorkspaceStore } from '../store/workspaceStore'
-import { isSyntheticFormulaTicker } from '../utils/vnMarket'
+import { resolveEffectiveActiveSlotId, useWorkspaceStore } from '../store/workspaceStore'
+import { resolveEffectiveCausalAsOf } from '../utils/indicatorSeriesCache'
+import { formatWeeklyFocusRoleTagVi, isSyntheticFormulaTicker } from '../utils/vnMarket'
 
 export const TopDownContextStrip: React.FC = () => {
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const yumekoStatus = useWorkspaceStore((s) => s.yumekoStatus)
@@ -12,13 +14,21 @@ export const TopDownContextStrip: React.FC = () => {
   const yumekoLoading = useWorkspaceStore((s) => s.yumekoLoading)
   const exportingKt01 = useWorkspaceStore((s) => s.exportingKt01)
   const replay = useWorkspaceStore((s) => s.replay)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
   const setYumekoAsOf = useWorkspaceStore((s) => s.setYumekoAsOf)
   const setRightTab = useWorkspaceStore((s) => s.setRightTab)
   const loadYumekoForActiveTicker = useWorkspaceStore((s) => s.loadYumekoForActiveTicker)
   const exportActiveKt01Verdict = useWorkspaceStore((s) => s.exportActiveKt01Verdict)
   const requestSeqRef = useRef(0)
 
-  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const effectiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
+  const activePane = panes.find((p) => p.slotId === effectiveSlotId) ?? panes[0]
+  const effectiveAsOf = resolveEffectiveCausalAsOf(yumekoAsOf, replay)
+  const latchedLoadAsOfRef = useRef<string | null>(effectiveAsOf)
+  if (!replay?.active || !replayPlaying) {
+    latchedLoadAsOfRef.current = effectiveAsOf
+  }
+  const loadTriggerAsOf = replay?.active && replayPlaying ? latchedLoadAsOfRef.current : effectiveAsOf
 
   useEffect(() => {
     const tk = activePane?.ticker
@@ -28,7 +38,7 @@ export const TopDownContextStrip: React.FC = () => {
     void loadYumekoForActiveTicker().finally(() => {
       if (seq !== requestSeqRef.current) return
     })
-  }, [activePane?.ticker, yumekoAsOf, replay?.active, loadYumekoForActiveTicker])
+  }, [activePane?.ticker, loadTriggerAsOf, replay?.active, loadYumekoForActiveTicker])
 
   // Suppress upstream Top-Down spoilers while an unrevealed True Blind Replay Drill is active!
   if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) {
@@ -49,14 +59,34 @@ export const TopDownContextStrip: React.FC = () => {
     contextMatchesSymbol &&
     yumekoContext?.flowProvenance === 'qmv_real' &&
     Boolean(bb?.isProviderProprietary)
-  const latestVal = contextMatchesSymbol ? (yumekoContext?.dn01Valuations?.[0] ?? null) : null
+  const rawLatestVal = contextMatchesSymbol ? (yumekoContext?.dn01Valuations?.[0] ?? null) : null
+  const latestVal =
+    rawLatestVal &&
+    (!effectiveAsOf ||
+      !rawLatestVal.contentDate ||
+      rawLatestVal.contentDate.trim().slice(0, 10) <= effectiveAsOf)
+      ? rawLatestVal
+      : null
   const holding = contextMatchesSymbol ? (yumekoContext?.dm01RealHolding ?? null) : null
-  const wl = contextMatchesSymbol ? (yumekoContext?.dm01YumekoWatchlist ?? null) : null
+  const rawWl = contextMatchesSymbol ? (yumekoContext?.dm01YumekoWatchlist ?? null) : null
+  const wl =
+    rawWl &&
+    (!effectiveAsOf || !rawWl.updatedAt || rawWl.updatedAt.trim().slice(0, 10) <= effectiveAsOf)
+      ? rawWl
+      : null
   const vm01 = contextMatchesSymbol ? (yumekoContext?.vm01Market ?? null) : null
   const asOfDates = yumekoStatus?.latestAsOfDates ?? []
   const weeklyPlanRaw = contextMatchesSymbol ? (yumekoContext?.activeWeeklyScenarioPlan ?? null) : null
+  const weeklyPlanCreatedYmd = weeklyPlanRaw?.updated_at_utc
+    ? weeklyPlanRaw.updated_at_utc.trim().slice(0, 10)
+    : null
   const weeklyPlan =
-    weeklyPlanRaw && (!yumekoAsOf || weeklyPlanRaw.as_of <= yumekoAsOf) ? weeklyPlanRaw : null
+    weeklyPlanRaw &&
+    (!effectiveAsOf ||
+      (weeklyPlanRaw.as_of <= effectiveAsOf &&
+        (!weeklyPlanCreatedYmd || weeklyPlanCreatedYmd <= effectiveAsOf)))
+      ? weeklyPlanRaw
+      : null
   const activeBranch =
     weeklyPlan?.scenarios.find((s) => s.scenario_code === weeklyPlan.active_scenario_code) ??
     weeklyPlan?.scenarios[0] ??
@@ -104,7 +134,21 @@ export const TopDownContextStrip: React.FC = () => {
           <span>{yumekoStatus?.available ? 'Yumeko RO' : 'Standalone'}</span>
         </button>
 
-        {/* 3-Scenario Weekend Plan Active Badge (PIT <= yumekoAsOf) */}
+        {replay?.active && effectiveAsOf && (
+          <span
+            data-testid="topdown-replay-pit-badge"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold shrink-0"
+            style={{
+              backgroundColor: 'var(--tv-accent-soft)',
+              color: 'var(--tv-accent-text)',
+            }}
+            title={`Đang khóa tường lửa nhân quả Point-in-Time theo con trỏ Bar Replay (${effectiveAsOf})`}
+          >
+            <span>⏪ Replay PIT: {effectiveAsOf}</span>
+          </span>
+        )}
+
+        {/* 3-Scenario Weekend Plan Active Badge (PIT <= effectiveAsOf) */}
         {weeklyPlan && activeBranch && (
           <button
             type="button"
@@ -139,7 +183,7 @@ export const TopDownContextStrip: React.FC = () => {
                 · @{focusSymPlan.symbol}{' '}
                 {focusSymPlan.second_touch_buy_low_vnd && focusSymPlan.second_touch_buy_high_vnd
                   ? `Chạm 2: ${Math.round(focusSymPlan.second_touch_buy_low_vnd).toLocaleString('en-US')}–${Math.round(focusSymPlan.second_touch_buy_high_vnd).toLocaleString('en-US')}đ`
-                  : focusSymPlan.role_tag}
+                  : formatWeeklyFocusRoleTagVi(focusSymPlan.role_tag)}
               </span>
             ) : rotationDt1Plan ? (
               <span>
@@ -289,12 +333,14 @@ export const TopDownContextStrip: React.FC = () => {
             className="px-1.5 py-0 rounded text-[11px] cursor-pointer"
             style={{
               height: 19,
-              backgroundColor: yumekoAsOf ? 'var(--tv-accent-soft)' : 'var(--tv-bg-input)',
-              color: yumekoAsOf ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
-              border: `1px solid ${yumekoAsOf ? 'var(--tv-accent)' : 'var(--tv-border)'}`,
+              backgroundColor: effectiveAsOf ? 'var(--tv-accent-soft)' : 'var(--tv-bg-input)',
+              color: effectiveAsOf ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
+              border: `1px solid ${effectiveAsOf ? 'var(--tv-accent)' : 'var(--tv-border)'}`,
             }}
           >
-            <option value="">Mới nhất (Live)</option>
+            <option value="">
+              {replay?.active && effectiveAsOf ? `⏪ Replay PIT (${effectiveAsOf})` : 'Mới nhất (Live)'}
+            </option>
             {yumekoAsOf && !asOfDates.includes(yumekoAsOf) && (
               <option value={yumekoAsOf}>{yumekoAsOf} (Khóa PIT)</option>
             )}

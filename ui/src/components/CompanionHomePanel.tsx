@@ -44,13 +44,16 @@ import {
   formatMistakeChipVi,
   formatMistakeCodeShort,
   formatPlanPriceLabel,
+  formatWeeklyFocusRoleTagVi,
   formatYmdShortDdMm,
+  inferPlanNoteStanceFromRoleTag,
   isSyntheticFormulaTicker,
   resolveCanonicalPlanNoteTicker,
   resolveEffectiveHoldingLiveMetrics,
   resolveHoldingActionTierMeta,
   timestampMsToIctYmd,
 } from '../utils/vnMarket'
+import { resolveEffectiveCausalAsOf } from '../utils/indicatorSeriesCache'
 import { ReplayControlBar } from './ReplayControlBar'
 import { FormattedAgentMarkdown } from './SumiAgentDrawer'
 
@@ -360,7 +363,14 @@ export const CompanionHomePanel: React.FC = () => {
     companionWeeklyPlan,
     refTradingDate,
   )
-  const activeWeeklyPlan = !isBlindMasked && isWeeklyPlanCurrent ? companionWeeklyPlan : null
+  const effectiveReplayAsOf = resolveEffectiveCausalAsOf(yumekoAsOf, replay)
+  const activeWeeklyPlan =
+    !isBlindMasked &&
+    isWeeklyPlanCurrent &&
+    companionWeeklyPlan &&
+    (!effectiveReplayAsOf || companionWeeklyPlan.as_of <= effectiveReplayAsOf)
+      ? companionWeeklyPlan
+      : null
 
   const mainPaneTicker = mainPane?.ticker ?? 'HOSE:FPT'
   const mainPaneShortSym = isBlindMasked
@@ -410,7 +420,8 @@ export const CompanionHomePanel: React.FC = () => {
     )
     const heldItem = shield?.holdings.find((h) => h.symbol.toUpperCase() === symUp)
     if (focusSym) {
-      setNoteStance('BUY_WATCH')
+      const localizedRoleVi = formatWeeklyFocusRoleTagVi(focusSym.role_tag)
+      setNoteStance(inferPlanNoteStanceFromRoleTag(focusSym.role_tag))
       setNoteTriggerPx(
         focusSym.second_touch_buy_high_vnd
           ? String(Math.round(focusSym.second_touch_buy_high_vnd))
@@ -421,7 +432,7 @@ export const CompanionHomePanel: React.FC = () => {
       setNoteSlPx(focusSym.stop_loss_vnd ? String(Math.round(focusSym.stop_loss_vnd)) : '')
       setNoteTpPx('')
       setNoteTextVi(
-        `${focusSym.role_tag} · ${focusSym.tranche_fraction_label}${
+        `${localizedRoleVi} · ${focusSym.tranche_fraction_label}${
           focusSym.second_touch_buy_low_vnd
             ? ` (${fmtPriceVnd(focusSym.second_touch_buy_low_vnd)}–${fmtPriceVnd(focusSym.second_touch_buy_high_vnd ?? focusSym.second_touch_buy_low_vnd)})`
             : ''
@@ -1517,12 +1528,12 @@ export const CompanionHomePanel: React.FC = () => {
                                           borderColor: 'var(--tv-border)',
                                           color: 'var(--tv-text-primary)',
                                         }}
-                                        title={`Mở biểu đồ ${fs.symbol} (${fs.role_tag} · ${fs.tranche_fraction_label})`}
+                                        title={`Mở biểu đồ ${fs.symbol} (${formatWeeklyFocusRoleTagVi(fs.role_tag)} · ${fs.tranche_fraction_label})`}
                                       >
                                         <strong>{fs.symbol}</strong>
                                         {fs.second_touch_buy_low_vnd
                                           ? ` · Mua ${fmtPriceVnd(fs.second_touch_buy_low_vnd)}–${fmtPriceVnd(fs.second_touch_buy_high_vnd ?? fs.second_touch_buy_low_vnd)}`
-                                          : ''}
+                                          : ` · ${formatWeeklyFocusRoleTagVi(fs.role_tag)}`}
                                         {fs.stop_loss_vnd
                                           ? ` · SL ${fmtPriceVnd(fs.stop_loss_vnd)}`
                                           : ''}

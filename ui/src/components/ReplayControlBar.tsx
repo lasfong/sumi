@@ -92,6 +92,16 @@ export const ReplayControlBar: React.FC = () => {
     }
   }, [])
 
+  // Pause playback automatically whenever `ReplayControlBar` unmounts (e.g. switching to WFO / 16y / Scorecard in Lab, `[P2-08]`)
+  // so remounting the chart never resumes a surprise zombie timer.
+  useEffect(() => {
+    return () => {
+      if (useWorkspaceStore.getState().replayPlaying) {
+        useWorkspaceStore.getState().setReplayPlaying(false)
+      }
+    }
+  }, [])
+
   // Deterministic playback timer driven by ReplaySpeed (0.5x..20x bars/sec, fixes `BUG-028`)
   useEffect(() => {
     if (!replay?.active || !replayPlaying) return
@@ -464,7 +474,10 @@ export const ReplayControlBar: React.FC = () => {
           <select
             aria-label="Tốc độ Bar Replay"
             value={replay.speedMultiplier}
-            onChange={(e) => void setReplaySpeed(Number(e.target.value))}
+            onChange={(e) => {
+              void setReplaySpeed(Number(e.currentTarget.value))
+              e.currentTarget.blur()
+            }}
             className="h-6 rounded px-1 text-[11px] tabular-nums cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-input)',
