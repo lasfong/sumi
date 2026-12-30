@@ -2678,16 +2678,16 @@ pub fn merge_shards_into_store(
                     .merge_agent_lessons_for_sync(&bundle.payload.agent_lessons)
                     .map_err(|e| DesktopError::Internal(e.to_string()))?;
             }
-            if !bundle.payload.recent_companion_chat.is_empty() {
-                report.merged_companion_chat += mem
-                    .merge_recent_companion_chat_for_sync(&bundle.payload.recent_companion_chat)
-                    .map_err(|e| DesktopError::Internal(e.to_string()))?;
-            }
-            // Merge `companion_chat_sessions` AFTER `recent_companion_chat` so explicit `[✎]` renamed
-            // titles (`updated_at_ms > message_ts`) always override auto-derived first-prompt titles!
+            // Merge `companion_chat_sessions` BEFORE `recent_companion_chat` so explicit `[✎]` renamed
+            // session titles exist first and are never clobbered by subsequent messages (`t_msg > t_rename`, `[P1-15]`)!
             if !bundle.payload.companion_chat_sessions.is_empty() {
                 report.merged_companion_chat_sessions += mem
                     .merge_companion_chat_sessions_for_sync(&bundle.payload.companion_chat_sessions)
+                    .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            }
+            if !bundle.payload.recent_companion_chat.is_empty() {
+                report.merged_companion_chat += mem
+                    .merge_recent_companion_chat_for_sync(&bundle.payload.recent_companion_chat)
                     .map_err(|e| DesktopError::Internal(e.to_string()))?;
             }
             if let Some(ref custom_md) = bundle.payload.custom_trader_profile_md {
@@ -8140,5 +8140,82 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    #[test]
+    fn p1_15_renamed_chat_session_followed_by_new_messages_preserves_custom_title_on_fresh_device_sync()
+     {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let ws_a = WorkspaceStore::open(dir_a.path().join("sumi_workspace.db")).unwrap();
+        let ws_b = WorkspaceStore::open(dir_b.path().join("sumi_workspace.db")).unwrap();
+        let mem_a =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(dir_a.path())), None).unwrap();
+
+        // 1. Device A creates session at t0, renames `[✎]` to `"Kế hoạch FPT T12"` at t1
+        let created = mem_a
+            .create_companion_chat_session(None, 1_767_100_001_000)
+            .unwrap();
+        let renamed = mem_a
+            .rename_companion_chat_session(
+                &created.session_key,
+                "Kế hoạch FPT T12",
+                1_767_100_010_000,
+            )
+            .unwrap();
+        assert_eq!(renamed.title, "Kế hoạch FPT T12");
+
+        // 2. User sends new user + assistant messages in THAT SAME session at t2 > t1 BEFORE syncing!
+        mem_a
+            .append_companion_chat_message(&CompanionChatMessageDto {
+                message_id: "m_u_post_rename".to_owned(),
+                session_key: created.session_key.clone(),
+                role: "user".to_owned(),
+                symbol_context: Some("HOSE:FPT".to_owned()),
+                trading_date: "2026-12-30".to_owned(),
+                content_markdown: "@FPT có mua thêm được không?".to_owned(),
+                engine_source: "user".to_owned(),
+                intent_code: Some("pretrade_symbol_check".to_owned()),
+                action_chips: Vec::new(),
+                agent_action_chips: Vec::new(),
+                referenced_skills: Vec::new(),
+                created_at_ms: 1_767_100_050_000,
+            })
+            .unwrap();
+        mem_a
+            .append_companion_chat_message(&CompanionChatMessageDto {
+                message_id: "m_a_post_rename".to_owned(),
+                session_key: created.session_key.clone(),
+                role: "assistant".to_owned(),
+                symbol_context: Some("HOSE:FPT".to_owned()),
+                trading_date: "2026-12-30".to_owned(),
+                content_markdown: "Chờ kiểm định lại vùng Flip-Zone trước khi gia tăng.".to_owned(),
+                engine_source: "deterministic_offline".to_owned(),
+                intent_code: Some("pretrade_symbol_check".to_owned()),
+                action_chips: Vec::new(),
+                agent_action_chips: Vec::new(),
+                referenced_skills: Vec::new(),
+                created_at_ms: 1_767_100_051_000,
+            })
+            .unwrap();
+
+        // 3. Export full `SumiWorkspaceBundleV1` from Device A and merge into fresh empty Device B
+        let bundle = SumiWorkspaceBundleV1::build_from_store(&ws_a, "device_a").unwrap();
+        let rep = merge_bundle_into_store(&ws_b, &bundle, dir_b.path()).unwrap();
+        assert!(rep.merged_companion_chat_sessions >= 1);
+        assert_eq!(rep.merged_companion_chat, 2);
+
+        let mem_b =
+            SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(dir_b.path())), None).unwrap();
+        let sessions_b = mem_b.list_companion_chat_sessions(50).unwrap();
+        let target_b = sessions_b
+            .iter()
+            .find(|s| s.session_key == created.session_key)
+            .expect("synced session must exist on Device B");
+        assert_eq!(
+            target_b.title, "Kế hoạch FPT T12",
+            "Custom renamed `[✎]` session title MUST NOT be overwritten by post-rename message snippet!"
+        );
+        assert_eq!(target_b.message_count, 2);
     }
 }

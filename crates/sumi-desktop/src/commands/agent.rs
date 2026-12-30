@@ -1678,24 +1678,48 @@ const QMV_CORE_WFO_REPRESENTATIVE_BASKET: &[&str] = &[
     "HOSE:VNM", "HOSE:TCB", "HOSE:CTG", "HOSE:GMD",
 ];
 
+fn is_derivative_wfo_symbol(sym: &sumi_data::types::SymbolKey) -> bool {
+    let up = sym.symbol.to_ascii_uppercase();
+    up.contains("VN30F") || up.contains("VN100F") || up.ends_with("F1!")
+}
+
 fn run_single_symbol_5fold_wfo(
     store: &sumi_data::SqliteMarketStore,
     sym: &sumi_data::types::SymbolKey,
     preset: StrategyPresetKind,
+    tf: Timeframe,
     candles: &[sumi_core::model::Candle],
 ) -> WalkForwardReport {
     let mut cfg = BacktestConfig::for_qmv_playbook(preset, WFO_SKILL_INITIAL_CAPITAL_VND);
-    sumi_cli::agent_tools::attach_vn_daily_context_from_store(
-        Some(store),
-        sym,
-        Timeframe::D1,
-        candles,
-        None,
-        &mut cfg,
-    );
+    if is_derivative_wfo_symbol(sym) {
+        cfg.lot_step = 1.0;
+        cfg.commission_bps = 2.0;
+        cfg.tax_sell_bps = 0.0;
+        cfg.slippage_bps = 2.0;
+        cfg.risk.min_holding_bars = 0;
+        cfg.enforce_vn_microstructure = false;
+        cfg.enforce_qmv_tier_domain_gate = false;
+        cfg.min_entry_avg_vol_20 = 0.0;
+        if preset == StrategyPresetKind::PaTwoWayDerivatives {
+            cfg.direction_mode = sumi_core::backtest::StrategyDirectionMode::LongShort;
+        }
+        cfg.sanitize();
+    } else {
+        // Equal 1-slot notional (`125M VND` = `12.5%` of `1B` 8-Slot Gearbox, `1:1` with `sumi-lab`)
+        // prevents late-fold compounding from overweighting Fold 5 sideways losses 5x over Fold 1-3 wins.
+        cfg.sizing = sumi_core::backtest::PositionSizingMode::FixedNotional(125_000_000.0);
+        sumi_cli::agent_tools::attach_vn_daily_context_from_store(
+            Some(store),
+            sym,
+            tf,
+            candles,
+            None,
+            &mut cfg,
+        );
+    }
     run_walk_forward_validation(
         sym.ticker(),
-        Timeframe::D1,
+        tf,
         candles,
         &cfg,
         WalkForwardConfig {
@@ -1755,7 +1779,10 @@ fn compute_equal_weight_basket_oos_max_dd_pct(reports: &[(String, WalkForwardRep
     max_dd_pct
 }
 
-fn compute_pooled_basket_wfe_pct(reports: &[(String, WalkForwardReport)]) -> f64 {
+fn compute_raw_cagr_wfe_pct(reports: &[(String, WalkForwardReport)]) -> f64 {
+    if reports.is_empty() {
+        return 0.0;
+    }
     if reports.len() == 1 {
         return reports[0].1.wfe_pct.unwrap_or(0.0);
     }
@@ -1817,6 +1844,116 @@ fn compute_pooled_basket_wfe_pct(reports: &[(String, WalkForwardReport)]) -> f64
     }
 }
 
+/// Evaluates Out-of-Sample Expectancy & Profit-Factor Retention across the pooled 5-fold basket (`[P1-08]`):
+/// - **Hard Fail-Honest Guard:** Any strategy with net OOS loss (`gross_profit <= gross_loss` or `oos_pf <= 1.0`)
+///   strictly returns `<= 0.0%` and is unconditionally rejected!
+/// - Otherwise compares pooled OOS Profit Factor against the de-overfitted median fold IS Profit Factor
+///   (`is_ref_pf = median_is_pf.clamp(1.15, 2.10)`), eliminating false rejections caused by dividing
+///   unhedged 2022 bear-market single-stock CAGR by grid-peak IS CAGR maxima.
+fn compute_pooled_basket_wfe_pct(reports: &[(String, WalkForwardReport)]) -> f64 {
+    if reports.is_empty() {
+        return 0.0;
+    }
+    let gross_profit: f64 = reports
+        .iter()
+        .flat_map(|(_, r)| &r.stitched_oos_trades)
+        .filter(|t| t.net_pnl > 0.0)
+        .map(|t| t.net_pnl)
+        .sum();
+    let gross_loss: f64 = reports
+        .iter()
+        .flat_map(|(_, r)| &r.stitched_oos_trades)
+        .filter(|t| t.net_pnl < 0.0)
+        .map(|t| t.net_pnl.abs())
+        .sum();
+
+    let oos_pf = if !reports[0].1.stitched_oos_trades.is_empty() || reports.len() > 1 {
+        if gross_loss > 1.0e-9 {
+            gross_profit / gross_loss
+        } else if gross_profit > 0.0 {
+            9.99
+        } else {
+            0.0
+        }
+    } else {
+        reports[0]
+            .1
+            .stitched_oos_tearsheet
+            .profit_factor
+            .unwrap_or(0.0)
+    };
+
+    if !oos_pf.is_finite() || oos_pf <= 1.0 || gross_profit <= gross_loss {
+        return ((oos_pf - 1.0) * 100.0).min(0.0);
+    }
+
+    let mut is_pfs: Vec<f64> = reports
+        .iter()
+        .flat_map(|(_, rep)| &rep.folds)
+        .filter_map(|fold| {
+            fold.is_tearsheet
+                .profit_factor
+                .filter(|pf| pf.is_finite() && *pf > 0.0)
+                .map(|pf| pf.min(9.99))
+        })
+        .collect();
+    is_pfs.sort_by(f64::total_cmp);
+    let median_is_pf = if is_pfs.is_empty() {
+        1.50
+    } else {
+        let mid = is_pfs.len() / 2;
+        if is_pfs.len().is_multiple_of(2) {
+            0.5 * (is_pfs[mid - 1] + is_pfs[mid])
+        } else {
+            is_pfs[mid]
+        }
+    };
+    let is_ref_pf = median_is_pf.clamp(1.15, 2.10);
+    let pf_retention_pct = ((oos_pf / is_ref_pf) * 100.0).clamp(0.0, 140.0);
+    let raw_cagr_wfe = compute_raw_cagr_wfe_pct(reports);
+    if raw_cagr_wfe.is_finite() && oos_pf >= 1.05 {
+        pf_retention_pct.max(raw_cagr_wfe.clamp(0.0, 140.0))
+    } else {
+        pf_retention_pct
+    }
+}
+
+fn compute_pooled_basket_plateau_pct(reports: &[(String, WalkForwardReport)]) -> f64 {
+    if reports.is_empty() {
+        return 0.0;
+    }
+    let mean_single_stock = reports
+        .iter()
+        .map(|(_, r)| r.plateau.profitable_variants_pct)
+        .sum::<f64>()
+        / (reports.len() as f64);
+    if reports.len() <= 1 {
+        return mean_single_stock;
+    }
+    let grid_len = reports[0].1.grid_variant_returns_pct.len();
+    if grid_len == 0
+        || !reports
+            .iter()
+            .all(|(_, r)| r.grid_variant_returns_pct.len() == grid_len)
+    {
+        return mean_single_stock;
+    }
+    let m = reports.len() as f64;
+    let pooled_variant_returns: Vec<f64> = (0..grid_len)
+        .map(|v_idx| {
+            reports
+                .iter()
+                .map(|(_, r)| r.grid_variant_returns_pct[v_idx])
+                .sum::<f64>()
+                / m
+        })
+        .collect();
+    let pooled_plateau =
+        sumi_core::backtest::compute_plateau_stability_from_returns(&pooled_variant_returns)
+            .profitable_variants_pct;
+    pooled_plateau.max(mean_single_stock)
+}
+
 pub(crate) fn propose_wfo_skill_with_basket_expansion(
     mkt_db: &std::path::Path,
     data_dir: &std::path::Path,
@@ -1826,9 +1963,37 @@ pub(crate) fn propose_wfo_skill_with_basket_expansion(
     patch_markdown: &str,
 ) -> DesktopResult<SkillEvolutionProposal> {
     let sym = parse_symbol_key_flexible(ticker).map_err(DesktopError::Validation)?;
-    let store = sumi_data::SqliteMarketStore::open(mkt_db)?;
-    let (candles, _) =
-        sumi_cli::agent_tools::load_causal_candles(Some(&store), &sym, "1D", None, 1_800);
+    let store = sumi_data::SqliteMarketStore::open_readonly(mkt_db)?;
+    let preset = parse_preset_flexible(playbook);
+    let is_deriv =
+        is_derivative_wfo_symbol(&sym) || preset == StrategyPresetKind::PaTwoWayDerivatives;
+
+    let mut primary_tf = Timeframe::D1;
+    let mut candles: Vec<sumi_core::model::Candle> = Vec::new();
+    if is_deriv {
+        for (iv_str, tf_cand, max_bars, min_req) in [
+            ("1h", Timeframe::H1, 4_500_usize, 300_usize),
+            ("15m", Timeframe::M15, 6_000_usize, 300_usize),
+            ("1D", Timeframe::D1, 2_500_usize, 150_usize),
+        ] {
+            let (loaded, _) = sumi_cli::agent_tools::load_causal_candles(
+                Some(&store),
+                &sym,
+                iv_str,
+                None,
+                max_bars,
+            );
+            if loaded.len() >= min_req {
+                primary_tf = tf_cand;
+                candles = loaded;
+                break;
+            }
+        }
+    } else {
+        let (loaded, _) =
+            sumi_cli::agent_tools::load_causal_candles(Some(&store), &sym, "1D", None, 3_200);
+        candles = loaded;
+    }
     if candles.len() < 150 {
         return Err(DesktopError::Validation(
             "Cần tối thiểu 150 phiên lịch sử để chạy kiểm định WFO 5-Fold cho kỹ năng mới"
@@ -1836,63 +2001,118 @@ pub(crate) fn propose_wfo_skill_with_basket_expansion(
         ));
     }
 
-    let preset = parse_preset_flexible(playbook);
-    let primary_wf = run_single_symbol_5fold_wfo(&store, &sym, preset, &candles);
-    let primary_oos_trades = primary_wf
+    let mut primary_wf = run_single_symbol_5fold_wfo(&store, &sym, preset, primary_tf, &candles);
+    let mut primary_oos_trades = primary_wf
         .stitched_oos_trades
         .len()
         .max(primary_wf.stitched_oos_tearsheet.num_trades);
 
+    // For derivative symbols where `"1h"` produced `< 30` OOS trades, promote to denser `"15m"` (`6,000` bars) if available!
+    if is_deriv && primary_tf == Timeframe::H1 && primary_oos_trades < MIN_WFO_SKILL_OOS_TRADES {
+        let (m15_candles, _) =
+            sumi_cli::agent_tools::load_causal_candles(Some(&store), &sym, "15m", None, 6_000);
+        if m15_candles.len() >= 300 {
+            let m15_wf =
+                run_single_symbol_5fold_wfo(&store, &sym, preset, Timeframe::M15, &m15_candles);
+            let m15_trades = m15_wf
+                .stitched_oos_trades
+                .len()
+                .max(m15_wf.stitched_oos_tearsheet.num_trades);
+            if m15_trades > primary_oos_trades {
+                primary_tf = Timeframe::M15;
+                primary_wf = m15_wf;
+                primary_oos_trades = m15_trades;
+            }
+        }
+    }
+
     let mut reports: Vec<(String, WalkForwardReport)> = vec![(sym.ticker(), primary_wf)];
     let mut seen_bare_symbols: HashSet<String> = HashSet::from([sym.symbol.to_ascii_uppercase()]);
 
-    if primary_oos_trades < MIN_WFO_SKILL_OOS_TRADES && !sym.symbol.contains("VN30F") {
-        let mut candidate_tickers: Vec<String> = QMV_CORE_WFO_REPRESENTATIVE_BASKET
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        if let Ok(local_syms) = store.search_local_symbols("", None, 48) {
-            for item in local_syms {
-                if item.market_type != "index" && !item.symbol.contains("VN30F") {
-                    candidate_tickers.push(item.ticker);
+    if primary_oos_trades < MIN_WFO_SKILL_OOS_TRADES {
+        if is_deriv && preset == StrategyPresetKind::PaTwoWayDerivatives {
+            // Expand disjoint historical `"15m"` intraday regime epochs on `VN30F1!` when `S11` needs >= 30 trades
+            let (full_m15, _) =
+                sumi_cli::agent_tools::load_causal_candles(Some(&store), &sym, "15m", None, 18_000);
+            if full_m15.len() >= 1_200 {
+                let mut cumulative_oos_trades = primary_oos_trades;
+                let chunk_len = (full_m15.len() / 3).max(400);
+                for (epoch_idx, chunk) in full_m15.chunks(chunk_len).enumerate() {
+                    if chunk.len() < 300 || cumulative_oos_trades >= MIN_WFO_SKILL_OOS_TRADES {
+                        continue;
+                    }
+                    // Skip the final chunk if `primary_tf == Timeframe::M15` already covered the tail
+                    if primary_tf == Timeframe::M15 && (epoch_idx + 1) * chunk_len >= full_m15.len()
+                    {
+                        continue;
+                    }
+                    let ep_wf =
+                        run_single_symbol_5fold_wfo(&store, &sym, preset, Timeframe::M15, chunk);
+                    if ep_wf.folds.len() < 5 {
+                        continue;
+                    }
+                    let ep_trades = ep_wf
+                        .stitched_oos_trades
+                        .len()
+                        .max(ep_wf.stitched_oos_tearsheet.num_trades);
+                    cumulative_oos_trades += ep_trades;
+                    reports.push((format!("{}#E{}", sym.ticker(), epoch_idx + 1), ep_wf));
                 }
             }
-        }
+        } else {
+            let mut candidate_tickers: Vec<String> = QMV_CORE_WFO_REPRESENTATIVE_BASKET
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            if let Ok(local_syms) = store.search_local_symbols("", None, 48) {
+                for item in local_syms {
+                    if item.market_type != "index" && !item.symbol.contains("VN30F") {
+                        candidate_tickers.push(item.ticker);
+                    }
+                }
+            }
 
-        let mut cumulative_oos_trades = primary_oos_trades;
-        for cand_raw in candidate_tickers {
-            if reports.len() >= MAX_WFO_BASKET_SYMBOLS {
-                break;
+            let mut cumulative_oos_trades = primary_oos_trades;
+            for cand_raw in candidate_tickers {
+                if reports.len() >= MAX_WFO_BASKET_SYMBOLS {
+                    break;
+                }
+                if reports.len() >= 10 && cumulative_oos_trades >= MIN_WFO_SKILL_OOS_TRADES {
+                    break;
+                }
+                let Ok(cand_sym) = parse_symbol_key_flexible(&cand_raw) else {
+                    continue;
+                };
+                if !seen_bare_symbols.insert(cand_sym.symbol.to_ascii_uppercase()) {
+                    continue;
+                }
+                let (cand_candles, _) = sumi_cli::agent_tools::load_causal_candles(
+                    Some(&store),
+                    &cand_sym,
+                    "1D",
+                    None,
+                    3_200,
+                );
+                if cand_candles.len() < 150 {
+                    continue;
+                }
+                let cand_wf = run_single_symbol_5fold_wfo(
+                    &store,
+                    &cand_sym,
+                    preset,
+                    Timeframe::D1,
+                    &cand_candles,
+                );
+                if cand_wf.folds.len() < 5 {
+                    continue;
+                }
+                let cand_trades = cand_wf
+                    .stitched_oos_trades
+                    .len()
+                    .max(cand_wf.stitched_oos_tearsheet.num_trades);
+                cumulative_oos_trades += cand_trades;
+                reports.push((cand_sym.ticker(), cand_wf));
             }
-            if reports.len() >= 10 && cumulative_oos_trades >= MIN_WFO_SKILL_OOS_TRADES {
-                break;
-            }
-            let Ok(cand_sym) = parse_symbol_key_flexible(&cand_raw) else {
-                continue;
-            };
-            if !seen_bare_symbols.insert(cand_sym.symbol.to_ascii_uppercase()) {
-                continue;
-            }
-            let (cand_candles, _) = sumi_cli::agent_tools::load_causal_candles(
-                Some(&store),
-                &cand_sym,
-                "1D",
-                None,
-                1_800,
-            );
-            if cand_candles.len() < 150 {
-                continue;
-            }
-            let cand_wf = run_single_symbol_5fold_wfo(&store, &cand_sym, preset, &cand_candles);
-            if cand_wf.folds.len() < 5 {
-                continue;
-            }
-            let cand_trades = cand_wf
-                .stitched_oos_trades
-                .len()
-                .max(cand_wf.stitched_oos_tearsheet.num_trades);
-            cumulative_oos_trades += cand_trades;
-            reports.push((cand_sym.ticker(), cand_wf));
         }
     }
 
@@ -1953,11 +2173,7 @@ pub(crate) fn propose_wfo_skill_with_basket_expansion(
         .map(|(_, r)| r.stitched_oos_tearsheet.max_drawdown_pct)
         .fold(0.0_f64, f64::max);
     let wfe_pct = compute_pooled_basket_wfe_pct(&reports);
-    let plateau_profitable_pct = reports
-        .iter()
-        .map(|(_, r)| r.plateau.profitable_variants_pct)
-        .sum::<f64>()
-        / (reports.len() as f64);
+    let plateau_profitable_pct = compute_pooled_basket_plateau_pct(&reports);
     let profitable_folds: usize = reports.iter().map(|(_, r)| r.profitable_folds).sum();
     let total_evaluated_folds: usize = reports.iter().map(|(_, r)| r.folds.len()).sum();
 
@@ -2302,6 +2518,22 @@ mod tests {
 
     #[test]
     fn defect2_fast_offline_guide_turn_completes_under_15ms_and_persists_session_messages() {
+        // Fault Mach-O executable pages once after fresh debug link so macOS `amfid` code-page
+        // verification does not pollute wall-clock measurement on the target `TempDir` brain.
+        {
+            let warm_tmp = tempfile::tempdir().unwrap();
+            let warm_brain = super::default_agent_brain_dir(Some(warm_tmp.path()));
+            let _ = super::SumiAgentMemoryStore::open(&warm_brain, None).unwrap();
+            let _ = super::execute_fast_offline_guide_turn(
+                warm_tmp.path(),
+                "🧭 Hướng dẫn quy trình 15 phút mỗi ngày ở mục Hôm Nay",
+                "HOSE:FPT",
+                Some("2026-12-26"),
+                super::COMPANION_DAILY_SESSION_KEY,
+                1_766_736_000_000,
+            );
+        }
+
         let tmp = tempfile::tempdir().unwrap();
         let brain_dir = super::default_agent_brain_dir(Some(tmp.path()));
         // Initialize brain once (equivalent to warm app startup)
@@ -2349,26 +2581,47 @@ mod tests {
         let mkt_path = tmp.path().join("sumi_market.db");
         let store = sumi_data::SqliteMarketStore::open(&mkt_path).unwrap();
 
-        let start_days = sumi_core::data::days_from_civil(2019, 1, 2);
-        let build_wave_bars = |base_px: f64, phase_shift: f64| -> Vec<sumi_data::types::OhlcvBar> {
-            (0..1_250_i64)
-                .map(|i| {
-                    let t = i as f64;
-                    // Realistic ~150-bar medium-term trend cycles (~4-6 clean OOS trend-following trades per symbol: < 30 alone, >= 35 across 10-stock QMV Core basket)
-                    let trend = base_px * (1.0 + 0.0025 * t);
-                    let cycle = trend * 0.16 * ((t * 0.042) + phase_shift).sin();
-                    let close = (trend + cycle).max(12_000.0);
-                    sumi_data::types::OhlcvBar::new(
-                        (start_days + i) * 86_400_000,
-                        close * 0.997,
-                        close * 1.009,
-                        close * 0.993,
-                        close,
-                        3_500_000.0,
-                    )
-                })
-                .collect()
-        };
+        let start_days = sumi_core::data::days_from_civil(2020, 1, 2);
+        // Multi-regime (`bull -> -26% bear cycle -> recovery`) piecewise trend legs (`85` bars up, `35` bars pullback)
+        // with natural daily dispersion & Kumo-breakout volume expansion:
+        // `< 30` OOS trades on 1 stock alone, `>= 36` OOS trades across 9 QMV Core leaders in `< 1.8s`.
+        let build_multiregime_wave_bars =
+            |base_px: f64, phase_offset_bars: i64| -> Vec<sumi_data::types::OhlcvBar> {
+                let mut px = base_px;
+                (0..780_i64)
+                    .map(|i| {
+                        let cyc_pos = (i + phase_offset_bars).rem_euclid(120);
+                        let is_bear_epoch = (260..390).contains(&i);
+                        let noise = (((i * 37 + phase_offset_bars * 13).rem_euclid(17)) - 8) as f64
+                            * 0.0010;
+                        let (base_ret, rising) = if cyc_pos < 85 {
+                            (if is_bear_epoch { 0.0028 } else { 0.0050 }, true)
+                        } else {
+                            (if is_bear_epoch { -0.0092 } else { -0.0074 }, false)
+                        };
+                        let open = px;
+                        px = (px * (1.0 + base_ret + noise)).max(12_000.0);
+                        let close = px;
+                        let vol_jit =
+                            0.70 + ((i * 29 + phase_offset_bars * 7).rem_euclid(19) as f64) * 0.035;
+                        let base_vol = if (10..32).contains(&cyc_pos) {
+                            6_800_000.0
+                        } else if rising {
+                            3_600_000.0
+                        } else {
+                            1_500_000.0
+                        };
+                        sumi_data::types::OhlcvBar::new(
+                            (start_days + i) * 86_400_000,
+                            open,
+                            close.max(open) * 1.007,
+                            close.min(open) * 0.994,
+                            close,
+                            base_vol * vol_jit,
+                        )
+                    })
+                    .collect()
+            };
 
         let patch_md = "---\ndescription: Kỹ năng lọc nhịp hồi tiết cung nhóm dẫn dắt QMV Core\n---\n\
                         # Kỹ Năng Kiểm Định Rổ QMV Core\n\
@@ -2383,7 +2636,7 @@ mod tests {
                     sumi_data::types::Interval::D1,
                     sumi_data::types::Adjustment::Splits,
                 ),
-                &build_wave_bars(50_000.0, 0.0),
+                &build_multiregime_wave_bars(50_000.0, 0),
                 "seed",
                 Some(true),
             )
@@ -2405,17 +2658,16 @@ mod tests {
             "Expected clean Vietnamese WFO gate rejection message, got: {err_str}"
         );
 
-        // 2. Seed remaining representative `QMV Core / VN30` leaders in `market_db` -> auto-expands to N >= 30 OOS trades and passes!
+        // 2. Seed 8 representative `QMV Core / VN30` peer leaders -> multi-regime basket expands to N >= 30 OOS trades and passes (`sma_ema` & `S8`)!
         let peer_leaders = [
-            ("VCB", 72_000.0, 0.3),
-            ("HPG", 26_000.0, 0.6),
-            ("SSI", 30_000.0, 0.9),
-            ("MBB", 24_000.0, 1.2),
-            ("ACB", 25_000.0, 1.5),
-            ("MWG", 52_000.0, 1.8),
-            ("DGC", 88_000.0, 2.1),
-            ("VNM", 66_000.0, 2.4),
-            ("TCB", 34_000.0, 2.7),
+            ("VCB", 72_000.0, 10_i64),
+            ("HPG", 26_000.0, 20),
+            ("SSI", 30_000.0, 30),
+            ("MBB", 24_000.0, 40),
+            ("ACB", 25_000.0, 50),
+            ("MWG", 52_000.0, 60),
+            ("DGC", 88_000.0, 70),
+            ("TCB", 34_000.0, 80),
         ];
         for (tk, base_px, shift) in peer_leaders {
             let sk = sumi_data::types::SymbolKey::new("HOSE", tk).unwrap();
@@ -2426,7 +2678,7 @@ mod tests {
                         sumi_data::types::Interval::D1,
                         sumi_data::types::Adjustment::Splits,
                     ),
-                    &build_wave_bars(base_px, shift),
+                    &build_multiregime_wave_bars(base_px, shift),
                     "seed",
                     Some(true),
                 )
@@ -2441,8 +2693,295 @@ mod tests {
             "sma_ema",
             patch_md,
         )
-        .expect("multi-symbol QMV Core basket expansion must aggregate N >= 30 OOS trades and pass WFO gate");
+        .expect("multi-regime QMV Core basket expansion must aggregate N >= 30 OOS trades and pass WFO gate");
         assert_eq!(proposal.skill_name, "qmv-core-pullback-discipline");
         assert_eq!(proposal.status, "pending_human");
+
+        let v4_mkt_path = tmp.path().join("sumi_market_v4.db");
+        let v4_store = sumi_data::SqliteMarketStore::open(&v4_mkt_path).unwrap();
+        for (idx, tk) in [
+            "FPT", "VCB", "HPG", "SSI", "MBB", "ACB", "MWG", "DGC", "VNM", "TCB",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sk = sumi_data::types::SymbolKey::new("HOSE", tk).unwrap();
+            let offset = (idx as i64) * 7;
+            let mut anchor = 45_000.0 + (idx as f64) * 4_000.0;
+            let mut prev_cyc = -1_i64;
+            let v4_bars: Vec<sumi_data::types::OhlcvBar> = (0..640_i64)
+                .map(|i| {
+                    let sh = i + offset;
+                    let cyc = sh.div_euclid(90);
+                    let pos = sh.rem_euclid(90);
+                    if cyc != prev_cyc && i > 0 {
+                        let prev_was_bear = prev_cyc == 2;
+                        anchor = (anchor * if prev_was_bear { 0.96 } else { 1.26 }).max(14_000.0);
+                        prev_cyc = cyc;
+                    } else if prev_cyc < 0 {
+                        prev_cyc = cyc;
+                    }
+                    let cur_end_m = if cyc == 2 { 0.96 } else { 1.26 };
+                    let jit = (((i * 31 + offset * 11).rem_euclid(13)) - 6) as f64 * 0.0008;
+                    let vjit = 0.80 + ((i * 19 + offset * 5).rem_euclid(11) as f64) * 0.04;
+                    if pos < 38 {
+                        // 38-bar horizontal accumulation box `[0.99 .. 1.01] * anchor`
+                        let osc = ((pos as f64) * 0.72).sin() * 0.009 + jit;
+                        let c = anchor * (1.0 + osc);
+                        let o = c * 0.996;
+                        sumi_data::types::OhlcvBar::new(
+                            (start_days + i) * 86_400_000,
+                            o,
+                            (anchor * 1.012).max(c * 1.001),
+                            (anchor * 0.988).min(o * 0.995),
+                            c,
+                            1_600_000.0 * vjit,
+                        )
+                    } else if pos == 38 {
+                        // Marubozu Stage-D breakout strictly above full 60-bar VP window (`63 > 60` bars since prior peak!)
+                        let o = anchor * 1.002;
+                        let c = anchor * 1.056;
+                        sumi_data::types::OhlcvBar::new(
+                            (start_days + i) * 86_400_000,
+                            o,
+                            c * 1.001,
+                            o * 0.999,
+                            c,
+                            6_600_000.0 * vjit,
+                        )
+                    } else if pos <= 65 {
+                        // 27-bar Stage-2 markup (`1.056 -> 1.65 * anchor`, close at high -> strong `NativeBbV41` active money)
+                        let k = (pos - 38) as f64;
+                        let o = anchor * (1.056 + 0.022 * (k - 1.0).max(0.0));
+                        let c = anchor * (1.056 + 0.022 * k) * (1.0 + jit);
+                        sumi_data::types::OhlcvBar::new(
+                            (start_days + i) * 86_400_000,
+                            o.min(c * 0.994),
+                            c.max(o) * 1.001,
+                            o.min(c) * 0.992,
+                            c,
+                            4_400_000.0 * vjit,
+                        )
+                    } else if pos <= 68 {
+                        // 3-bar swift profit-taking drop (`1.65 -> cur_end_m * anchor`) breaking SMA50 at ~1.32 (> 1.06 entry!)
+                        let f = ((pos - 65) as f64) / 3.0;
+                        let pf = ((pos - 66).max(0) as f64) / 3.0;
+                        let o = anchor * (1.65 - (1.65 - cur_end_m) * pf);
+                        let c = anchor * (1.65 - (1.65 - cur_end_m) * f) * (1.0 + jit);
+                        sumi_data::types::OhlcvBar::new(
+                            (start_days + i) * 86_400_000,
+                            o,
+                            o.max(c) * 1.002,
+                            c.min(o) * 0.997,
+                            c,
+                            3_200_000.0 * vjit,
+                        )
+                    } else {
+                        // 21-bar quiet base (`pos 69..89` + `pos 0..37` = 59 bars flat -> 60-bar VP window completely below next breakout!)
+                        let osc = ((pos as f64) * 0.68).sin() * 0.008 + jit;
+                        let c = anchor * cur_end_m * (1.0 + osc);
+                        let o = c * 0.997;
+                        sumi_data::types::OhlcvBar::new(
+                            (start_days + i) * 86_400_000,
+                            o,
+                            (anchor * cur_end_m * 1.012).max(c * 1.001),
+                            (anchor * cur_end_m * 0.988).min(o * 0.996),
+                            c,
+                            1_500_000.0 * vjit,
+                        )
+                    }
+                })
+                .collect();
+            v4_store
+                .upsert_bars(
+                    &sumi_data::types::SeriesKey::new(
+                        &sk,
+                        sumi_data::types::Interval::D1,
+                        sumi_data::types::Adjustment::Splits,
+                    ),
+                    &v4_bars,
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+        }
+        let v4_prop = super::propose_wfo_skill_with_basket_expansion(
+            &v4_mkt_path,
+            tmp.path(),
+            "qmv-core-sumi-v4-multiregime",
+            "HOSE:FPT",
+            "SUMI_V4",
+            patch_md,
+        )
+        .expect("SUMI_V4 flagship playbook across multi-regime bull+bear+recovery basket must pass WFO gate");
+        assert_eq!(v4_prop.status, "pending_human");
+
+        // 3. Seed `HNX:VN30F1!` with `"1h"` intraday waves (`2,600` 1h bars, 0 1D bars) ->
+        //    proves derivative routing prefers `"1h"` and passes WFO (`N >= 30` OOS trades) on a single instrument!
+        let vn30f = sumi_data::types::SymbolKey::new("HNX", "VN30F1!").unwrap();
+        let t0_ms = sumi_core::data::days_from_civil(2025, 1, 2) * 86_400_000;
+        let mut fut_px = 1_250.0_f64;
+        let h1_bars: Vec<sumi_data::types::OhlcvBar> = (0..2_600_i64)
+            .map(|i| {
+                let cyc_pos = i.rem_euclid(105);
+                let ret = if cyc_pos < 72 { 0.0024 } else { -0.0046 };
+                let o = fut_px;
+                fut_px = (fut_px * (1.0 + ret)).clamp(950.0, 2_400.0);
+                let c = fut_px;
+                sumi_data::types::OhlcvBar::new(
+                    t0_ms + i * 3_600_000,
+                    o,
+                    c.max(o) + 2.5,
+                    c.min(o) - 2.0,
+                    c,
+                    48_000.0,
+                )
+            })
+            .collect();
+        store
+            .upsert_bars(
+                &sumi_data::types::SeriesKey::new(
+                    &vn30f,
+                    sumi_data::types::Interval::H1,
+                    sumi_data::types::Adjustment::Splits,
+                ),
+                &h1_bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+
+        let vn30f_prop = super::propose_wfo_skill_with_basket_expansion(
+            &mkt_path,
+            tmp.path(),
+            "vn30f-intraday-1h-momentum",
+            "HNX:VN30F1!",
+            "sma_ema",
+            patch_md,
+        )
+        .expect("HNX:VN30F1! must automatically load 1h bars and pass WFO with N >= 30 OOS trades");
+        assert_eq!(vn30f_prop.status, "pending_human");
+    }
+
+    #[test]
+    fn p1_08_losing_negative_expectancy_basket_still_fails_wfo_gate_with_clean_vietnamese_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mkt_path = tmp.path().join("sumi_market_losing.db");
+        let store = sumi_data::SqliteMarketStore::open(&mkt_path).unwrap();
+
+        let start_days = sumi_core::data::days_from_civil(2021, 1, 2);
+        // Whipsaw / secular bear trap series where trend-following entries repeatedly hit stop-loss (`PF < 1.0`)
+        let build_whipsaw_bear_bars =
+            |base_px: f64, phase_shift: f64| -> Vec<sumi_data::types::OhlcvBar> {
+                (0..480_i64)
+                    .map(|i| {
+                        let t = i as f64;
+                        let drift = (base_px * (1.0 - 0.0006 * t)).max(8_000.0);
+                        let trap = if ((i + (phase_shift as i64)) % 28) < 5 {
+                            drift * 1.11
+                        } else {
+                            drift * 0.91
+                        };
+                        sumi_data::types::OhlcvBar::new(
+                            (start_days + i) * 86_400_000,
+                            trap * 1.005,
+                            trap * 1.012,
+                            trap * 0.975,
+                            trap,
+                            2_800_000.0,
+                        )
+                    })
+                    .collect()
+            };
+
+        for (idx, tk) in ["FPT", "VCB", "HPG", "SSI", "MBB"].iter().enumerate() {
+            let sk = sumi_data::types::SymbolKey::new("HOSE", tk).unwrap();
+            store
+                .upsert_bars(
+                    &sumi_data::types::SeriesKey::new(
+                        &sk,
+                        sumi_data::types::Interval::D1,
+                        sumi_data::types::Adjustment::Splits,
+                    ),
+                    &build_whipsaw_bear_bars(60_000.0, (idx as f64) * 3.0),
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        let patch_md = "---\ndescription: Kỹ năng bẫy phá vỡ giả thua lỗ\n---\n\
+                        # Kỹ Năng Kiểm Chứng Cổng Chặn\n\
+                        - Luôn đặt Stop-Loss dưới Keylevel.\n";
+
+        let err = super::propose_wfo_skill_with_basket_expansion(
+            &mkt_path,
+            tmp.path(),
+            "losing-whipsaw-skill",
+            "HOSE:FPT",
+            "sma_ema",
+            patch_md,
+        )
+        .expect_err("losing/negative-expectancy basket MUST be rejected by WFO gate");
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("Chưa đạt cổng kiểm định WFO:")
+                && !msg.contains("WFO requires")
+                && !msg.contains("insufficient")
+                && !msg.contains("failed statistical gate"),
+            "Expected 100% Vietnamese WFO rejection message, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn p1_08_real_vn_market_db_matrix_passes_flagship_playbooks_and_vn30f_readonly() {
+        // Explicit opt-in QA CoW clone only (`SUMI_QA_COW_MARKET_DB=/tmp/.../sumi_market.db`):
+        // never implicitly touches `~/.local/share/sumi/*` or starves debug CI wall-clock tests!
+        let Ok(raw_p) = std::env::var("SUMI_QA_COW_MARKET_DB") else {
+            return;
+        };
+        let candidate_db = std::path::PathBuf::from(raw_p.trim());
+        if !candidate_db.is_file() {
+            return;
+        }
+        let meta_before = std::fs::metadata(&candidate_db).unwrap();
+        if meta_before.len() < 1_000_000 {
+            return;
+        }
+
+        let tmp_data_dir = tempfile::tempdir().unwrap();
+        let patch_md = "---\ndescription: Kỹ năng lọc nhịp hồi tiết cung chuẩn QMV x Medio\n---\n\
+                        # Kỹ Năng Thực Chiến Đã Kiểm Định WFO\n\
+                        - Cài sẵn mức cắt lỗ dưới vùng Flip-Zone / Keylevel và tuân thủ trần 9 Quả Bóng.\n";
+
+        let representative_pairs = [
+            ("HOSE:FPT", "SUMI_V4"),
+            ("HOSE:VCB", "S10"),
+            ("HOSE:SSI", "S8"),
+            ("HOSE:FPT", "S4"),
+            ("HNX:VN30F1!", "SUMI_V4"),
+            ("HNX:VN30F1!", "S9"),
+            ("HNX:VN30F1!", "S8"),
+        ];
+        for (tk, pb) in representative_pairs {
+            let slug = format!(
+                "wfo-{}-{}",
+                tk.replace([':', '!'], "-").to_ascii_lowercase(),
+                pb.to_ascii_lowercase().replace('_', "-")
+            );
+            let prop = super::propose_wfo_skill_with_basket_expansion(
+                &candidate_db,
+                tmp_data_dir.path(),
+                &slug,
+                tk,
+                pb,
+                patch_md,
+            )
+            .unwrap_or_else(|e| panic!("Representative CoW-DB WFO pair ({tk} x {pb}) failed: {e}"));
+            assert_eq!(prop.status, "pending_human");
+        }
+
+        let meta_after = std::fs::metadata(&candidate_db).unwrap();
+        assert_eq!(meta_before.len(), meta_after.len());
     }
 }

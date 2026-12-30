@@ -135,6 +135,8 @@ pub struct WalkForwardReport {
     pub return_degradation_pct: Option<f64>,
     /// 12-variant neighborhood plateau stability across the evaluated grid.
     pub plateau: PlateauStabilitySummary,
+    /// Full-window net return `%` for each variant in the parameter sweep grid (used for pooled basket plateau checks).
+    pub grid_variant_returns_pct: Vec<f64>,
 }
 
 /// Runs deterministic `K`-fold Rolling or Anchored Walk-Forward Optimization strictly gated by `options`.
@@ -222,6 +224,7 @@ pub fn run_walk_forward_validation_with_magnifier(
             full_window_illusion_return_pct: 0.0,
             return_degradation_pct: None,
             plateau: PlateauStabilitySummary::default(),
+            grid_variant_returns_pct: Vec::new(),
         };
     }
 
@@ -610,6 +613,7 @@ pub fn run_walk_forward_validation_with_magnifier(
         full_window_illusion_return_pct,
         return_degradation_pct,
         plateau,
+        grid_variant_returns_pct: full_grid_returns,
     }
 }
 

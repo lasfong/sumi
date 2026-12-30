@@ -597,6 +597,8 @@ pub fn vn_as_of_end_of_day_ms(as_of: &str) -> Option<i64> {
 pub struct ValuationQuarterDto {
     pub period: String,
     pub content_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_eval_date: Option<String>,
     pub source_family: String,
     pub pe: Option<f64>,
     pub pb: Option<f64>,
@@ -614,19 +616,33 @@ pub struct ValuationQuarterDto {
 pub struct QmvStockBbPointDto {
     pub date: String,
     pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_vnd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmc: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tma20: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tma50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dspi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dspi_ma5: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dspi_ma20: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mpicp_all: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mpicp_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_loss_vnd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tp1_vnd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tp2_vnd: Option<f64>,
 }
 

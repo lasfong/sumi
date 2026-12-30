@@ -139,13 +139,61 @@ impl<V: Clone> BoundedCmdLru<V> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedJson<T> {
+    inner: std::sync::Arc<T>,
+    raw_json: std::sync::Arc<Box<serde_json::value::RawValue>>,
+}
+
+impl<T: serde::Serialize> CachedJson<T> {
+    pub fn from_value(val: T) -> DesktopResult<Self> {
+        let json_str = serde_json::to_string(&val)?;
+        let raw = serde_json::value::RawValue::from_string(json_str)?;
+        Ok(Self {
+            inner: std::sync::Arc::new(val),
+            raw_json: std::sync::Arc::new(raw),
+        })
+    }
+
+    #[must_use]
+    pub fn as_inner(&self) -> &T {
+        &self.inner
+    }
+
+    #[must_use]
+    pub fn raw_json_str(&self) -> &str {
+        self.raw_json.get()
+    }
+}
+
+impl<T> std::ops::Deref for CachedJson<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<T> AsRef<T> for CachedJson<T> {
+    fn as_ref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> serde::Serialize for CachedJson<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.raw_json.serialize(serializer)
+    }
+}
+
 fn hydrated_topdown_lru() -> &'static Mutex<BoundedCmdLru<TopDownSymbolContextDto>> {
     static CACHE: OnceLock<Mutex<BoundedCmdLru<TopDownSymbolContextDto>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BoundedCmdLru::new(MAX_HYDRATED_TOPDOWN_LRU_ENTRIES)))
 }
 
-fn hydrated_qmv_series_lru() -> &'static Mutex<BoundedCmdLru<QmvRealChartSeriesDto>> {
-    static CACHE: OnceLock<Mutex<BoundedCmdLru<QmvRealChartSeriesDto>>> = OnceLock::new();
+fn hydrated_qmv_series_lru() -> &'static Mutex<BoundedCmdLru<CachedJson<QmvRealChartSeriesDto>>> {
+    static CACHE: OnceLock<Mutex<BoundedCmdLru<CachedJson<QmvRealChartSeriesDto>>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BoundedCmdLru::new(MAX_HYDRATED_QMV_SERIES_LRU_ENTRIES)))
 }
 
@@ -158,6 +206,33 @@ fn fnv1a64(mut acc: u64, bytes: &[u8]) -> u64 {
 }
 
 fn compute_cmd_sqlite_stamp(path: &Path) -> Option<CmdSqliteStamp> {
+    type StampCacheEntry = (u64, std::time::Instant, Option<CmdSqliteStamp>);
+    static STAMP_CACHE: OnceLock<Mutex<HashMap<PathBuf, StampCacheEntry>>> = OnceLock::new();
+
+    let write_epoch = sumi_data::local_market_write_epoch();
+    let cache = STAMP_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(16)));
+    if let Ok(guard) = cache.lock()
+        && let Some((ep, ts, ref cached)) = guard.get(path).cloned()
+        && ep == write_epoch
+        && ts.elapsed() <= std::time::Duration::from_millis(250)
+    {
+        return cached.clone();
+    }
+
+    let computed = compute_cmd_sqlite_stamp_uncached(path);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            (write_epoch, std::time::Instant::now(), computed.clone()),
+        );
+    }
+    computed
+}
+
+fn compute_cmd_sqlite_stamp_uncached(path: &Path) -> Option<CmdSqliteStamp> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -237,6 +312,27 @@ fn compute_market_store_stamp(store: &sumi_data::SqliteMarketStore) -> CmdSqlite
 }
 
 fn compute_shallow_dir_sig(dir: &Path) -> u128 {
+    type DirSigCacheEntry = (std::time::Instant, u128);
+    static DIR_CACHE: OnceLock<Mutex<HashMap<PathBuf, DirSigCacheEntry>>> = OnceLock::new();
+
+    let cache = DIR_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(8)));
+    if let Ok(guard) = cache.lock()
+        && let Some(&(ts, sig)) = guard.get(dir)
+        && ts.elapsed() <= std::time::Duration::from_millis(250)
+    {
+        return sig;
+    }
+    let sig = compute_shallow_dir_sig_uncached(dir);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 32 && !guard.contains_key(dir) {
+            guard.clear();
+        }
+        guard.insert(dir.to_path_buf(), (std::time::Instant::now(), sig));
+    }
+    sig
+}
+
+fn compute_shallow_dir_sig_uncached(dir: &Path) -> u128 {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -475,7 +571,7 @@ pub async fn yumeko_get_qmv_series(
     state: State<'_, AppState>,
     ticker: String,
     as_of: Option<String>,
-) -> DesktopResult<QmvRealChartSeriesDto> {
+) -> DesktopResult<CachedJson<QmvRealChartSeriesDto>> {
     yumeko_get_qmv_series_with_state(&state, ticker, as_of).await
 }
 
@@ -483,9 +579,9 @@ pub async fn yumeko_get_qmv_series_with_state(
     state: &AppState,
     ticker: String,
     as_of: Option<String>,
-) -> DesktopResult<QmvRealChartSeriesDto> {
+) -> DesktopResult<CachedJson<QmvRealChartSeriesDto>> {
     if ticker.trim().starts_with("MÃ ẨN") {
-        return Ok(QmvRealChartSeriesDto {
+        return CachedJson::from_value(QmvRealChartSeriesDto {
             symbol: ticker,
             as_of,
             source_provenance: "blind_normalized".to_owned(),
@@ -541,7 +637,7 @@ pub async fn yumeko_get_qmv_series_with_state(
         }
     };
     if blind_unrevealed {
-        return Ok(QmvRealChartSeriesDto {
+        return CachedJson::from_value(QmvRealChartSeriesDto {
             symbol: normalize_plain_symbol(&ticker),
             as_of: effective_as_of,
             source_provenance: "blind_normalized".to_owned(),
@@ -584,8 +680,8 @@ pub async fn yumeko_get_qmv_series_with_state(
     }
 
     tokio::task::spawn_blocking(move || {
-        let mut dto = bridge
-            .load_qmv_stock_series(&ticker, effective_as_of.as_deref())
+        let (mut dto, max_dnse_ymd) = bridge
+            .load_qmv_stock_series_and_max_dnse_ymd(&ticker, effective_as_of.as_deref())
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
 
         if let Ok(sym_key) = SymbolKey::parse(&ticker) {
@@ -595,25 +691,25 @@ pub async fn yumeko_get_qmv_series_with_state(
                 },
                 None => BarQueryMode::Init,
             };
-            let mut adj_bars = store
-                .query_bars(
-                    &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits),
-                    mode,
-                    1_000,
-                )
-                .map(|p| p.bars)
+            let (mut adj_bars, unadj_raw_bars, vni_raw_bars) = store
+                .query_qmv_chart_input_bars(&sym_key, mode, 1_000)
                 .unwrap_or_default();
-            let should_check_dnse = if effective_as_of.is_some() || adj_bars.is_empty() {
-                true
-            } else {
-                let last_local_ymd = sumi_data::format_ymd_utc(
-                    adj_bars
-                        .last()
-                        .unwrap()
-                        .timestamp
-                        .saturating_add(7 * 3_600_000),
-                );
-                bridge.has_dnse_ohlcv_newer_than(&sym_key.ticker(), &last_local_ymd)
+            let should_check_dnse = match max_dnse_ymd.as_deref() {
+                None => false,
+                Some(max_dt) => {
+                    if effective_as_of.is_some() || adj_bars.is_empty() {
+                        true
+                    } else {
+                        let last_local_ymd = sumi_data::format_ymd_utc(
+                            adj_bars
+                                .last()
+                                .unwrap()
+                                .timestamp
+                                .saturating_add(7 * 3_600_000),
+                        );
+                        max_dt > last_local_ymd.as_str()
+                    }
+                }
             };
             if should_check_dnse
                 && let Ok(Some(dnse)) =
@@ -655,39 +751,16 @@ pub async fn yumeko_get_qmv_series_with_state(
                     .iter()
                     .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
                     .collect();
-                let unadj_candles: Vec<Candle> = store
-                    .query_bars(
-                        &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted),
-                        mode,
-                        1_000,
-                    )
-                    .map(|p| {
-                        p.bars
-                            .iter()
-                            .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                            .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let vni_candles: Vec<Candle> = SymbolKey::new("HOSE", "VNINDEX")
-                    .ok()
-                    .and_then(|vk| {
-                        store
-                            .query_bars(
-                                &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
-                                mode,
-                                1_000,
-                            )
-                            .ok()
-                    })
-                    .map(|p| {
-                        p.bars
-                            .iter()
-                            .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                            .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let unadj_candles: Vec<Candle> = unadj_raw_bars
+                    .iter()
+                    .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                    .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
+                    .collect();
+                let vni_candles: Vec<Candle> = vni_raw_bars
+                    .iter()
+                    .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                    .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
+                    .collect();
 
                 let nb = compute_sumi_native_bb_v41_with_benchmark(
                     &adj_candles,
@@ -780,10 +853,11 @@ pub async fn yumeko_get_qmv_series_with_state(
                 }
             }
         }
+        let cached = CachedJson::from_value(dto)?;
         if let Ok(mut guard) = hydrated_qmv_series_lru().lock() {
-            guard.insert(lru_key, dto.clone());
+            guard.insert(lru_key, cached.clone());
         }
-        Ok(dto)
+        Ok(cached)
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?
@@ -1211,4 +1285,92 @@ pub async fn yumeko_calibrate_blackbox_proxy(
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn p0_09_warm_yumeko_get_qmv_series_with_state_and_json_vec_completes_under_0_80ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mkt_path = dir.path().join("mkt_p009.db");
+        let ws_path = dir.path().join("ws_p009.db");
+
+        let day_ms = 86_400_000_i64;
+        let t0 = 1_640_995_200_000_i64; // 2022-01-01
+        let fpt_bars: Vec<sumi_data::OhlcvBar> = (0..1_000_i64)
+            .map(|i| {
+                let c = 60_000.0 + (i as f64) * 65.0 + ((i % 9) as f64) * 180.0;
+                sumi_data::OhlcvBar::new(
+                    t0 + i * day_ms,
+                    c - 200.0,
+                    c + 450.0,
+                    c - 380.0,
+                    c,
+                    2_200_000.0,
+                )
+            })
+            .collect();
+        let vni_bars: Vec<sumi_data::OhlcvBar> = (0..1_000_i64)
+            .map(|i| {
+                let c = 1_100.0 + (i as f64) * 0.25;
+                sumi_data::OhlcvBar::new(t0 + i * day_ms, c - 4.0, c + 6.0, c - 5.0, c, 4.5e8)
+            })
+            .collect();
+
+        let fpt = SymbolKey::new("HOSE", "FPT").unwrap();
+        let vni = SymbolKey::new("HOSE", "VNINDEX").unwrap();
+        {
+            let pre_store = sumi_data::SqliteMarketStore::open(&mkt_path).unwrap();
+            for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+                pre_store
+                    .upsert_bars(
+                        &SeriesKey::new(&fpt, Interval::D1, adj),
+                        &fpt_bars,
+                        "test",
+                        Some(true),
+                    )
+                    .unwrap();
+            }
+            pre_store
+                .upsert_bars(
+                    &SeriesKey::new(&vni, Interval::D1, Adjustment::Splits),
+                    &vni_bars,
+                    "test",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        let state = AppState::initialize_isolated_for_test(mkt_path, ws_path).unwrap();
+        state.set_offline(true);
+
+        // 1. Cold hydration primes `hydrated_qmv_series_lru` with pre-serialized `RawValue`
+        let cold = yumeko_get_qmv_series_with_state(&state, "HOSE:FPT".to_owned(), None)
+            .await
+            .unwrap();
+        assert_eq!(cold.native_bb_v41.len(), 1_000);
+        assert_eq!(cold.sumi_v4_signature.len(), 1_000);
+
+        // 2. Measure average warm `yumeko_get_qmv_series_with_state` + `serde_json::to_vec` latency
+        let iters = 25_u32;
+        let t_start = std::time::Instant::now();
+        let mut last_bytes = Vec::new();
+        for _ in 0..iters {
+            let hit = yumeko_get_qmv_series_with_state(&state, "HOSE:FPT".to_owned(), None)
+                .await
+                .unwrap();
+            last_bytes = serde_json::to_vec(&hit).unwrap();
+        }
+        let avg_ms = (t_start.elapsed().as_secs_f64() * 1_000.0) / f64::from(iters);
+        assert!(
+            avg_ms < 0.80,
+            "Warm yumeko_get_qmv_series_with_state + serde_json::to_vec took {avg_ms:.3} ms (must be < 0.80 ms)"
+        );
+
+        let decoded: QmvRealChartSeriesDto = serde_json::from_slice(&last_bytes).unwrap();
+        assert_eq!(decoded.native_bb_v41.len(), 1_000);
+        assert_eq!(decoded.sumi_v4_signature.len(), 1_000);
+    }
 }

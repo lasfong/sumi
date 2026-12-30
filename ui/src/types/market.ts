@@ -319,6 +319,8 @@ export interface CorporateEventMarker {
   detail: string
 }
 
+export type CorporateEventDto = CorporateEventMarker
+
 export interface SyncProgressPayload {
   scope: string
   completed: number
@@ -1754,6 +1756,7 @@ export interface QmvStockBlackboxSnapshotDto {
 export interface ValuationQuarterDto {
   period: string
   contentDate: string | null
+  priceEvalDate?: string | null
   sourceFamily: string
   pe: number | null
   pb: number | null

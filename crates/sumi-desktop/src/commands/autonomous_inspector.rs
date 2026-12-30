@@ -989,9 +989,28 @@ fn live_inspector_cache() -> &'static Mutex<LiveInspectorCacheMap> {
     CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(1)))
 }
 
+static INSPECTOR_SIM_EXEC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn inspector_sim_exec_lock() -> &'static tokio::sync::Mutex<()> {
+    INSPECTOR_SIM_EXEC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn live_inspector_sim_single_flight() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn evict_resident_caches_before_inspector_sim(
+    screener_cache: Option<&std::sync::RwLock<crate::commands::scanner::ScreenerRuntimeCache>>,
+    market_store: &SqliteMarketStore,
+) {
+    if let Some(sc) = screener_cache
+        && let Ok(mut g) = sc.write()
+    {
+        *g = Default::default();
+    }
+    market_store.shrink_sqlite_memory();
+    sumi_data::release_unused_allocator_pages();
 }
 
 fn in_flight_inspector_jobs() -> &'static Mutex<HashSet<String>> {
@@ -1127,6 +1146,22 @@ pub fn load_or_refresh_inspector_bundle_with_options(
     dirs: &[PathBuf],
     use_yumeko_qmv_real: Option<bool>,
 ) -> DesktopResult<AutonomousInspectorBundleDto> {
+    load_or_refresh_inspector_bundle_internal(
+        market_store,
+        None,
+        profile_key,
+        dirs,
+        use_yumeko_qmv_real,
+    )
+}
+
+fn load_or_refresh_inspector_bundle_internal(
+    market_store: &SqliteMarketStore,
+    screener_cache: Option<&std::sync::RwLock<crate::commands::scanner::ScreenerRuntimeCache>>,
+    profile_key: &str,
+    dirs: &[PathBuf],
+    use_yumeko_qmv_real: Option<bool>,
+) -> DesktopResult<AutonomousInspectorBundleDto> {
     let wfo_report: Option<MultiCycleWalkForwardReport> =
         read_json_from_dirs(dirs, "wfo_multi_cycle_report.json");
     let ablation_ladder: Option<AblationLadderReport> =
@@ -1215,6 +1250,8 @@ pub fn load_or_refresh_inspector_bundle_with_options(
             return Ok(cached.clone());
         }
 
+        // Hold `_sim_guard` across cache eviction, `AutonomousTraderSim` execution, DTO extraction,
+        // and allocator page release so overlapping `load_cmd` + `run_live_cmd` calls never coexist in RAM (`[P0-08]`).
         let _sim_guard = live_inspector_sim_single_flight()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1224,6 +1261,8 @@ pub fn load_or_refresh_inspector_bundle_with_options(
         {
             return Ok(cached.clone());
         }
+
+        evict_resident_caches_before_inspector_sim(screener_cache, market_store);
 
         // Run & IMMEDIATELY drop the 16-year `AutonomousTraderSim` (`~940 MB` indicator tapes)
         // inside a tight block BEFORE allocating the compact output DTO (`[P0-08]`)!
@@ -1236,7 +1275,6 @@ pub fn load_or_refresh_inspector_bundle_with_options(
             )
             .map(|sim| sim.run(&cfg))
         };
-        drop(_sim_guard);
         market_store.shrink_sqlite_memory();
         sumi_data::release_unused_allocator_pages();
 
@@ -1263,9 +1301,13 @@ pub fn load_or_refresh_inspector_bundle_with_options(
                     guard.shrink_to_fit();
                     guard.insert(cache_key, bundle.clone());
                 }
+                market_store.shrink_sqlite_memory();
+                sumi_data::release_unused_allocator_pages();
                 return Ok(bundle);
             }
             Err(err) => {
+                market_store.shrink_sqlite_memory();
+                sumi_data::release_unused_allocator_pages();
                 if loaded_rep.is_none() {
                     return Err(DesktopError::Internal(err));
                 }
@@ -1296,12 +1338,37 @@ pub fn load_or_refresh_inspector_bundle_with_options(
 ///   whenever static JSON exists on disk while `HOSE:VNINDEX` in `market_store` has advanced
 ///   (allowing the Tauri command to revalidate single-flight in the background without freezing UI `30s`).
 /// - Falls back to synchronous computation only when no static JSON exists on disk at all.
+#[cfg(test)]
 pub(crate) fn load_inspector_bundle_swr_preview_or_cached(
     market_store: &SqliteMarketStore,
     profile_key: &str,
     dirs: &[PathBuf],
     use_yumeko_qmv_real: Option<bool>,
 ) -> DesktopResult<(AutonomousInspectorBundleDto, bool)> {
+    match load_inspector_bundle_swr_fast_only(market_store, profile_key, dirs, use_yumeko_qmv_real)?
+    {
+        Some(res) => Ok(res),
+        None => {
+            let sync_bundle = load_or_refresh_inspector_bundle_with_options(
+                market_store,
+                profile_key,
+                dirs,
+                use_yumeko_qmv_real,
+            )?;
+            Ok((sync_bundle, false))
+        }
+    }
+}
+
+/// Pure `< 20ms` fast path returning `Ok(None)` only when no static JSON exists on disk and a full
+/// `AutonomousTraderSim` run is required (so async callers can acquire `INSPECTOR_SIM_EXEC_LOCK`
+/// and evict `state.screener_cache` before spawning the sim).
+fn load_inspector_bundle_swr_fast_only(
+    market_store: &SqliteMarketStore,
+    profile_key: &str,
+    dirs: &[PathBuf],
+    use_yumeko_qmv_real: Option<bool>,
+) -> DesktopResult<Option<(AutonomousInspectorBundleDto, bool)>> {
     let wfo_report: Option<MultiCycleWalkForwardReport> =
         read_json_from_dirs(dirs, "wfo_multi_cycle_report.json");
     let ablation_ladder: Option<AblationLadderReport> =
@@ -1379,7 +1446,7 @@ pub(crate) fn load_inspector_bundle_swr_preview_or_cached(
             if let Ok(guard) = live_inspector_cache().lock()
                 && let Some(cached) = guard.get(&cache_key)
             {
-                return Ok((cached.clone(), false));
+                return Ok(Some((cached.clone(), false)));
             }
         }
 
@@ -1395,16 +1462,10 @@ pub(crate) fn load_inspector_bundle_swr_preview_or_cached(
             );
             stale_bundle.is_revalidating_live = true;
             stale_bundle.latest_store_vnindex_date = vni_latest;
-            return Ok((stale_bundle, true));
+            return Ok(Some((stale_bundle, true)));
         }
 
-        let sync_bundle = load_or_refresh_inspector_bundle_with_options(
-            market_store,
-            profile_key,
-            dirs,
-            use_yumeko_qmv_real,
-        )?;
-        return Ok((sync_bundle, false));
+        return Ok(None);
     }
 
     let rep = loaded_rep.ok_or_else(|| {
@@ -1421,7 +1482,56 @@ pub(crate) fn load_inspector_bundle_swr_preview_or_cached(
         ablation_ladder,
     );
     bundle.latest_store_vnindex_date = vni_latest;
-    Ok((bundle, false))
+    Ok(Some((bundle, false)))
+}
+
+pub async fn autonomous_inspector_load_with_state(
+    state: &AppState,
+    profile: Option<String>,
+    use_yumeko_qmv_real: Option<bool>,
+) -> DesktopResult<AutonomousInspectorBundleDto> {
+    let profile_key = profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("winning_unified")
+        .to_owned();
+    let market_store = state.market_store.clone();
+    let fast_store = market_store.clone();
+    let fast_profile = profile_key.clone();
+
+    let (fast_opt, dirs) = tokio::task::spawn_blocking(move || {
+        let dirs = discover_evidence_dirs();
+        let fast = load_inspector_bundle_swr_fast_only(
+            &fast_store,
+            &fast_profile,
+            &dirs,
+            use_yumeko_qmv_real,
+        )?;
+        Ok::<_, DesktopError>((fast, dirs))
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(format!("Inspector worker join error: {e}")))??;
+
+    if let Some((bundle, false)) = fast_opt {
+        return Ok(bundle);
+    }
+
+    // Either no static JSON existed (`None`) or caller explicitly wants the fresh state without Tauri `AppHandle`:
+    // serialize behind `INSPECTOR_SIM_EXEC_LOCK` and evict `state.screener_cache` first (`[P0-08]`)!
+    let _exec_guard = inspector_sim_exec_lock().lock().await;
+    let screener_cache = std::sync::Arc::clone(&state.screener_cache);
+    tokio::task::spawn_blocking(move || {
+        load_or_refresh_inspector_bundle_internal(
+            &market_store,
+            Some(&screener_cache),
+            &profile_key,
+            &dirs,
+            use_yumeko_qmv_real,
+        )
+    })
+    .await
+    .map_err(|e| DesktopError::Internal(format!("Inspector worker join error: {e}")))?
 }
 
 #[tauri::command]
@@ -1442,19 +1552,43 @@ pub async fn autonomous_inspector_load_cmd<R: tauri::Runtime>(
     let market_store = state.market_store.clone();
     let bg_store = market_store.clone();
     let bg_profile = profile_key.clone();
+    let screener_cache = std::sync::Arc::clone(&state.screener_cache);
 
-    let (bundle, needs_bg_revalidate, dirs) = tokio::task::spawn_blocking(move || {
+    let (fast_opt, dirs) = tokio::task::spawn_blocking(move || {
         let dirs = discover_evidence_dirs();
-        let (b, needs_bg) = load_inspector_bundle_swr_preview_or_cached(
+        let fast = load_inspector_bundle_swr_fast_only(
             &market_store,
             &profile_key,
             &dirs,
             use_yumeko_qmv_real,
         )?;
-        Ok::<_, DesktopError>((b, needs_bg, dirs))
+        Ok::<_, DesktopError>((fast, dirs))
     })
     .await
     .map_err(|e| DesktopError::Internal(format!("Inspector worker join error: {e}")))??;
+
+    let (bundle, needs_bg_revalidate) = match fast_opt {
+        Some(pair) => pair,
+        None => {
+            let _exec_guard = inspector_sim_exec_lock().lock().await;
+            let sc_sync = std::sync::Arc::clone(&screener_cache);
+            let st_sync = bg_store.clone();
+            let pr_sync = bg_profile.clone();
+            let dirs_sync = dirs.clone();
+            let fresh = tokio::task::spawn_blocking(move || {
+                load_or_refresh_inspector_bundle_internal(
+                    &st_sync,
+                    Some(&sc_sync),
+                    &pr_sync,
+                    &dirs_sync,
+                    use_yumeko_qmv_real,
+                )
+            })
+            .await
+            .map_err(|e| DesktopError::Internal(format!("Inspector worker join error: {e}")))??;
+            (fresh, false)
+        }
+    };
 
     if needs_bg_revalidate {
         let job_key = format!(
@@ -1469,9 +1603,11 @@ pub async fn autonomous_inspector_load_cmd<R: tauri::Runtime>(
         if acquired {
             tokio::spawn(async move {
                 let _job_guard = InFlightInspectorJobGuard { job_key };
+                let _exec_guard = inspector_sim_exec_lock().lock().await;
                 let refreshed = tokio::task::spawn_blocking(move || {
-                    load_or_refresh_inspector_bundle_with_options(
+                    load_or_refresh_inspector_bundle_internal(
                         &bg_store,
+                        Some(&screener_cache),
                         &bg_profile,
                         &dirs,
                         use_yumeko_qmv_real,
@@ -1503,12 +1639,21 @@ pub async fn autonomous_inspector_run_live_with_state(
     dialect: Option<String>,
     use_yumeko_qmv_real: Option<bool>,
 ) -> DesktopResult<AutonomousInspectorBundleDto> {
+    // Process-wide async single-flight guard held until AFTER `AutonomousTraderSim` is dropped,
+    // DTO extraction/shrinking finishes, and `release_unused_allocator_pages()` runs (`[P0-08]`).
+    let _exec_guard = inspector_sim_exec_lock().lock().await;
     let market_store = state.market_store.clone();
+    let screener_cache = std::sync::Arc::clone(&state.screener_cache);
     let canonical_profile =
         normalize_live_profile_id(dialect.as_deref().unwrap_or("winning_unified"));
 
     tokio::task::spawn_blocking(move || {
+        let _sim_guard = live_inspector_sim_single_flight()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         invalidate_autonomous_inspector_live_cache();
+        evict_resident_caches_before_inspector_sim(Some(&screener_cache), &market_store);
+
         let dirs = discover_evidence_dirs();
         let wfo_report: Option<MultiCycleWalkForwardReport> =
             read_json_from_dirs(&dirs, "wfo_multi_cycle_report.json");
@@ -1528,9 +1673,6 @@ pub async fn autonomous_inspector_run_live_with_state(
         // Run & IMMEDIATELY drop the 16-year `AutonomousTraderSim` (`~940 MB` indicator tapes)
         // before extracting & shrinking the output DTO (`[P0-08]`)!
         let rep = {
-            let _sim_guard = live_inspector_sim_single_flight()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let sim = sumi_cli::engine::build_autonomous_trader_sim_from_store_with_options(
                 Some(market_store.path()),
                 sumi_core::scanner::PitQuarterConfig::default(),
@@ -1542,6 +1684,12 @@ pub async fn autonomous_inspector_run_live_with_state(
         market_store.shrink_sqlite_memory();
         sumi_data::release_unused_allocator_pages();
 
+        let db_path_key = market_store.path().display().to_string();
+        let eod_synced_in_session = eod_synced_store_paths()
+            .lock()
+            .is_ok_and(|g| g.contains(&db_path_key));
+        let vni_latest = latest_vnindex_ymd_in_store(&market_store);
+
         let mut bundle = build_inspector_bundle_from_report(
             canonical_profile,
             label_vi,
@@ -1551,7 +1699,26 @@ pub async fn autonomous_inspector_run_live_with_state(
             ablation_ladder,
         );
         bundle.is_live_auto_refreshed = true;
+        bundle.is_revalidating_live = false;
+        bundle.latest_store_vnindex_date = vni_latest;
         shrink_inspector_bundle_dto(&mut bundle);
+
+        if let Some(wm) = vnindex_d1_full_watermark(&market_store, eod_synced_in_session)
+            && let Ok(mut guard) = live_inspector_cache().lock()
+        {
+            guard.clear();
+            guard.shrink_to_fit();
+            guard.insert(
+                (
+                    db_path_key,
+                    canonical_profile.to_owned(),
+                    wm,
+                    use_yumeko_qmv_real,
+                ),
+                bundle.clone(),
+            );
+        }
+
         market_store.shrink_sqlite_memory();
         sumi_data::release_unused_allocator_pages();
         Ok(bundle)
@@ -2007,6 +2174,113 @@ mod tests {
             !needs_bg_after
                 && !swr_cached.is_revalidating_live
                 && swr_cached.is_live_auto_refreshed
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_08_overlapping_load_and_run_live_evict_screener_cache_and_serialize_single_flight()
+    {
+        // Seed isolated temp store, run Screener to populate `state.screener_cache`, then overlap `load` + `run_live`
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mkt_path = tmp.path().join("mkt_p008.db");
+        let ws_path = tmp.path().join("ws_p008.db");
+        {
+            let store = SqliteMarketStore::open(&mkt_path).unwrap();
+            let base_ms = 1_735_689_600_000_i64; // 2025-01-01
+            for (ex, sym, is_idx) in [
+                ("HOSE", "VNINDEX", true),
+                ("HOSE", "FPT", false),
+                ("HOSE", "VCB", false),
+            ] {
+                let key = SymbolKey::new(ex, sym).unwrap();
+                store
+                    .upsert_symbol(&sumi_data::ResolvedSymbol::from_cafef_vn_ticker(
+                        ex, sym, is_idx,
+                    ))
+                    .unwrap();
+                let bars: Vec<sumi_data::OhlcvBar> = (0..140_i64)
+                    .map(|i| {
+                        let px = if is_idx {
+                            1_220.0 + (i as f64) * 1.5
+                        } else {
+                            90_000.0 + (i as f64) * 350.0
+                        };
+                        sumi_data::OhlcvBar::new(
+                            base_ms + i * 86_400_000,
+                            px - 100.0,
+                            px + 200.0,
+                            px - 150.0,
+                            px,
+                            1_500_000.0,
+                        )
+                    })
+                    .collect();
+                for adj in [Adjustment::Splits, Adjustment::Unadjusted] {
+                    if is_idx && adj == Adjustment::Unadjusted {
+                        continue;
+                    }
+                    store
+                        .upsert_bars(
+                            &SeriesKey::new(&key, Interval::D1, adj),
+                            &bars,
+                            "test",
+                            Some(true),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+
+        let state = std::sync::Arc::new(
+            AppState::initialize_isolated_for_test(mkt_path.clone(), ws_path).unwrap(),
+        );
+        state.set_offline(true);
+
+        let scr_input: crate::commands::scanner::StockScreenerInput =
+            serde_json::from_value(serde_json::json!({ "exchangeFilter": "ALL_VN" })).unwrap();
+        let scr_res = crate::commands::scanner::run_stock_screener_with_state(&state, scr_input)
+            .await
+            .unwrap();
+        assert!(!scr_res.rows.is_empty());
+        assert!(
+            state
+                .screener_cache
+                .read()
+                .ok()
+                .and_then(
+                    |g| crate::commands::scanner::cached_pit_breadth_above_sma50_pct(&g, None)
+                )
+                .is_some(),
+            "Screener must populate screener_cache before 16Y Live Inspector runs"
+        );
+
+        mark_eod_sync_completed_for_store(&mkt_path);
+        let st_a = std::sync::Arc::clone(&state);
+        let st_b = std::sync::Arc::clone(&state);
+        let (res_load, res_live) = tokio::join!(
+            autonomous_inspector_load_with_state(
+                &st_a,
+                Some("winning_unified".to_owned()),
+                Some(false)
+            ),
+            autonomous_inspector_run_live_with_state(
+                &st_b,
+                Some("winning_unified".to_owned()),
+                Some(false)
+            ),
+        );
+        assert!(res_load.unwrap().is_live_auto_refreshed);
+        assert!(res_live.unwrap().is_live_auto_refreshed);
+        assert!(
+            state
+                .screener_cache
+                .read()
+                .ok()
+                .and_then(
+                    |g| crate::commands::scanner::cached_pit_breadth_above_sma50_pct(&g, None)
+                )
+                .is_none(),
+            "Autonomous Inspector MUST evict state.screener_cache before spawning AutonomousTraderSim!"
         );
     }
 }

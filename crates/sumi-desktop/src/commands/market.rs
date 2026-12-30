@@ -3050,19 +3050,23 @@ pub(crate) async fn get_symbol_fundamentals_inner(
                         used_tv_quarterly = true;
                         valuations = filtered
                             .into_iter()
-                            .map(|r| sumi_yumeko_bridge::ValuationQuarterDto {
-                                period: r.period_label,
-                                content_date: Some(sumi_data::format_ymd_utc(r.period_end_ms)),
-                                source_family: r.source,
-                                pe: r.pe,
-                                pb: r.pb,
-                                ps: None,
-                                ev_ebitda: None,
-                                eps: r.eps_ttm,
-                                bvps: r.bvps,
-                                roe: r.roe_pct,
-                                roa: None,
-                                debt_to_equity: None,
+                            .map(|r| {
+                                let cd = Some(sumi_data::format_ymd_utc(r.period_end_ms));
+                                sumi_yumeko_bridge::ValuationQuarterDto {
+                                    period: r.period_label,
+                                    content_date: cd.clone(),
+                                    price_eval_date: cd,
+                                    source_family: r.source,
+                                    pe: r.pe,
+                                    pb: r.pb,
+                                    ps: None,
+                                    ev_ebitda: None,
+                                    eps: r.eps_ttm,
+                                    bvps: r.bvps,
+                                    roe: r.roe_pct,
+                                    roa: None,
+                                    debt_to_equity: None,
+                                }
                             })
                             .collect();
                     }
@@ -3081,19 +3085,23 @@ pub(crate) async fn get_symbol_fundamentals_inner(
             used_tv_quarterly = true;
             valuations = effective_rows
                 .into_iter()
-                .map(|r| sumi_yumeko_bridge::ValuationQuarterDto {
-                    period: r.period_label,
-                    content_date: Some(sumi_data::format_ymd_utc(r.period_end_ms)),
-                    source_family: r.source,
-                    pe: r.pe,
-                    pb: r.pb,
-                    ps: None,
-                    ev_ebitda: None,
-                    eps: r.eps_ttm,
-                    bvps: r.bvps,
-                    roe: r.roe_pct,
-                    roa: None,
-                    debt_to_equity: None,
+                .map(|r| {
+                    let cd = Some(sumi_data::format_ymd_utc(r.period_end_ms));
+                    sumi_yumeko_bridge::ValuationQuarterDto {
+                        period: r.period_label,
+                        content_date: cd.clone(),
+                        price_eval_date: cd,
+                        source_family: r.source,
+                        pe: r.pe,
+                        pb: r.pb,
+                        ps: None,
+                        ev_ebitda: None,
+                        eps: r.eps_ttm,
+                        bvps: r.bvps,
+                        roe: r.roe_pct,
+                        roa: None,
+                        debt_to_equity: None,
+                    }
                 })
                 .collect();
         }

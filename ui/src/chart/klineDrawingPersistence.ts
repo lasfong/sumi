@@ -40,6 +40,15 @@ export const SUMI_DRAWING_REDO_EVENT = 'sumi:drawing-redo'
 
 export const MULTI_PANE_INTERVALS: IntervalKey[] = ['15m', '1h', '4h', '1D', '1W']
 
+export const FULL_HISTORY_DAILY_BAR_LIMIT = 6500
+export const DEFAULT_INTRADAY_BAR_LIMIT = 1000
+
+export function resolveInitialBarLimitForInterval(interval: IntervalKey | string): number {
+  return interval === '1D' || interval === '1W' || interval === '1M'
+    ? FULL_HISTORY_DAILY_BAR_LIMIT
+    : DEFAULT_INTRADAY_BAR_LIMIT
+}
+
 export function resolveEffectiveTimezone(
   mode: ChartTimezoneMode,
   ticker: string,
@@ -128,6 +137,76 @@ export function extractRecordDrawnAdjustment(
     }
   }
   return 'splits'
+}
+
+export function computeMinOppositeAdjustmentDrawingTimestamp(
+  records: ReadonlyArray<
+    Pick<SavedDrawingRecord, 'paneId' | 'points' | 'styles' | 'extendData'> & {
+      drawnAdjustment?: unknown
+    }
+  >,
+  targetAdjustment: string | null | undefined,
+): number {
+  const targetNorm = normalizeDrawingAdjustment(targetAdjustment)
+  let minTs = Number.POSITIVE_INFINITY
+  for (const rec of records) {
+    if ((rec.paneId || 'candle_pane') !== 'candle_pane') continue
+    if (extractRecordDrawnAdjustment(rec) === targetNorm) continue
+    for (const pt of rec.points) {
+      if (typeof pt.timestamp === 'number' && Number.isFinite(pt.timestamp) && pt.timestamp > 0) {
+        if (pt.timestamp < minTs) {
+          minTs = pt.timestamp
+        }
+      }
+    }
+  }
+  return minTs
+}
+
+export function needsDeepDrawingAdjustmentPairFetch(params: {
+  records: ReadonlyArray<
+    Pick<SavedDrawingRecord, 'paneId' | 'points' | 'styles' | 'extendData'> & {
+      drawnAdjustment?: unknown
+    }
+  >
+  targetAdjustment: string | null | undefined
+  adjBars: ReadonlyArray<Pick<KLineData, 'timestamp'>> | null | undefined
+  rawBars: ReadonlyArray<Pick<KLineData, 'timestamp'>> | null | undefined
+}): {
+  needsFetch: boolean
+  needsAdjFetch: boolean
+  needsRawFetch: boolean
+  minDrawingTs: number
+} {
+  const targetNorm = normalizeDrawingAdjustment(params.targetAdjustment)
+  const minDrawingTs = computeMinOppositeAdjustmentDrawingTimestamp(
+    params.records,
+    targetNorm,
+  )
+  const hasOppositeRecord = params.records.some(
+    (r) =>
+      (r.paneId || 'candle_pane') === 'candle_pane' &&
+      extractRecordDrawnAdjustment(r) !== targetNorm,
+  )
+  if (!hasOppositeRecord) {
+    return { needsFetch: false, needsAdjFetch: false, needsRawFetch: false, minDrawingTs }
+  }
+  const adjIncomplete =
+    !params.adjBars ||
+    params.adjBars.length === 0 ||
+    (Number.isFinite(minDrawingTs) &&
+      (params.adjBars[0]?.timestamp ?? Number.POSITIVE_INFINITY) > minDrawingTs)
+  const rawIncomplete =
+    !params.rawBars ||
+    params.rawBars.length === 0 ||
+    (Number.isFinite(minDrawingTs) &&
+      (params.rawBars[0]?.timestamp ?? Number.POSITIVE_INFINITY) > minDrawingTs)
+  return {
+    needsFetch: adjIncomplete || rawIncomplete,
+    needsAdjFetch: adjIncomplete,
+    needsRawFetch: rawIncomplete,
+    minDrawingTs,
+  }
 }
 
 function snapBarIndexByTimestamp<T extends { timestamp: number }>(

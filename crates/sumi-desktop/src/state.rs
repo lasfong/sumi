@@ -542,14 +542,35 @@ pub fn cleanup_orphan_zero_byte_root_agent_memory_sqlite(data_dir: &Path) -> boo
 
 impl AppState {
     pub fn initialize(market_db_path: PathBuf, workspace_db_path: PathBuf) -> DesktopResult<Self> {
+        Self::initialize_with_options(market_db_path, workspace_db_path, true, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_isolated_for_test(
+        market_db_path: PathBuf,
+        workspace_db_path: PathBuf,
+    ) -> DesktopResult<Self> {
+        let isolated_cfg = resolve_effective_state_data_dir(&market_db_path, &workspace_db_path)
+            .join("isolated_test_config");
+        Self::initialize_with_options(market_db_path, workspace_db_path, false, Some(isolated_cfg))
+    }
+
+    fn initialize_with_options(
+        market_db_path: PathBuf,
+        workspace_db_path: PathBuf,
+        auto_seed_cafef: bool,
+        config_dir_override: Option<PathBuf>,
+    ) -> DesktopResult<Self> {
         let data_dir = resolve_effective_state_data_dir(&market_db_path, &workspace_db_path);
-        let config_dir = sumi_config_dir();
+        let config_dir = config_dir_override.unwrap_or_else(sumi_config_dir);
         let _ = std::fs::create_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(&config_dir);
         let _ = cleanup_orphan_zero_byte_root_agent_memory_sqlite(&data_dir);
 
         let market_store = SqliteMarketStore::open(&market_db_path)?;
-        maybe_auto_seed_cafef(&market_store);
+        if auto_seed_cafef {
+            maybe_auto_seed_cafef(&market_store);
+        }
         let workspace = WorkspaceStore::open(&workspace_db_path)?;
         let tv_feed = Arc::new(TradingViewFeed::new(TradingViewConfig::default()));
         let policy = CachePolicy::default();

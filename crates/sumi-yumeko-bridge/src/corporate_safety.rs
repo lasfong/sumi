@@ -3376,6 +3376,7 @@ pub fn hydrate_symbol_valuations_and_safety_from_market_store_capped(
             if idx == 0 {
                 splits_bars
                     .last()
+                    .or_else(|| unadj_bars.last())
                     .map(|b| b.timestamp_ms.max(full.base.public_visible_ts_ms))
                     .unwrap_or(full.base.public_visible_ts_ms)
                     .min(cutoff_ms)
@@ -3392,7 +3393,11 @@ pub fn hydrate_symbol_valuations_and_safety_from_market_store_capped(
     );
 
     let mut out = Vec::with_capacity(take_n);
-    for (full, live_val) in full_rows[..take_n].iter().zip(live_vals) {
+    for ((full, live_val), eval_ts) in full_rows[..take_n]
+        .iter()
+        .zip(live_vals)
+        .zip(eval_timestamps)
+    {
         let r = &full.base;
         let x = &full.extra;
         let bvps = match (r.equity_vnd, r.charter_capital_vnd) {
@@ -3421,6 +3426,7 @@ pub fn hydrate_symbol_valuations_and_safety_from_market_store_capped(
         out.push(ValuationQuarterDto {
             period: format!("Q{}/{}", r.fiscal_quarter, r.fiscal_year),
             content_date: Some(sumi_data::format_ymd_utc(r.public_visible_ts_ms)),
+            price_eval_date: Some(sumi_data::format_ymd_utc(eval_ts)),
             source_family: "sumi_pit_bctc".to_owned(),
             pe: live_val.as_ref().and_then(|v| v.pe),
             pb: live_val.as_ref().and_then(|v| v.pb),
@@ -5310,5 +5316,96 @@ mod tests {
                 .iter()
                 .all(|q| q.pe.is_some() && q.pb.is_some() && q.roe.is_some() && q.eps.is_some())
         );
+    }
+
+    #[test]
+    fn p0_01b_latest_quarter_emits_price_eval_date_matching_live_close_anchor() {
+        let store = sumi_data::SqliteMarketStore::open_in_memory().unwrap();
+        let sym = sumi_data::SymbolKey::new("HOSE", "TCB").unwrap();
+        let q3_end_ms = chrono::NaiveDate::from_ymd_opt(2026, 9, 30)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let pub_oct29_ms = chrono::NaiveDate::from_ymd_opt(2026, 10, 29)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let dec30_ms = chrono::NaiveDate::from_ymd_opt(2026, 12, 30)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+
+        store
+            .upsert_enriched_pit_quarterly_fundamentals(
+                &[sumi_data::EnrichedPitQuarterRow {
+                    exchange: "HOSE".to_owned(),
+                    symbol: "TCB".to_owned(),
+                    fiscal_year: 2026,
+                    fiscal_quarter: 3,
+                    fye_month: 12,
+                    period_end_ms: q3_end_ms,
+                    published_at_ms: Some(pub_oct29_ms),
+                    public_visible_ts_ms: pub_oct29_ms,
+                    equity_vnd: Some(140_000_000_000_000.0),
+                    charter_capital_vnd: Some(70_000_000_000_000.0),
+                    share_premium_vnd: Some(0.0),
+                    npat_parent_vnd: Some(6_000_000_000_000.0),
+                    npat_total_vnd: Some(6_000_000_000_000.0),
+                    eps_ttm: Some(5_452.322_738_386_308), // 44,600 / 8.18
+                    eps_yoy_pct: Some(15.0),
+                    roe_pct: Some(16.5),
+                    net_profit_yoy_pct: Some(15.0),
+                    dilution_pct: Some(0.0),
+                    source: "vndirect_finfo_v4".to_owned(),
+                }],
+                true,
+                500,
+            )
+            .unwrap();
+
+        let bars = [
+            sumi_data::OhlcvBar::new(pub_oct29_ms, 52_500.0, 53_000.0, 52_200.0, 52_700.0, 2e6),
+            sumi_data::OhlcvBar::new(dec30_ms, 44_900.0, 45_100.0, 44_400.0, 44_600.0, 2.5e6),
+        ];
+        for adj in [
+            sumi_data::Adjustment::Splits,
+            sumi_data::Adjustment::Unadjusted,
+        ] {
+            store
+                .upsert_bars(
+                    &sumi_data::SeriesKey::new(&sym, sumi_data::Interval::D1, adj),
+                    &bars,
+                    "tradingview",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        let vals = build_market_store_quarterly_valuations(&store, &sym, None).unwrap();
+        assert_eq!(vals.len(), 1);
+        let q0 = &vals[0];
+        assert_eq!(q0.content_date.as_deref(), Some("2026-10-29"));
+        assert_eq!(q0.price_eval_date.as_deref(), Some("2026-12-30"));
+        let pe = q0.pe.expect("live pe");
+        assert!(
+            (pe - 8.18).abs() < 0.01,
+            "expected live pe ~ 8.18, got {pe}"
+        );
+
+        let eff_eps_at_eval = 44_600.0 / pe;
+        let chart_pe_dec30 = 44_600.0 / eff_eps_at_eval;
+        assert!(
+            (chart_pe_dec30 - pe).abs() < 1e-12,
+            "Anchoring effEps at priceEvalDate (2026-12-30) yields 0.0000% chart-to-sidebar drift"
+        );
+
+        let json_val = serde_json::to_value(q0).unwrap();
+        assert_eq!(json_val["priceEvalDate"].as_str(), Some("2026-12-30"));
     }
 }

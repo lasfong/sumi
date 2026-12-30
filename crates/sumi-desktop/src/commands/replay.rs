@@ -240,9 +240,21 @@ fn compute_replay_vn_band(
     compute_vn_band_from_bars(&sym_info, rt_bars_up_to_cutoff)
 }
 
+const REPLAY_BASE_BAR_LIMIT: usize = 8_000;
+
 #[tauri::command]
 pub async fn replay_start(
     state: State<'_, AppState>,
+    ticker: String,
+    interval: String,
+    cut_timestamp_ms: Option<i64>,
+    active_intervals: Option<Vec<String>>,
+) -> DesktopResult<ReplaySnapshotResponse> {
+    replay_start_with_state(&state, ticker, interval, cut_timestamp_ms, active_intervals).await
+}
+
+pub async fn replay_start_with_state(
+    state: &AppState,
     ticker: String,
     interval: String,
     cut_timestamp_ms: Option<i64>,
@@ -272,13 +284,13 @@ pub async fn replay_start(
     for &cand_iv in &tracked_intervals {
         let series = SeriesKey::new(&sym, cand_iv, Adjustment::Splits);
         let mut cand_bars = svc
-            .get_bars_instant(&BarsRequest::init(series.clone(), 8_000))
+            .get_bars_instant(&BarsRequest::init(series.clone(), REPLAY_BASE_BAR_LIMIT))
             .await
             .map(|p| p.bars)
             .unwrap_or_default();
         if cand_bars.len() < 10 {
             cand_bars = svc
-                .get_bars(&BarsRequest::init(series, 1_000))
+                .get_bars(&BarsRequest::init(series, REPLAY_BASE_BAR_LIMIT))
                 .await
                 .map(|p| p.bars)
                 .unwrap_or_default();
@@ -311,7 +323,7 @@ pub async fn replay_start(
     let cutoff_ms = cutoff_bar.map(|b| b.timestamp);
     let total_bars = bars.len();
     let status = controller.status;
-    let vn_band = compute_replay_vn_band(&state, &sym.ticker(), &visible_bars, chosen_iv);
+    let vn_band = compute_replay_vn_band(state, &sym.ticker(), &visible_bars, chosen_iv);
     let tracked_strings: Vec<String> = tracked_intervals
         .iter()
         .map(|iv| iv.as_str().to_owned())
@@ -335,15 +347,9 @@ pub async fn replay_start(
     }
 
     // Initialize isolated sandbox Replay Broker (NEVER touches or wipes live `paper_broker:*` in SQLite — `BUG-006`!).
-    let broker_snapshot = reset_replay_broker_at(
-        &state,
-        &sym.ticker(),
-        chosen_iv,
-        bars,
-        base_candles,
-        cut_idx,
-    )
-    .await?;
+    let broker_snapshot =
+        reset_replay_broker_at(state, &sym.ticker(), chosen_iv, bars, base_candles, cut_idx)
+            .await?;
 
     Ok(ReplaySnapshotResponse {
         active: true,
@@ -1314,6 +1320,15 @@ pub async fn save_replay_session(
     name: String,
     blind_mode: Option<bool>,
 ) -> DesktopResult<SavedReplaySessionRecord> {
+    save_replay_session_with_state(&state, id, name, blind_mode).await
+}
+
+pub async fn save_replay_session_with_state(
+    state: &AppState,
+    id: Option<String>,
+    name: String,
+    blind_mode: Option<bool>,
+) -> DesktopResult<SavedReplaySessionRecord> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err(DesktopError::Validation(
@@ -1350,7 +1365,7 @@ pub async fn save_replay_session(
         )
     };
 
-    let broker_snapshot_json = snapshot_replay_broker_json(&state).await;
+    let broker_snapshot_json = snapshot_replay_broker_json(state).await;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let rec = SavedReplaySessionRecord {
         id: id
@@ -1378,6 +1393,13 @@ pub async fn resume_replay_session(
     state: State<'_, AppState>,
     id: String,
 ) -> DesktopResult<ReplaySnapshotResponse> {
+    resume_replay_session_with_state(&state, id).await
+}
+
+pub async fn resume_replay_session_with_state(
+    state: &AppState,
+    id: String,
+) -> DesktopResult<ReplaySnapshotResponse> {
     let ws = state.workspace.clone();
     let saved = tokio::task::spawn_blocking(move || ws.get_replay_session(&id))
         .await
@@ -1391,13 +1413,13 @@ pub async fn resume_replay_session(
     let svc = state.active_market_service();
     let series = SeriesKey::new(&sym, chosen_iv, Adjustment::Splits);
     let mut bars = svc
-        .get_bars_instant(&BarsRequest::init(series.clone(), 4_000))
+        .get_bars_instant(&BarsRequest::init(series.clone(), REPLAY_BASE_BAR_LIMIT))
         .await
         .map(|p| p.bars)
         .unwrap_or_default();
     if bars.len() < 10 {
         bars = svc
-            .get_bars(&BarsRequest::init(series, 1_000))
+            .get_bars(&BarsRequest::init(series, REPLAY_BASE_BAR_LIMIT))
             .await
             .map(|p| p.bars)
             .unwrap_or_default();
@@ -1433,7 +1455,7 @@ pub async fn resume_replay_session(
         .map(|b| b.close);
     let total_bars = bars.len();
     let status = controller.status;
-    let vn_band = compute_replay_vn_band(&state, &sym.ticker(), &visible_bars, chosen_iv);
+    let vn_band = compute_replay_vn_band(state, &sym.ticker(), &visible_bars, chosen_iv);
     let tracked_strings: Vec<String> = tracked_intervals
         .iter()
         .map(|iv| iv.as_str().to_owned())
@@ -1457,7 +1479,7 @@ pub async fn resume_replay_session(
     }
 
     let broker_snapshot = restore_replay_broker_from_json(
-        &state,
+        state,
         &sym.ticker(),
         chosen_iv,
         bars,
@@ -2191,5 +2213,109 @@ mod tests {
             line.extend_data.as_ref().unwrap()["drawnAdjustment"].as_str(),
             Some("splits")
         );
+    }
+
+    #[tokio::test]
+    async fn new_p1_replay_01_resume_replay_session_preserves_open_200cp_position_on_4700_bar_symbol()
+     {
+        use crate::commands::broker::{SubmitPaperOrderInput, broker_submit_order_inner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mkt_path = dir.path().join("mkt_replay_4700.db");
+        let ws_path = dir.path().join("ws_replay_4700.db");
+
+        let day_ms = 86_400_000_i64;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let t0 = now_ms - 4_700 * day_ms; // Ends today so offline MarketCacheService triggers 0 network gap-fill!
+        let bars: Vec<OhlcvBar> = (0..4_700_i64)
+            .map(|i| {
+                let close = 20_000.0 + (i as f64) * 20.0;
+                OhlcvBar::new(
+                    t0 + i * day_ms,
+                    close - 150.0,
+                    close + 300.0,
+                    close - 250.0,
+                    close,
+                    1_200_000.0,
+                )
+            })
+            .collect();
+        let sym = SymbolKey::parse("HOSE:FPT").unwrap();
+        // Pre-seed `mkt_path` BEFORE `AppState::initialize` so `maybe_auto_seed_cafef` does not inject extra bars
+        {
+            let pre_store = sumi_data::SqliteMarketStore::open(&mkt_path).unwrap();
+            pre_store
+                .upsert_bars(
+                    &SeriesKey::new(&sym, Interval::D1, Adjustment::Splits),
+                    &bars,
+                    "test",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        let state = AppState::initialize_isolated_for_test(mkt_path, ws_path).unwrap();
+        state.set_offline(true);
+
+        let cut_idx = 4_056_usize;
+        let cut_ts_ms = bars[cut_idx].timestamp;
+        let started = replay_start_with_state(
+            &state,
+            "HOSE:FPT".to_owned(),
+            "1D".to_owned(),
+            Some(cut_ts_ms),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.total_bars, 4_700);
+        assert_eq!(started.cursor_index, cut_idx);
+        assert_eq!(started.cutoff_timestamp_ms, Some(cut_ts_ms));
+
+        let after_buy = broker_submit_order_inner(
+            &state,
+            SubmitPaperOrderInput {
+                ticker: "HOSE:FPT".to_owned(),
+                interval: "1D".to_owned(),
+                side: "BUY".to_owned(),
+                vn_order_type: "MP".to_owned(),
+                quantity: 200.0,
+                price: None,
+                stop_loss: None,
+                take_profit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            after_buy.open_position.as_ref().map(|p| p.quantity),
+            Some(200.0)
+        );
+
+        let saved = save_replay_session_with_state(
+            &state,
+            Some("fpt_2024_06_05".to_owned()),
+            "Phiên FPT > 4,000 nến".to_owned(),
+            Some(false),
+        )
+        .await
+        .unwrap();
+
+        // Wipe in-memory replay & replay_broker state to simulate app restart before resuming
+        *state.replay.lock().await = None;
+        *state.replay_broker.lock().await = crate::state::PaperBrokerRuntime::default();
+
+        let resumed = resume_replay_session_with_state(&state, saved.id)
+            .await
+            .unwrap();
+        assert_eq!(resumed.total_bars, 4_700);
+        assert_eq!(resumed.cursor_index, cut_idx);
+        assert_eq!(resumed.cutoff_timestamp_ms, Some(cut_ts_ms));
+        let pos = resumed
+            .broker
+            .as_ref()
+            .and_then(|b| b.open_position.as_ref())
+            .expect("open 200 CP position at bar 4,056 must survive resume_replay_session");
+        assert_eq!(pos.quantity, 200.0);
     }
 }

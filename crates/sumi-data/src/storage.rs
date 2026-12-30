@@ -3090,6 +3090,65 @@ impl SqliteMarketStore {
         self.query_bars(key, mode, limit)
     }
 
+    /// Loads `(sym 1D Splits, sym 1D Unadjusted, HOSE:VNINDEX 1D Splits)` in a single SQLite
+    /// connection pass (`prepare_cached` B-tree seeks, `0` extra connection opens) for sub-16ms
+    /// cold `yumeko_get_qmv_series` chart series hydration (`[P0-09]`).
+    pub fn query_qmv_chart_input_bars(
+        &self,
+        sym_key: &SymbolKey,
+        mode: BarQueryMode,
+        limit: usize,
+    ) -> Result<(Vec<OhlcvBar>, Vec<OhlcvBar>, Vec<OhlcvBar>)> {
+        let query_triple =
+            |conn: &Connection| -> Result<(Vec<OhlcvBar>, Vec<OhlcvBar>, Vec<OhlcvBar>)> {
+                let adj = Self::query_bars_with_conn(
+                    conn,
+                    &SeriesKey::new(sym_key, Interval::D1, Adjustment::Splits),
+                    mode,
+                    limit,
+                )
+                .map(|p| p.bars)
+                .unwrap_or_default();
+                if adj.is_empty() {
+                    return Ok((adj, Vec::new(), Vec::new()));
+                }
+                let unadj = Self::query_bars_with_conn(
+                    conn,
+                    &SeriesKey::new(sym_key, Interval::D1, Adjustment::Unadjusted),
+                    mode,
+                    limit,
+                )
+                .map(|p| p.bars)
+                .unwrap_or_default();
+                let vni = SymbolKey::new("HOSE", "VNINDEX")
+                    .ok()
+                    .and_then(|vk| {
+                        Self::query_bars_with_conn(
+                            conn,
+                            &SeriesKey::new(&vk, Interval::D1, Adjustment::Splits),
+                            mode,
+                            limit,
+                        )
+                        .ok()
+                    })
+                    .map(|p| p.bars)
+                    .unwrap_or_default();
+                Ok((adj, unadj, vni))
+            };
+
+        if let Ok(guard) = self.conn.try_lock() {
+            return query_triple(&guard);
+        }
+        if let Some(ro_conn) = self.open_read_conn()? {
+            return query_triple(&ro_conn);
+        }
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        query_triple(&guard)
+    }
+
     fn query_bars_with_conn(
         conn: &Connection,
         key: &SeriesKey,

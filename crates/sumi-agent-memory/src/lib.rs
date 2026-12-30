@@ -824,7 +824,15 @@ impl SumiAgentMemoryStore {
         }
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(std::time::Duration::from_millis(15_000))?;
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        // SQLite persists `WAL` mode in the database file header once set during `init_schema()`.
+        // Skipping redundant `PRAGMA journal_mode = WAL` on already-initialized brain directories
+        // avoids exclusive WAL-header lock negotiation on hot `< 15ms` companion write turns.
+        let already_wal = initialized_brain_dirs()
+            .lock()
+            .is_ok_and(|g| g.contains(&self.brain_dir));
+        if !already_wal {
+            let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        }
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         let _ = conn.pragma_update(None, "foreign_keys", "ON");
         Ok(conn)
@@ -2092,7 +2100,7 @@ impl SumiAgentMemoryStore {
             .any(|(c, _)| *c == clean_slug)
         {
             return Err(AgentMemoryError::ConstitutionViolation(format!(
-                "Canonical skill `{clean_slug}` is immutable; Learned Skills must use a new tactical slug."
+                "Kỹ năng gốc `{clean_slug}` được khóa bất biến; Kỹ năng học mới phải dùng tên định danh riêng."
             )));
         }
 
@@ -2125,38 +2133,38 @@ impl SumiAgentMemoryStore {
             wfo_row
         else {
             return Err(AgentMemoryError::WfoGateRejected(format!(
-                "Missing WFO proof run `{wfo_run_id}`"
+                "Không tìm thấy hồ sơ kiểm định WFO `{wfo_run_id}`"
             )));
         };
 
         if const_ok == 0 {
             return Err(AgentMemoryError::ConstitutionViolation(
-                "Referenced WFO run violated CONSTITUTION.md".to_owned(),
+                "Hồ sơ kiểm định WFO vi phạm quy tắc bất biến trong CONSTITUTION.md".to_owned(),
             ));
         }
         if folds < 5 {
             return Err(AgentMemoryError::WfoGateRejected(format!(
-                "WFO requires >= 5 folds (got {folds})"
+                "Kiểm định WFO yêu cầu tối thiểu 5 chu kỳ (hiện có {folds} chu kỳ)"
             )));
         }
         if sample_trades < 30 {
             return Err(AgentMemoryError::WfoGateRejected(format!(
-                "WFO requires N >= 30 trades to prevent small-sample superstition (got {sample_trades})"
+                "Cần tối thiểu N >= 30 lệnh ngoài mẫu (OOS) để chống nhiễu mẫu nhỏ (hiện có {sample_trades} lệnh)"
             )));
         }
         if wfe_pct < 50.0 {
             return Err(AgentMemoryError::WfoGateRejected(format!(
-                "WFO requires Walk-Forward Efficiency >= 50.0% (got {wfe_pct:.1}%)"
+                "Hiệu suất duy trì ngoài mẫu (WFE) phải đạt >= 50.0% (hiện đạt {wfe_pct:.1}%)"
             )));
         }
         if !plateau_pct.is_finite() || plateau_pct < 65.0 {
             return Err(AgentMemoryError::WfoGateRejected(format!(
-                "WFO requires Plateau Stability >= 65.0% across 12-variant neighborhood grid (got {plateau_pct:.1}%)"
+                "Độ ổn định cao nguyên tham số (Plateau) phải đạt >= 65.0% trên lưới 12 biến thể lân cận (hiện đạt {plateau_pct:.1}%)"
             )));
         }
         if oos_pf < 1.05 || passed_gate == 0 {
             return Err(AgentMemoryError::WfoGateRejected(format!(
-                "WFO out-of-sample Profit Factor ({oos_pf:.2}) failed statistical gate"
+                "Hệ số lợi nhuận ngoài mẫu (Profit Factor = {oos_pf:.2}) chưa vượt ngưỡng thống kê >= 1.05"
             )));
         }
 
@@ -2620,7 +2628,29 @@ impl SumiAgentMemoryStore {
         if !sqlite_table_exists(&conn, "companion_chat_sessions")? {
             return Ok(Vec::new());
         }
-        let mut stmt = conn.prepare(
+        let has_msgs = sqlite_table_exists(&conn, "companion_chat_messages")?;
+        let sql = if has_msgs {
+            "SELECT session_key, title, pinned, created_at_ms, updated_at_ms
+             FROM (
+                 SELECT
+                     s.session_key,
+                     s.title,
+                     s.pinned,
+                     s.created_at_ms,
+                     MAX(
+                         s.updated_at_ms,
+                         COALESCE(
+                             (SELECT MAX(m.created_at_ms) FROM companion_chat_messages m WHERE m.session_key = s.session_key),
+                             s.updated_at_ms
+                         )
+                     ) AS updated_at_ms
+                 FROM companion_chat_sessions s
+                 WHERE s.session_key GLOB 'copilot:*'
+                 ORDER BY s.pinned DESC, updated_at_ms DESC, s.session_key ASC
+                 LIMIT ?1
+             )
+             ORDER BY session_key ASC"
+        } else {
             "SELECT session_key, title, pinned, created_at_ms, updated_at_ms
              FROM (
                  SELECT * FROM companion_chat_sessions
@@ -2628,8 +2658,9 @@ impl SumiAgentMemoryStore {
                  ORDER BY pinned DESC, updated_at_ms DESC, session_key ASC
                  LIMIT ?1
              )
-             ORDER BY session_key ASC",
-        )?;
+             ORDER BY session_key ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(params![cap], |r| {
             Ok(CompanionChatSessionSyncDto {
                 session_id: r.get(0)?,
@@ -2646,8 +2677,10 @@ impl SumiAgentMemoryStore {
             if !crate::companion_chat::is_valid_copilot_session_key(&s.session_id) {
                 continue;
             }
+            let norm_t =
+                crate::companion_chat::normalize_companion_session_title_vi(s.title.trim());
             s.title = crate::companion_chat::collapse_and_truncate_utf8_chars(
-                s.title.trim(),
+                &norm_t,
                 crate::companion_chat::MAX_SESSION_TITLE_CHARS,
             );
             if s.title.is_empty() || contains_secret_sync_token(&s.title) {
@@ -2678,8 +2711,10 @@ impl SumiAgentMemoryStore {
             if !crate::companion_chat::is_valid_copilot_session_key(raw_key) {
                 continue;
             }
+            let norm_incoming =
+                crate::companion_chat::normalize_companion_session_title_vi(s.title.trim());
             let clean_title = crate::companion_chat::collapse_and_truncate_utf8_chars(
-                s.title.trim(),
+                &norm_incoming,
                 crate::companion_chat::MAX_SESSION_TITLE_CHARS,
             );
             if clean_title.is_empty() || contains_secret_sync_token(&clean_title) {
@@ -2719,9 +2754,39 @@ impl SumiAgentMemoryStore {
                     let local_is_placeholder = local_title.trim().is_empty()
                         || local_title == crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI
                         || local_title == crate::companion_chat::DEFAULT_DAILY_SESSION_TITLE_VI;
+                    let remote_is_placeholder = clean_title.trim().is_empty()
+                        || clean_title == crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI
+                        || clean_title == crate::companion_chat::DEFAULT_DAILY_SESSION_TITLE_VI;
+                    let local_is_auto_derived = !local_is_placeholder
+                        && sqlite_table_exists(&conn, "companion_chat_messages").unwrap_or(false)
+                        && conn
+                            .query_row(
+                                "SELECT content_markdown FROM companion_chat_messages
+                                 WHERE session_key = ?1 AND role = 'user'
+                                 ORDER BY created_at_ms ASC, rowid ASC
+                                 LIMIT 1",
+                                params![raw_key],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|first_u| {
+                                let fb = if raw_key == COMPANION_DAILY_SESSION_KEY {
+                                    crate::companion_chat::DEFAULT_DAILY_SESSION_TITLE_VI
+                                } else {
+                                    crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI
+                                };
+                                crate::companion_chat::derive_companion_session_title_or(
+                                    &first_u, fb,
+                                ) == local_title
+                            });
                     let remote_is_newer = s.updated_at_ms > local_updated_ms
                         || (s.updated_at_ms == local_updated_ms
                             && local_is_placeholder
+                            && clean_title != local_title)
+                        || ((local_is_placeholder || local_is_auto_derived)
+                            && !remote_is_placeholder
                             && clean_title != local_title);
                     if remote_is_newer {
                         let eff_created = if local_created_ms > 0 && s.created_at_ms > 0 {
@@ -2821,7 +2886,9 @@ impl SumiAgentMemoryStore {
             if !crate::companion_chat::is_valid_copilot_session_key(&m.session_key) {
                 continue;
             }
-            let mut cleaned = sanitize_companion_chat_text_for_sync(&m.content_markdown);
+            let mut cleaned = sanitize_companion_chat_text_for_sync(
+                &crate::companion_chat::sanitize_companion_reply_markdown(&m.content_markdown),
+            );
             if cleaned.len() > MAX_SINGLE_MESSAGE_MD_BYTES {
                 let mut cut = MAX_SINGLE_MESSAGE_MD_BYTES;
                 while cut > 0 && !cleaned.is_char_boundary(cut) {
@@ -2875,7 +2942,9 @@ impl SumiAgentMemoryStore {
                 continue;
             }
             let sk = crate::companion_chat::normalize_companion_session_key(Some(&msg.session_key));
-            let clean_content = sanitize_companion_chat_text_for_sync(&msg.content_markdown);
+            let clean_content = sanitize_companion_chat_text_for_sync(
+                &crate::companion_chat::sanitize_companion_reply_markdown(&msg.content_markdown),
+            );
             let inserted = conn.execute(
                 "INSERT OR IGNORE INTO companion_chat_messages (
                     message_id, session_key, role, symbol_context, trading_date,
@@ -2903,7 +2972,9 @@ impl SumiAgentMemoryStore {
                 } else {
                     crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI
                 };
-                let derived_title = if msg.role.trim() == "user" {
+                let has_user_text = msg.role.trim().eq_ignore_ascii_case("user")
+                    && !clean_content.trim().is_empty();
+                let derived_title = if has_user_text {
                     crate::companion_chat::derive_companion_session_title_or(
                         &clean_content,
                         fallback_title,
@@ -2911,38 +2982,30 @@ impl SumiAgentMemoryStore {
                 } else {
                     fallback_title.to_owned()
                 };
+                // Only populate `derived_title` when inserting a brand-new `session_key` (or upgrading an
+                // empty/`DEFAULT_NEW_SESSION_TITLE_VI` placeholder) — NEVER overwrite an existing custom `[✎]` title!
                 let _ = conn.execute(
-                    "INSERT OR IGNORE INTO companion_chat_sessions (
+                    "INSERT INTO companion_chat_sessions (
                         session_key, title, pinned, created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, 0, ?3, ?3)",
-                    params![&sk, &derived_title, msg.created_at_ms],
+                     ) VALUES (?1, ?2, 0, ?3, ?3)
+                     ON CONFLICT(session_key) DO UPDATE SET
+                        title = CASE
+                            WHEN ?5 != 0
+                              AND (TRIM(companion_chat_sessions.title) = ''
+                                   OR companion_chat_sessions.title = ?4)
+                            THEN excluded.title
+                            ELSE companion_chat_sessions.title
+                        END,
+                        created_at_ms = MIN(companion_chat_sessions.created_at_ms, excluded.created_at_ms),
+                        updated_at_ms = MAX(companion_chat_sessions.updated_at_ms, excluded.updated_at_ms)",
+                    params![
+                        &sk,
+                        &derived_title,
+                        msg.created_at_ms,
+                        crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI,
+                        i32::from(has_user_text),
+                    ],
                 );
-                if msg.role.trim() == "user" && !clean_content.trim().is_empty() {
-                    let _ = conn.execute(
-                        "UPDATE companion_chat_sessions
-                         SET title = CASE
-                                 WHEN TRIM(title) = '' OR title = ?4 THEN ?2
-                                 ELSE title
-                             END,
-                             created_at_ms = MIN(created_at_ms, ?3),
-                             updated_at_ms = MAX(updated_at_ms, ?3)
-                         WHERE session_key = ?1",
-                        params![
-                            &sk,
-                            &derived_title,
-                            msg.created_at_ms,
-                            crate::companion_chat::DEFAULT_NEW_SESSION_TITLE_VI,
-                        ],
-                    );
-                } else {
-                    let _ = conn.execute(
-                        "UPDATE companion_chat_sessions
-                         SET created_at_ms = MIN(created_at_ms, ?2),
-                             updated_at_ms = MAX(updated_at_ms, ?2)
-                         WHERE session_key = ?1",
-                        params![&sk, msg.created_at_ms],
-                    );
-                }
             }
             merged += inserted;
         }
@@ -3361,7 +3424,7 @@ fn sanitize_skill_slug(raw: &str) -> MemoryResult<String> {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
     {
         return Err(AgentMemoryError::Validation(format!(
-            "Invalid skill slug `{raw}`"
+            "Tên định danh kỹ năng không hợp lệ `{raw}` (chỉ dùng chữ thường a-z, số 0-9, dấu `-` hoặc `_`)"
         )));
     }
     Ok(s)

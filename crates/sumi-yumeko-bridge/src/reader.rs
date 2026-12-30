@@ -224,13 +224,21 @@ pub struct TopDownSymbolContextDto {
 pub struct QmvActiveMoneyPointDto {
     pub date: String,
     pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_vnd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shark: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wolf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheep: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trend_shark: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trend_wolf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trend_sheep: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
 }
 
@@ -239,12 +247,19 @@ pub struct QmvActiveMoneyPointDto {
 pub struct QmvForeignFlowPointDto {
     pub date: String,
     pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_vnd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buy_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sell_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buy_volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sell_volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_volume: Option<f64>,
 }
 
@@ -459,8 +474,10 @@ fn topdown_context_lru() -> &'static Mutex<BoundedBridgeLru<TopDownSymbolContext
     CACHE.get_or_init(|| Mutex::new(BoundedBridgeLru::new(MAX_TOPDOWN_LRU_ENTRIES)))
 }
 
-fn qmv_series_lru() -> &'static Mutex<BoundedBridgeLru<QmvRealChartSeriesDto>> {
-    static CACHE: OnceLock<Mutex<BoundedBridgeLru<QmvRealChartSeriesDto>>> = OnceLock::new();
+type CachedQmvSeriesEntry = (QmvRealChartSeriesDto, Option<String>);
+
+fn qmv_series_lru() -> &'static Mutex<BoundedBridgeLru<CachedQmvSeriesEntry>> {
+    static CACHE: OnceLock<Mutex<BoundedBridgeLru<CachedQmvSeriesEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BoundedBridgeLru::new(MAX_QMV_SERIES_LRU_ENTRIES)))
 }
 
@@ -682,16 +699,48 @@ impl YumekoReadOnlyBridge {
     /// or a co-located sibling `yumeko/data/qmv-shared.sqlite` directory (0% hardcoded personal paths).
     #[must_use]
     pub fn discover_default() -> Self {
-        let sqlite_path = std::env::var("YUMEKO_SQLITE_PATH")
-            .ok()
-            .map(|s| s.trim().to_owned())
+        type DiscoverEnvKey = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        type DiscoverCacheSlot =
+            Option<(DiscoverEnvKey, std::time::Instant, PathBuf, Option<PathBuf>)>;
+        static DISCOVER_CACHE: OnceLock<Mutex<DiscoverCacheSlot>> = OnceLock::new();
+
+        let env_key: DiscoverEnvKey = (
+            std::env::var("YUMEKO_SQLITE_PATH").ok(),
+            std::env::var("YUMEKO_QMV_SHARED_SQLITE").ok(),
+            std::env::var("YUMEKO_LEGACY_SQLITE").ok(),
+            std::env::var("YUMEKO_DATA_DIR").ok(),
+            std::env::var("YUMEKO_CONFIG_DIR").ok(),
+        );
+        let cache = DISCOVER_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock()
+            && let Some((ref k, ts, ref sq, ref sh)) = *guard
+            && k == &env_key
+            && ts.elapsed() <= std::time::Duration::from_millis(250)
+        {
+            return Self {
+                sqlite_path: sq.clone(),
+                qmv_shared_path: sh.clone(),
+            };
+        }
+
+        let sqlite_path = env_key
+            .0
+            .as_deref()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| yumeko_data_dir().join("yumeko-app.sqlite"));
-        let qmv_shared_path = std::env::var("YUMEKO_QMV_SHARED_SQLITE")
-            .ok()
-            .or_else(|| std::env::var("YUMEKO_LEGACY_SQLITE").ok())
-            .map(|s| s.trim().to_owned())
+        let qmv_shared_path = env_key
+            .1
+            .as_deref()
+            .or(env_key.2.as_deref())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_file())
@@ -709,12 +758,8 @@ impl YumekoReadOnlyBridge {
                         || norm.contains("/var/folders/")
                         || norm.to_ascii_lowercase().contains("/appdata/local/temp/")
                 };
-                let isolated_test = std::env::var("YUMEKO_SQLITE_PATH")
-                    .ok()
-                    .is_some_and(|p| is_tmp_env(&p))
-                    || std::env::var("YUMEKO_CONFIG_DIR")
-                        .ok()
-                        .is_some_and(|p| is_tmp_env(&p));
+                let isolated_test = env_key.0.as_deref().is_some_and(is_tmp_env)
+                    || env_key.4.as_deref().is_some_and(is_tmp_env);
                 if isolated_test {
                     return None;
                 }
@@ -737,6 +782,14 @@ impl YumekoReadOnlyBridge {
                     .join("qmv-shared.sqlite");
                 home_cand.is_file().then_some(home_cand)
             });
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((
+                env_key,
+                std::time::Instant::now(),
+                sqlite_path.clone(),
+                qmv_shared_path.clone(),
+            ));
+        }
         Self {
             sqlite_path,
             qmv_shared_path,
@@ -2090,6 +2143,61 @@ impl YumekoReadOnlyBridge {
         ticker_or_symbol: &str,
         as_of: Option<&str>,
     ) -> BridgeResult<QmvRealChartSeriesDto> {
+        Ok(self
+            .load_qmv_stock_series_and_max_dnse_ymd(ticker_or_symbol, as_of)?
+            .0)
+    }
+
+    /// Single-checkout variant returning `(QmvRealChartSeriesDto, max_dnse_price_history_as_of)`
+    /// on the same pooled read-only `yumeko-app.sqlite` handle (`0` redundant connection checkout
+    /// or second `has_dnse_ohlcv_newer_than` roundtrip on cold chart loads, `[P0-09]`).
+    pub fn load_qmv_stock_series_and_max_dnse_ymd(
+        &self,
+        ticker_or_symbol: &str,
+        as_of: Option<&str>,
+    ) -> BridgeResult<(QmvRealChartSeriesDto, Option<String>)> {
+        #[derive(Deserialize)]
+        struct RawCompactBody<'a> {
+            #[serde(default, borrow)]
+            content_date: Option<&'a str>,
+            #[serde(default)]
+            values: Vec<Value>,
+            #[serde(default)]
+            missing_fields: Vec<usize>,
+        }
+
+        #[derive(Clone, Copy)]
+        struct CompactSchemaIndices {
+            close: Option<usize>,
+            tmc: Option<usize>,
+            tma20: Option<usize>,
+            tma50: Option<usize>,
+            dspi: Option<usize>,
+            dspi_ma5: Option<usize>,
+            dspi_ma20: Option<usize>,
+            mpicp_all: Option<usize>,
+            mpicp_z: Option<usize>,
+            dm: Option<usize>,
+            ds: Option<usize>,
+            stop_loss: Option<usize>,
+            tp1: Option<usize>,
+            tp2: Option<usize>,
+            price: Option<usize>,
+            shark: Option<usize>,
+            wolf: Option<usize>,
+            sheep: Option<usize>,
+            trend_shark: Option<usize>,
+            trend_wolf: Option<usize>,
+            trend_sheep: Option<usize>,
+            vol: Option<usize>,
+            buy_val: Option<usize>,
+            sell_val: Option<usize>,
+            tot_val: Option<usize>,
+            buy_vol: Option<usize>,
+            sell_vol: Option<usize>,
+            tot_vol: Option<usize>,
+        }
+
         let sym = strip_exchange_prefix(ticker_or_symbol);
         let as_of_clean = as_of
             .map(str::trim)
@@ -2127,11 +2235,43 @@ impl YumekoReadOnlyBridge {
                 market_slot_gearbox: None,
                 sumi_v4_signature: Vec::new(),
             };
+            let pair = (empty_dto, None);
             if let Ok(mut guard) = qmv_series_lru().lock() {
-                guard.insert(lru_key, empty_dto.clone());
+                guard.insert(lru_key, pair.clone());
             }
-            return Ok(empty_dto);
+            return Ok(pair);
         }
+
+        let max_dnse_ymd: Option<String> = primary_conn.as_deref().and_then(|pconn| {
+            if !table_exists(pconn, "dnse_mcp_observations").unwrap_or(false) {
+                return None;
+            }
+            let sym_vars = canonical_symbol_sql_variants(&sym);
+            let mut max_stmt = pconn
+                .prepare_cached(
+                    "SELECT MAX(COALESCE(as_of, '9999-99-99'))
+                     FROM dnse_mcp_observations
+                     WHERE tool_name = 'price_get_history'
+                       AND symbol IN (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .ok()?;
+            max_stmt
+                .query_row(
+                    params![
+                        &sym_vars[0],
+                        &sym_vars[1],
+                        &sym_vars[2],
+                        &sym_vars[3],
+                        &sym_vars[4],
+                        &sym_vars[5],
+                    ],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
 
         let as_of_ref = as_of_clean.as_deref();
         let unit = if crate::contract::is_index_or_futures_symbol(&sym) {
@@ -2180,10 +2320,10 @@ impl YumekoReadOnlyBridge {
                      WHERE owner = ?1 AND family = ?2 AND entity = ?3
                      GROUP BY content_date ORDER BY content_date DESC LIMIT 260"
                 };
-                let mut exists_stmt = conn.prepare(
+                let mut exists_stmt = conn.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE owner = ?1 AND family = ?2 AND entity = ?3 LIMIT 1)",
                 )?;
-                let mut rid_stmt = conn.prepare(rid_sql)?;
+                let mut rid_stmt = conn.prepare_cached(rid_sql)?;
                 let mut all_rids: Vec<i64> = Vec::with_capacity(512);
                 for fam in [
                     "technical_metrics",
@@ -2221,29 +2361,62 @@ impl YumekoReadOnlyBridge {
                 all_rids.sort_unstable();
                 all_rids.dedup();
 
-                let field_f64 = |vals: &[Value],
-                                 missing: &[bool],
-                                 fields: &[String],
-                                 want: &str|
-                 -> Option<f64> {
-                    let i = fields.iter().position(|f| f == want)?;
-                    if missing.get(i).copied().unwrap_or(false) {
-                        return None;
+                let mut schema_idx_cache: HashMap<String, CompactSchemaIndices> =
+                    HashMap::with_capacity(8);
+                let build_schema_indices = |fields: &[String]| -> CompactSchemaIndices {
+                    let pos = |want: &str| fields.iter().position(|f| f == want);
+                    CompactSchemaIndices {
+                        close: pos("Close"),
+                        tmc: pos("TMC"),
+                        tma20: pos("TMA20"),
+                        tma50: pos("TMA50"),
+                        dspi: pos("DSPI"),
+                        dspi_ma5: pos("DSPIMA5"),
+                        dspi_ma20: pos("DSPIMA20"),
+                        mpicp_all: pos("MPICPALL"),
+                        mpicp_z: pos("MPICPZ"),
+                        dm: pos("DM"),
+                        ds: pos("DS"),
+                        stop_loss: pos("StopLoss"),
+                        tp1: pos("TargetPrice1"),
+                        tp2: pos("TargetPrice2"),
+                        price: pos("Price"),
+                        shark: pos("Shark"),
+                        wolf: pos("Wolf"),
+                        sheep: pos("Sheep"),
+                        trend_shark: pos("TrendShark"),
+                        trend_wolf: pos("TrendWolf"),
+                        trend_sheep: pos("TrendSheep"),
+                        vol: pos("Volumn").or_else(|| pos("Volume")),
+                        buy_val: pos("BuyValue"),
+                        sell_val: pos("SellValue"),
+                        tot_val: pos("TotalValue"),
+                        buy_vol: pos("BuyVolumn").or_else(|| pos("BuyVolume")),
+                        sell_vol: pos("SellVolumn").or_else(|| pos("SellVolume")),
+                        tot_vol: pos("TotalVolumn"),
                     }
-                    let v = vals.get(i)?;
-                    if let Some(n) = v.as_f64() {
-                        return n.is_finite().then_some(n);
-                    }
-                    if let Some(s) = v.as_str() {
-                        let clean = s.trim().replace([',', '%'], "");
-                        if let Ok(n) = clean.parse::<f64>()
-                            && n.is_finite()
-                        {
-                            return Some(n);
-                        }
-                    }
-                    None
                 };
+
+                let field_at =
+                    |vals: &[Value], missing: &[usize], idx_opt: Option<usize>| -> Option<f64> {
+                        let i = idx_opt?;
+                        if missing.contains(&i) {
+                            return None;
+                        }
+                        let v = vals.get(i)?;
+                        if let Some(n) = v.as_f64() {
+                            return n.is_finite().then_some(n);
+                        }
+                        if let Some(s) = v.as_str() {
+                            let clean = s.trim().replace([',', '%'], "");
+                            if let Ok(n) = clean.parse::<f64>()
+                                && n.is_finite()
+                            {
+                                return Some(n);
+                            }
+                        }
+                        None
+                    };
 
                 for chunk in all_rids.chunks(180) {
                     let ph = (1..=chunk.len())
@@ -2265,41 +2438,35 @@ impl YumekoReadOnlyBridge {
                         ))
                     })?;
                     for (fam, cdate_opt, sref, body_str) in rows.flatten() {
-                        let Some(fields) = cached_schemas.get(&sref) else {
+                        let sc = if let Some(&cached_sc) = schema_idx_cache.get(&sref) {
+                            cached_sc
+                        } else {
+                            let Some(fields) = cached_schemas.get(&sref) else {
+                                continue;
+                            };
+                            let built_sc = build_schema_indices(fields);
+                            schema_idx_cache.insert(sref, built_sc);
+                            built_sc
+                        };
+                        let Ok(raw_body) = serde_json::from_str::<RawCompactBody<'_>>(&body_str)
+                        else {
                             continue;
                         };
-                        let Ok(raw_val) = serde_json::from_str::<Value>(&body_str) else {
-                            continue;
-                        };
-                        let date_raw = cdate_opt
-                            .as_deref()
-                            .or_else(|| raw_val.get("content_date").and_then(Value::as_str));
+                        let date_raw = cdate_opt.as_deref().or(raw_body.content_date);
                         let Some(date_str) = date_raw.and_then(normalize_iso_date) else {
                             continue;
                         };
                         let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
                             continue;
                         };
-                        let Some(vals) = raw_val.get("values").and_then(Value::as_array) else {
-                            continue;
-                        };
-                        let mut missing = vec![false; vals.len()];
-                        if let Some(m_arr) = raw_val.get("missing_fields").and_then(Value::as_array)
-                        {
-                            for mv in m_arr {
-                                if let Some(mi) = mv.as_u64().map(|x| x as usize)
-                                    && mi < missing.len()
-                                {
-                                    missing[mi] = true;
-                                }
-                            }
-                        }
+                        let vals = &raw_body.values;
+                        let missing = &raw_body.missing_fields;
                         match fam.as_str() {
                             "technical_metrics" => {
-                                let close_kvnd = field_f64(vals, &missing, fields, "Close");
-                                let sl_kvnd = field_f64(vals, &missing, fields, "StopLoss");
-                                let tp1_kvnd = field_f64(vals, &missing, fields, "TargetPrice1");
-                                let tp2_kvnd = field_f64(vals, &missing, fields, "TargetPrice2");
+                                let close_kvnd = field_at(vals, missing, sc.close);
+                                let sl_kvnd = field_at(vals, missing, sc.stop_loss);
+                                let tp1_kvnd = field_at(vals, missing, sc.tp1);
+                                let tp2_kvnd = field_at(vals, missing, sc.tp2);
                                 stock_bb_by_date.insert(
                                     date_str.clone(),
                                     QmvStockBbPointDto {
@@ -2307,16 +2474,16 @@ impl YumekoReadOnlyBridge {
                                         timestamp_ms: ts_ms,
                                         close_vnd: close_kvnd
                                             .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                                        tmc: field_f64(vals, &missing, fields, "TMC"),
-                                        tma20: field_f64(vals, &missing, fields, "TMA20"),
-                                        tma50: field_f64(vals, &missing, fields, "TMA50"),
-                                        dspi: field_f64(vals, &missing, fields, "DSPI"),
-                                        dspi_ma5: field_f64(vals, &missing, fields, "DSPIMA5"),
-                                        dspi_ma20: field_f64(vals, &missing, fields, "DSPIMA20"),
-                                        mpicp_all: field_f64(vals, &missing, fields, "MPICPALL"),
-                                        mpicp_z: field_f64(vals, &missing, fields, "MPICPZ"),
-                                        dm: field_f64(vals, &missing, fields, "DM"),
-                                        ds: field_f64(vals, &missing, fields, "DS"),
+                                        tmc: field_at(vals, missing, sc.tmc),
+                                        tma20: field_at(vals, missing, sc.tma20),
+                                        tma50: field_at(vals, missing, sc.tma50),
+                                        dspi: field_at(vals, missing, sc.dspi),
+                                        dspi_ma5: field_at(vals, missing, sc.dspi_ma5),
+                                        dspi_ma20: field_at(vals, missing, sc.dspi_ma20),
+                                        mpicp_all: field_at(vals, missing, sc.mpicp_all),
+                                        mpicp_z: field_at(vals, missing, sc.mpicp_z),
+                                        dm: field_at(vals, missing, sc.dm),
+                                        ds: field_at(vals, missing, sc.ds),
                                         stop_loss_vnd: sl_kvnd
                                             .filter(|v| *v > 0.0)
                                             .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
@@ -2330,7 +2497,7 @@ impl YumekoReadOnlyBridge {
                                 );
                             }
                             "active_money" => {
-                                let price_kvnd = field_f64(vals, &missing, fields, "Price");
+                                let price_kvnd = field_at(vals, missing, sc.price);
                                 active_by_date.insert(
                                     date_str.clone(),
                                     QmvActiveMoneyPointDto {
@@ -2338,45 +2505,30 @@ impl YumekoReadOnlyBridge {
                                         timestamp_ms: ts_ms,
                                         price_vnd: price_kvnd
                                             .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                                        shark: field_f64(vals, &missing, fields, "Shark"),
-                                        wolf: field_f64(vals, &missing, fields, "Wolf"),
-                                        sheep: field_f64(vals, &missing, fields, "Sheep"),
-                                        trend_shark: field_f64(
-                                            vals,
-                                            &missing,
-                                            fields,
-                                            "TrendShark",
-                                        ),
-                                        trend_wolf: field_f64(vals, &missing, fields, "TrendWolf"),
-                                        trend_sheep: field_f64(
-                                            vals,
-                                            &missing,
-                                            fields,
-                                            "TrendSheep",
-                                        ),
-                                        volume: field_f64(vals, &missing, fields, "Volumn")
-                                            .or_else(|| {
-                                                field_f64(vals, &missing, fields, "Volume")
-                                            }),
+                                        shark: field_at(vals, missing, sc.shark),
+                                        wolf: field_at(vals, missing, sc.wolf),
+                                        sheep: field_at(vals, missing, sc.sheep),
+                                        trend_shark: field_at(vals, missing, sc.trend_shark),
+                                        trend_wolf: field_at(vals, missing, sc.trend_wolf),
+                                        trend_sheep: field_at(vals, missing, sc.trend_sheep),
+                                        volume: field_at(vals, missing, sc.vol),
                                     },
                                 );
                             }
                             "foreign_flow" | "symbol_foreign_flow_current" => {
-                                let buy_val = field_f64(vals, &missing, fields, "BuyValue");
-                                let sell_val = field_f64(vals, &missing, fields, "SellValue");
+                                let buy_val = field_at(vals, missing, sc.buy_val);
+                                let sell_val = field_at(vals, missing, sc.sell_val);
                                 let net_val = match (buy_val, sell_val) {
                                     (Some(b), Some(s)) => Some(b - s),
-                                    _ => field_f64(vals, &missing, fields, "TotalValue"),
+                                    _ => field_at(vals, missing, sc.tot_val),
                                 };
-                                let buy_vol = field_f64(vals, &missing, fields, "BuyVolumn")
-                                    .or_else(|| field_f64(vals, &missing, fields, "BuyVolume"));
-                                let sell_vol = field_f64(vals, &missing, fields, "SellVolumn")
-                                    .or_else(|| field_f64(vals, &missing, fields, "SellVolume"));
+                                let buy_vol = field_at(vals, missing, sc.buy_vol);
+                                let sell_vol = field_at(vals, missing, sc.sell_vol);
                                 let net_vol = match (buy_vol, sell_vol) {
                                     (Some(b), Some(s)) => Some(b - s),
-                                    _ => field_f64(vals, &missing, fields, "TotalVolumn"),
+                                    _ => field_at(vals, missing, sc.tot_vol),
                                 };
-                                let price_kvnd = field_f64(vals, &missing, fields, "Price");
+                                let price_kvnd = field_at(vals, missing, sc.price);
                                 ff_by_date.insert(
                                     date_str.clone(),
                                     QmvForeignFlowPointDto {
@@ -2625,10 +2777,11 @@ impl YumekoReadOnlyBridge {
             market_slot_gearbox: None,
             sumi_v4_signature: Vec::new(),
         };
+        let built_pair = (built, max_dnse_ymd);
         if let Ok(mut guard) = qmv_series_lru().lock() {
-            guard.insert(lru_key, built.clone());
+            guard.insert(lru_key, built_pair.clone());
         }
-        Ok(built)
+        Ok(built_pair)
     }
 
     /// Bulk-reads the latest DN01 quarterly valuation snapshot per symbol (read-only) for fast Screener joins.
@@ -2692,11 +2845,13 @@ impl YumekoReadOnlyBridge {
                     };
                     let mut stmt = conn.prepare(&sql)?;
                     let map_pit = |r: &rusqlite::Row<'_>| {
+                        let content_date: Option<String> = r.get(2)?;
                         Ok((
                             r.get::<_, String>(0)?,
                             ValuationQuarterDto {
                                 period: r.get(1)?,
-                                content_date: r.get(2)?,
+                                price_eval_date: content_date.clone(),
+                                content_date,
                                 source_family: r.get(3)?,
                                 pe: r.get(4)?,
                                 pb: r.get(5)?,
@@ -2768,11 +2923,13 @@ impl YumekoReadOnlyBridge {
                     }
                     let mut stmt = conn.prepare(&sql)?;
                     let rows = stmt.query_map(bind_vals.as_slice(), |r| {
+                        let content_date: Option<String> = r.get(2)?;
                         Ok((
                             r.get::<_, String>(0)?,
                             ValuationQuarterDto {
                                 period: r.get(1)?,
-                                content_date: r.get(2)?,
+                                price_eval_date: content_date.clone(),
+                                content_date,
                                 source_family: r.get(3)?,
                                 pe: r.get(4)?,
                                 pb: r.get(5)?,
@@ -4317,6 +4474,7 @@ fn load_dn01_valuations_from_shared(
             ValuationQuarterDto {
                 period,
                 content_date: None,
+                price_eval_date: None,
                 source_family: "qmv_shared_ratios".to_owned(),
                 pe: m
                     .get("Chỉ số giá thị trường trên thu nhập (P/E)")
@@ -4456,10 +4614,12 @@ fn load_dn01_valuations(
         };
         let mut stmt = conn.prepare(&sql)?;
         let map_val = |r: &rusqlite::Row<'_>| {
+            let content_date: Option<String> = r.get(1)?;
             Ok((
                 ValuationQuarterDto {
                     period: r.get(0)?,
-                    content_date: r.get(1)?,
+                    price_eval_date: content_date.clone(),
+                    content_date,
                     source_family: r.get(2)?,
                     pe: r.get(3)?,
                     pb: r.get(4)?,
@@ -4531,9 +4691,11 @@ fn load_dn01_valuations(
         }
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(bind_vals.as_slice(), |r| {
+            let content_date: Option<String> = r.get(1)?;
             Ok(ValuationQuarterDto {
                 period: r.get(0)?,
-                content_date: r.get(1)?,
+                price_eval_date: content_date.clone(),
+                content_date,
                 source_family: r.get(2)?,
                 pe: r.get(3)?,
                 pb: r.get(4)?,

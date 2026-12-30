@@ -222,10 +222,18 @@ pub fn normalize_companion_session_title_vi(raw: &str) -> String {
         concat!("khám danh mục ", "thật của tôi"),
         "khám danh mục của tôi",
     )
+    .replace(concat!("Khiên danh mục ", "thật"), "Khiên danh mục")
+    .replace(concat!("khiên danh mục ", "thật"), "khiên danh mục")
     .replace(concat!("Danh mục ", "thật"), "Danh mục")
     .replace(concat!("danh mục ", "thật"), "danh mục")
     .replace(concat!("Tài khoản ", "thật"), "Tài khoản")
     .replace(concat!("tài khoản ", "thật"), "tài khoản")
+    .replace(concat!("Giá vốn ", "thật"), "Giá vốn")
+    .replace(concat!("giá vốn ", "thật"), "giá vốn")
+    .replace(concat!("Tiền mặt ", "thật"), "Tiền mặt")
+    .replace(concat!("tiền mặt ", "thật"), "tiền mặt")
+    .replace(concat!("Sức mua ", "thật"), "Sức mua")
+    .replace(concat!("sức mua ", "thật"), "sức mua")
 }
 
 #[must_use]
@@ -409,6 +417,11 @@ pub fn extract_mentioned_vn_symbol(user_prompt: &str, active_symbol: &str) -> St
 
 impl SumiAgentMemoryStore {
     pub fn append_companion_chat_message(&self, msg: &CompanionChatMessageDto) -> MemoryResult<()> {
+        let clean_md = if msg.role.eq_ignore_ascii_case("assistant") {
+            sanitize_companion_reply_markdown(&msg.content_markdown)
+        } else {
+            normalize_companion_session_title_vi(&msg.content_markdown)
+        };
         let conn = self.connect()?;
         conn.execute(
             "INSERT OR REPLACE INTO companion_chat_messages (
@@ -422,7 +435,7 @@ impl SumiAgentMemoryStore {
                 msg.role,
                 msg.symbol_context,
                 msg.trading_date,
-                msg.content_markdown,
+                clean_md,
                 msg.engine_source,
                 msg.intent_code,
                 serde_json::to_string(&msg.action_chips)?,
@@ -431,6 +444,18 @@ impl SumiAgentMemoryStore {
                 msg.created_at_ms,
             ],
         )?;
+        // Advance `updated_at_ms` on any pre-existing `companion_chat_sessions` row without touching `title` (`[P1-15]`).
+        if is_valid_copilot_session_key(&msg.session_key)
+            && sqlite_table_exists(&conn, "companion_chat_sessions")?
+        {
+            let _ = conn.execute(
+                "UPDATE companion_chat_sessions
+                 SET created_at_ms = MIN(created_at_ms, ?2),
+                     updated_at_ms = MAX(updated_at_ms, ?2)
+                 WHERE session_key = ?1",
+                params![&msg.session_key, msg.created_at_ms],
+            );
+        }
         Ok(())
     }
 
@@ -453,6 +478,11 @@ impl SumiAgentMemoryStore {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         for msg in [user_msg, assistant_msg] {
+            let clean_md = if msg.role.eq_ignore_ascii_case("assistant") {
+                sanitize_companion_reply_markdown(&msg.content_markdown)
+            } else {
+                normalize_companion_session_title_vi(&msg.content_markdown)
+            };
             tx.execute(
                 "INSERT OR REPLACE INTO companion_chat_messages (
                     message_id, session_key, role, symbol_context, trading_date,
@@ -465,7 +495,7 @@ impl SumiAgentMemoryStore {
                     msg.role,
                     msg.symbol_context,
                     msg.trading_date,
-                    msg.content_markdown,
+                    clean_md,
                     msg.engine_source,
                     msg.intent_code,
                     serde_json::to_string(&msg.action_chips)?,
@@ -501,6 +531,13 @@ impl SumiAgentMemoryStore {
         Ok(())
     }
 
+    pub fn load_recent_companion_chat(
+        &self,
+        limit: usize,
+    ) -> MemoryResult<Vec<CompanionChatMessageDto>> {
+        self.list_companion_chat_messages(Some(COMPANION_DAILY_SESSION_KEY), limit)
+    }
+
     pub fn list_companion_chat_messages(
         &self,
         session_key: Option<&str>,
@@ -526,11 +563,7 @@ impl SumiAgentMemoryStore {
         let rows = stmt.query_map(params![sk, limit.clamp(1, 500) as i64], |r| {
             let role: String = r.get(2)?;
             let raw_content: String = r.get(5)?;
-            let content_markdown = if role.eq_ignore_ascii_case("assistant") {
-                sanitize_companion_reply_markdown(&raw_content)
-            } else {
-                normalize_companion_session_title_vi(&raw_content)
-            };
+            let content_markdown = sanitize_companion_reply_markdown(&raw_content);
             let chips_raw: String = r.get(8)?;
             let agent_chips_raw: String = r.get(9)?;
             let skills_raw: String = r.get(10)?;
@@ -2287,10 +2320,42 @@ const COMPOUND_TECH_LEAK_REPLACEMENTS: &[(&str, &str)] = &[
         concat!("khám danh mục ", "thật của tôi"),
         "khám danh mục của tôi",
     ),
+    (concat!("khiên danh mục ", "thật"), "khiên danh mục"),
+    (concat!("Khiên danh mục ", "thật"), "Khiên danh mục"),
     (concat!("danh mục ", "thật"), "danh mục"),
     (concat!("Danh mục ", "thật"), "Danh mục"),
     (concat!("tài khoản ", "thật"), "tài khoản"),
     (concat!("Tài khoản ", "thật"), "Tài khoản"),
+    (concat!("giá vốn ", "thật"), "giá vốn"),
+    (concat!("Giá vốn ", "thật"), "Giá vốn"),
+    (concat!("tiền mặt ", "thật"), "tiền mặt"),
+    (concat!("Tiền mặt ", "thật"), "Tiền mặt"),
+    (concat!("sức mua ", "thật"), "sức mua"),
+    (concat!("Sức mua ", "thật"), "Sức mua"),
+    (
+        "actionStance: STAND_ASIDE_OR_REDUCE",
+        "Khuyến nghị hành động: Đứng ngoài / Hạ tỷ trọng",
+    ),
+    (
+        "actionStance = STAND_ASIDE_OR_REDUCE",
+        "Khuyến nghị hành động: Đứng ngoài / Hạ tỷ trọng",
+    ),
+    ("cashBufferOk: false", "Đệm tiền mặt an toàn: Chưa đạt"),
+    ("cashBufferOk = false", "Đệm tiền mặt an toàn: Chưa đạt"),
+    ("cashBufferOk: true", "Đệm tiền mặt an toàn: Đạt chuẩn"),
+    ("cashBufferOk = true", "Đệm tiền mặt an toàn: Đạt chuẩn"),
+    ("candleLagsVnindex = true", "Cổ phiếu yếu hơn VNINDEX: Có"),
+    ("candleLagsVnindex: true", "Cổ phiếu yếu hơn VNINDEX: Có"),
+    (
+        "candleLagsVnindex = false",
+        "Cổ phiếu yếu hơn VNINDEX: Không",
+    ),
+    (
+        "candleLagsVnindex: false",
+        "Cổ phiếu yếu hơn VNINDEX: Không",
+    ),
+    ("lockedT2Qty = 0", "Khối lượng chờ về T+2: 0 CP"),
+    ("lockedT2Qty: 0", "Khối lượng chờ về T+2: 0 CP"),
     ("guardChangeAlert = true", "Cảnh báo Đổi gác: Báo động đỏ"),
     ("guardChangeAlert: true", "Cảnh báo Đổi gác: Báo động đỏ"),
     ("guardChangeAlert = false", "Cảnh báo Đổi gác: Không"),
@@ -2378,6 +2443,111 @@ const IDENTIFIER_TECH_LEAK_REPLACEMENTS: &[(&str, &str)] = &[
     ("guard_change_alert", "Cảnh báo Đổi gác"),
     ("nineBallCeiling", "Trần giải ngân 9 Quả Bóng"),
     ("nine_ball_ceiling", "Trần giải ngân 9 Quả Bóng"),
+    (
+        "nineBallMaxHoldings",
+        "Số mã nắm giữ tối đa theo 9 Quả Bóng",
+    ),
+    (
+        "nine_ball_max_holdings",
+        "Số mã nắm giữ tối đa theo 9 Quả Bóng",
+    ),
+    ("actionStance", "Khuyến nghị hành động"),
+    ("action_stance", "Khuyến nghị hành động"),
+    ("actionTier", "Mức ưu tiên xử lý"),
+    ("action_tier", "Mức ưu tiên xử lý"),
+    ("shieldStance", "Trạng thái bảo vệ vị thế"),
+    ("shield_stance", "Trạng thái bảo vệ vị thế"),
+    ("cashBufferOk", "Đệm tiền mặt an toàn"),
+    ("cash_buffer_ok", "Đệm tiền mặt an toàn"),
+    ("lockedT2Qty", "Khối lượng chờ về T+2"),
+    ("locked_t2_qty", "Khối lượng chờ về T+2"),
+    ("sellableQty", "Khối lượng khả dụng bán ngay"),
+    ("sellable_qty", "Khối lượng khả dụng bán ngay"),
+    ("candleLagsVnindex", "Cổ phiếu yếu hơn VNINDEX"),
+    ("candle_lags_vnindex", "Cổ phiếu yếu hơn VNINDEX"),
+    ("exceedsMaxWeightCap", "Vượt trần tỷ trọng tối đa"),
+    ("exceeds_max_weight_cap", "Vượt trần tỷ trọng tối đa"),
+    ("STAND_ASIDE_OR_REDUCE", "Đứng ngoài / Hạ tỷ trọng"),
+    ("STAND_ASIDE", "Đứng ngoài quan sát"),
+    ("DEFENSIVE_TRIM", "Chủ động tỉa giảm phòng thủ"),
+    ("WAIT_AT_KEYLEVEL", "Chờ phản ứng tại vùng Keylevel"),
+    ("WAIT_AT_SUPPORT", "Chờ kiểm định vùng hỗ trợ"),
+    ("WAIT_LIMIT", "Đặt lệnh chờ vùng hỗ trợ"),
+    ("WAIT_PULLBACK", "Chờ nhịp rũ kiểm định lại"),
+    ("STRONG_TRIGGER", "Điểm kích hoạt mạnh"),
+    ("BUY_TRIGGER", "Điểm kích hoạt mua"),
+    ("SHORT_TRIGGER_S11", "Kích hoạt Short phái sinh (S11)"),
+    ("WATCH_SHORT_S11", "Theo dõi kịch bản Short (S11)"),
+    ("LONG_TRIGGER_S11", "Kích hoạt Long phái sinh (S11)"),
+    ("WATCH_LONG_S11", "Theo dõi kịch bản Long (S11)"),
+    ("DEFENSE_S8", "Phòng thủ chủ động S8"),
+    ("DEFENSE_S2", "Phòng thủ hoảng loạn S2"),
+    ("DEFENSE_S1", "Phòng thủ hỗ trợ S1"),
+    ("DEFENSE_CASH", "Phòng thủ giữ tiền mặt"),
+    ("ACTION_BREACH_SL", "Cảnh báo thủng mốc cắt lỗ"),
+    ("ACTION_OVERWEIGHT_TRIM", "Cần tỉa bớt tỷ trọng vượt trần"),
+    ("ACTION_PROFIT_LOCK", "Chốt một phần khóa lãi"),
+    ("ACTION_HOLD_OR_T2_LOCKED", "Nắm giữ / Đang chờ hàng T+2 về"),
+    ("ACTION_HOLD", "Tiếp tục nắm giữ theo xu hướng"),
+    ("ACTION_REDUCE", "Chủ động hạ tỷ trọng"),
+    ("VI_PHAM_SL_CAT_1_2", "Vi phạm cắt lỗ (ưu tiên hạ 1/2)"),
+    ("VI_PHAM_CHAN_LAI", "Vi phạm mốc chặn lãi"),
+    ("CANH_BAO_SAT_SL", "Cảnh báo áp sát mốc cắt lỗ"),
+    ("CHOT_50_KHOA_LAI", "Chốt 50% khóa lợi nhuận"),
+    ("DOI_SL_HOA_VON", "Dời cắt lỗ về hòa vốn"),
+    ("GIU_THEO_SONG", "Nắm giữ theo sóng"),
+    ("KET_T2_CHUA_VE", "Hàng T+2 chưa về tài khoản"),
+    ("vnindex_below_sma50", "VNINDEX nằm dưới đường SMA50"),
+    ("vnindex_bear_defense", "Phòng thủ khi VNINDEX suy yếu"),
+    (
+        "bo_cung_manipulated",
+        "Cổ phiếu bo cung / thanh khoản bất thường",
+    ),
+    ("below_sma50_or_bear_cycle", "Giá dưới SMA50 hoặc pha giảm"),
+    ("weak_flow_or_outflow", "Dòng tiền suy yếu hoặc rút ra"),
+    ("retail_fomo_mpicp82", "Hưng phấn FOMO quá mức (MPICP ≥ 82)"),
+    ("third_touch_weakened", "Chạm vùng giá lần 3 suy yếu"),
+    (
+        "three_day_exhaustion_near_hvn",
+        "Kiệt sức 3 phiên sát cản HVN",
+    ),
+    ("causal_rr_below12", "Tỷ lệ Lợi nhuận/Rủi ro R:R dưới 1.2"),
+    (
+        "christmas_tree_climax",
+        "Nến cao trào phân phối (Cây thông)",
+    ),
+    (
+        "extended_stalling_high_vol",
+        "Chững giá khối lượng lớn vùng đỉnh",
+    ),
+    ("consensus_bear_div_outflow", "Phân kỳ âm kèm dòng tiền rút"),
+    (
+        "broken_sma50_or_node67",
+        "Gãy đường SMA50 hoặc pha phân phối",
+    ),
+    ("watch_m1_support", "Quan sát hỗ trợ nền M1"),
+    (
+        "trigger_m2_breakout_lvn",
+        "Điểm mua M2 vượt vùng thoáng cản LVN",
+    ),
+    (
+        "trigger_m3_flip_retest",
+        "Điểm mua M3 kiểm định lại Flip-Zone",
+    ),
+    ("shakeout_stage_a", "Pha rũ bỏ giai đoạn A"),
+    ("shakeout_stage_b", "Pha rũ bỏ giai đoạn B"),
+    ("shakeout_stage_c", "Pha rũ bỏ giai đoạn C"),
+    ("shakeout_stage_d", "Pha rũ bỏ cạn cung giai đoạn D"),
+    ("shakeout_stage", "Pha rũ bỏ kiểm định cung"),
+    ("hold_core_favorable", "Nắm giữ vị thế cốt lõi thuận lợi"),
+    ("hold_core_watch", "Nắm giữ cốt lõi · Theo dõi sát"),
+    ("hold_core_trim", "Nắm giữ cốt lõi · Tỉa bớt"),
+    ("hold_core", "Nắm giữ vị thế cốt lõi"),
+    ("portfolio_fit_gate", "Cổng phù hợp cấu trúc danh mục"),
+    ("TienKhoe", "Tiền khỏe"),
+    ("TienDuyTri", "Tiền duy trì"),
+    ("TienBaoHoa", "Tiền bão hòa"),
+    ("TienYeu", "Tiền yếu"),
     ("buySignal", "Tín hiệu điểm mua"),
     ("buy_signal", "Tín hiệu điểm mua"),
     ("exitSignal", "Tín hiệu cảnh báo thoát"),
@@ -4702,5 +4872,171 @@ mod tests {
         assert!(!sess.title.contains("danh mục thật"));
         assert!(!sess.preview_snippet.contains("EXTREME_PANIC_WASHOUT"));
         assert!(!sess.preview_snippet.contains("KemHon"));
+    }
+
+    #[test]
+    fn p0_05_read_time_and_write_time_sanitization_scrubs_all_legacy_sqlite_chat_identifiers_without_disk_mutation()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain_dir = tmp.path().join("agent_brain_p0_05_wave_f");
+        let store = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        let sk = "copilot:thread_1767100000_legacy_p005";
+
+        let raw_dirty_legacy = "Tóm tắt trạng thái: `actionStance: STAND_ASIDE_OR_REDUCE`, \
+            lý do `vnindex_below_sma50` + `vnindex_bear_defense`, \
+            `cashBufferOk: false`, `lockedT2Qty = 0`, `ACTION_BREACH_SL`, \
+            `candleLagsVnindex = true`, `nineBallMaxHoldings = 2`, \
+            kịch bản `DEFENSE_S8` / `SHORT_TRIGGER_S11` / `WAIT_AT_KEYLEVEL` / `STRONG_TRIGGER` / `DEFENSIVE_TRIM`, \
+            cấu trúc `shakeout_stage_d` và luận điểm `hold_core_favorable`.";
+
+        // Insert raw dirty row directly into SQLite (simulating pre-existing legacy DB on user's workstation)
+        {
+            let db_path = brain_dir.join("sumi_agent_memory.sqlite");
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO companion_chat_messages (
+                    message_id, session_key, role, symbol_context, trading_date,
+                    content_markdown, engine_source, intent_code, action_chips_json,
+                    agent_action_chips_json, referenced_skills_json, created_at_ms
+                 ) VALUES (?1, ?2, 'assistant', 'HOSE:FPT', '2026-12-30', ?3, 'legacy_db', NULL, '[]', '[]', '[]', 1767100001000)",
+                params!["legacy_raw_row_1", sk, raw_dirty_legacy],
+            )
+            .unwrap();
+        }
+
+        let leaked_tokens = [
+            "actionStance",
+            "STAND_ASIDE_OR_REDUCE",
+            "vnindex_below_sma50",
+            "vnindex_bear_defense",
+            "cashBufferOk",
+            "lockedT2Qty",
+            "ACTION_BREACH_SL",
+            "candleLagsVnindex",
+            "nineBallMaxHoldings",
+            "DEFENSE_S8",
+            "SHORT_TRIGGER_S11",
+            "WAIT_AT_KEYLEVEL",
+            "STRONG_TRIGGER",
+            "DEFENSIVE_TRIM",
+            "shakeout_stage_d",
+            "hold_core_favorable",
+        ];
+
+        // 1. Read-time `list_companion_chat_messages` & `export_recent_companion_chat_for_sync` return 100% clean Vietnamese
+        let msgs = store.list_companion_chat_messages(Some(sk), 20).unwrap();
+        assert_eq!(msgs.len(), 1);
+        let clean_read = &msgs[0].content_markdown;
+        for tok in leaked_tokens {
+            assert!(
+                !clean_read.contains(tok),
+                "Read-time list_companion_chat_messages leaked `{tok}`:\n{clean_read}"
+            );
+        }
+
+        let exported = store.export_recent_companion_chat_for_sync(20).unwrap();
+        assert_eq!(exported.len(), 1);
+        for tok in leaked_tokens {
+            assert!(
+                !exported[0].content_markdown.contains(tok),
+                "Read-time export_recent_companion_chat_for_sync leaked `{tok}`:\n{}",
+                exported[0].content_markdown
+            );
+        }
+
+        // 2. Verify on-disk row was NOT mutated during read
+        {
+            let db_path = brain_dir.join("sumi_agent_memory.sqlite");
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let on_disk: String = conn
+                .query_row(
+                    "SELECT content_markdown FROM companion_chat_messages WHERE message_id = 'legacy_raw_row_1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(on_disk, raw_dirty_legacy);
+        }
+    }
+
+    #[test]
+    fn p1_15_direct_memory_sync_preserves_renamed_title_regardless_of_session_vs_message_merge_order()
+     {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let mem_a = SumiAgentMemoryStore::open(tmp_a.path(), None).unwrap();
+
+        let sess = mem_a
+            .create_companion_chat_session(None, 1_767_200_001_000)
+            .unwrap();
+        mem_a
+            .rename_companion_chat_session(&sess.session_key, "Kế hoạch FPT T12", 1_767_200_005_000)
+            .unwrap();
+        let u_msg = CompanionChatMessageDto {
+            message_id: "u_fpt_t12".to_owned(),
+            session_key: sess.session_key.clone(),
+            role: "user".to_owned(),
+            symbol_context: Some("HOSE:FPT".to_owned()),
+            trading_date: "2026-12-30".to_owned(),
+            content_markdown: "@FPT có mua thêm được không?".to_owned(),
+            engine_source: "user".to_owned(),
+            intent_code: None,
+            action_chips: Vec::new(),
+            agent_action_chips: Vec::new(),
+            referenced_skills: Vec::new(),
+            created_at_ms: 1_767_200_020_000,
+        };
+        let a_msg = CompanionChatMessageDto {
+            message_id: "a_fpt_t12".to_owned(),
+            session_key: sess.session_key.clone(),
+            role: "assistant".to_owned(),
+            symbol_context: Some("HOSE:FPT".to_owned()),
+            trading_date: "2026-12-30".to_owned(),
+            content_markdown: "Giữ kỷ luật dừng mua đuổi, đợi nhịp kiểm định Keylevel.".to_owned(),
+            engine_source: "deterministic_offline".to_owned(),
+            intent_code: None,
+            action_chips: Vec::new(),
+            agent_action_chips: Vec::new(),
+            referenced_skills: Vec::new(),
+            created_at_ms: 1_767_200_021_000,
+        };
+        mem_a
+            .persist_companion_turn_pair_atomic(
+                &u_msg,
+                &a_msg,
+                "@FPT có mua thêm được không?",
+                1_767_200_021_000,
+            )
+            .unwrap();
+
+        let exp_sessions = mem_a.export_companion_chat_sessions_for_sync(50).unwrap();
+        let exp_msgs = mem_a.export_recent_companion_chat_for_sync(50).unwrap();
+
+        // Order 1 (canonical sync.rs order): sessions first, then messages
+        let tmp_b1 = tempfile::tempdir().unwrap();
+        let mem_b1 = SumiAgentMemoryStore::open(tmp_b1.path(), None).unwrap();
+        mem_b1
+            .merge_companion_chat_sessions_for_sync(&exp_sessions)
+            .unwrap();
+        mem_b1
+            .merge_recent_companion_chat_for_sync(&exp_msgs)
+            .unwrap();
+        assert_eq!(
+            mem_b1.list_companion_chat_sessions(50).unwrap()[0].title,
+            "Kế hoạch FPT T12"
+        );
+
+        // Order 2 (reverse order resilience): messages first, then sessions
+        let tmp_b2 = tempfile::tempdir().unwrap();
+        let mem_b2 = SumiAgentMemoryStore::open(tmp_b2.path(), None).unwrap();
+        mem_b2
+            .merge_recent_companion_chat_for_sync(&exp_msgs)
+            .unwrap();
+        mem_b2
+            .merge_companion_chat_sessions_for_sync(&exp_sessions)
+            .unwrap();
+        assert_eq!(
+            mem_b2.list_companion_chat_sessions(50).unwrap()[0].title,
+            "Kế hoạch FPT T12"
+        );
     }
 }

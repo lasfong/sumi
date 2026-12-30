@@ -6,13 +6,18 @@
  * remain unit-testable in Node/Vitest without DOM `window`.
  */
 import type { Indicator, IndicatorTemplate, KLineData, TooltipLegend } from 'klinecharts'
-import type { CompareSeriesResponse, ValuationQuarterDto } from '../../types/market'
+import type {
+  CompareSeriesResponse,
+  CorporateEventDto,
+  ValuationQuarterDto,
+} from '../../types/market'
 import {
   clearFundamentalsCache,
   getFundamentalsCache,
   setFundamentalsCache,
 } from '../../utils/indicatorSeriesCache'
-import { isVn30FuturesTicker } from '../../utils/vnMarket'
+import { applyPriceAdjustment } from '../../utils/priceAdjustment'
+import { isVn30FuturesTicker, timestampMsToIctYmd } from '../../utils/vnMarket'
 
 export { clearFundamentalsCache, getFundamentalsCache, setFundamentalsCache }
 
@@ -39,15 +44,38 @@ export function getCompareSeriesCache(slotId: string): CompareSeriesResponse | u
   return compareBySlot.get(slotId)
 }
 
+export interface FundamentalExtendPayload {
+  ticker?: string
+  asOf?: string | null
+  calcRev?: string
+  interval?: string
+  adjustmentMode?: 'splits' | 'none'
+  adj1DBars?: ReadonlyArray<KLineData> | null
+  raw1DBars?: ReadonlyArray<KLineData> | null
+  corpEvents?: ReadonlyArray<CorporateEventDto> | null
+}
+
+export interface BuildQuarterlyStepSeriesOptions {
+  interval?: string
+  adjustmentMode?: 'splits' | 'none' | string | null
+  adj1DBars?: ReadonlyArray<{ timestamp: number; close?: number }> | null
+  raw1DBars?: ReadonlyArray<{ timestamp: number; close?: number }> | null
+  corpEvents?: ReadonlyArray<CorporateEventDto> | null
+}
+
+export function parseYmdToUtcMs(ymd: string | null | undefined): number | null {
+  if (!ymd || ymd.trim().length < 10) return null
+  const parsed = Date.parse(`${ymd.trim().slice(0, 10)}T00:00:00Z`)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
 /**
  * Pure helper: parses a valuation quarter's effective causal timestamp (UTC ms) from `contentDate`
  * (`YYYY-MM-DD`) or fallback `period` (`2025-Q4`, `Q4/2025`, `2025Q4`, `2025`).
  */
 export function resolveValuationQuarterTimestampMs(q: ValuationQuarterDto): number | null {
-  if (q.contentDate && q.contentDate.trim().length >= 10) {
-    const parsed = Date.parse(`${q.contentDate.trim().slice(0, 10)}T00:00:00Z`)
-    if (Number.isFinite(parsed)) return parsed
-  }
+  const fromContentDate = parseYmdToUtcMs(q.contentDate)
+  if (fromContentDate !== null) return fromContentDate
   const p = q.period.trim().toUpperCase()
   const m1 = /^(\d{4})[-/\s]?Q([1-4])$/.exec(p)
   const m2 = /^Q([1-4])[-/\s]?(\d{4})$/.exec(p)
@@ -58,40 +86,225 @@ export function resolveValuationQuarterTimestampMs(q: ValuationQuarterDto): numb
   return Date.UTC(year, monthEnd, 0)
 }
 
+function findNearestDailyBarWithinWindow(
+  sortedBars: ReadonlyArray<{ timestamp: number; close?: number }>,
+  tsMs: number,
+  maxWindowMs = 36 * 3_600_000,
+): number | null {
+  if (sortedBars.length === 0) return null
+  let lo = 0
+  let hi = sortedBars.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (sortedBars[mid]!.timestamp < tsMs) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  const candA = sortedBars[lo]
+  const candB = lo > 0 ? sortedBars[lo - 1] : candA
+  const pick =
+    candA && candB
+      ? Math.abs(candB.timestamp - tsMs) <= Math.abs(candA.timestamp - tsMs)
+        ? candB
+        : candA
+      : (candA ?? candB)
+  if (
+    pick &&
+    typeof pick.close === 'number' &&
+    Number.isFinite(pick.close) &&
+    pick.close > 0 &&
+    Math.abs(pick.timestamp - tsMs) <= maxWindowMs
+  ) {
+    return pick.close
+  }
+  return null
+}
+
+function detectBarCadenceKind(
+  bars: ReadonlyArray<{ timestamp: number }>,
+  intervalHint?: string,
+): 'intraday' | 'daily' | 'coarse' {
+  const iv = (intervalHint ?? '').trim()
+  if (iv === '1D') return 'daily'
+  if (iv === '1W' || iv === '1M') return 'coarse'
+  if (iv === '1m' || iv === '5m' || iv === '15m' || iv === '30m' || iv === '1h' || iv === '4h') {
+    return 'intraday'
+  }
+  if (bars.length >= 2) {
+    let minGap = Number.POSITIVE_INFINITY
+    const sampleEnd = Math.min(bars.length, 16)
+    for (let i = 1; i < sampleEnd; i++) {
+      const gap = bars[i]!.timestamp - bars[i - 1]!.timestamp
+      if (gap > 0 && gap < minGap) {
+        minGap = gap
+      }
+    }
+    if (minGap < 18 * 3_600_000) return 'intraday'
+    if (minGap >= 5 * 86_400_000) return 'coarse'
+  }
+  return 'daily'
+}
+
 /**
- * Strictly causal Point-in-Time quarterly fundamental series builder (`zero future lookahead`, `W6-06`):
+ * Strictly causal Point-in-Time quarterly fundamental series builder (`zero future lookahead`, `W6-06` + `P0-01a`):
  * - NEVER backfills bars prior to the first available quarter with future/current ratios!
- * - Computes **dynamic daily P/E (`Close[t] / EPS_TTM[q(t)]`)** and **dynamic daily P/B
- *   (`Close[t] / BVPS[q(t)]`)** so valuation lines move accurately with every daily price bar
- *   while remaining strictly PIT-locked to the latest published quarter `q(t)`.
+ * - Keeps `cur.ts` (`contentDate`) as the causal step visibility start date (`>= cur.ts`) while anchoring
+ *   `refClose = findAnchorCloseNear(evalTs)` at `evalTs = parseYmdToUtcMs(q.priceEvalDate ?? q.contentDate) ?? cur.ts`
+ *   so the latest quarter (`idx == 0`, whose backend `q.pe` / `q.pb` is evaluated at `priceEvalDate`) matches
+ *   `RightWidgetBar` `0.00%` without `-15%` drift!
+ * - Evaluates both `findAnchorCloseNear(evalTs)` AND every bar `i`'s reference close on the split-adjusted (`'splits'`)
+ *   price plane (`adj1DBars`, or `applyPriceAdjustment(bars, 'splits', corpEvents)` fallback when `adjustmentMode === 'none'`)
+ *   so mid-quarter stock splits / bonus issues / cash dividends produce `0.000000%` drift between `[ADJ]` and `[RAW]`.
  */
 export function buildQuarterlyStepSeries(
   bars: Array<{ timestamp: number; close?: number }>,
   valuations: ValuationQuarterDto[],
   metric: 'pe' | 'pb' | 'roe' | 'epsYoy',
+  options?: BuildQuarterlyStepSeriesOptions,
 ): Array<number | undefined> {
   if (bars.length === 0 || valuations.length === 0) {
     return bars.map(() => undefined)
   }
 
   const stamped = valuations
-    .map((q) => ({ q, ts: resolveValuationQuarterTimestampMs(q) }))
-    .filter((item): item is { q: ValuationQuarterDto; ts: number } => item.ts !== null)
+    .map((q) => {
+      const ts = resolveValuationQuarterTimestampMs(q)
+      if (ts === null) return null
+      const evalTs = parseYmdToUtcMs(q.priceEvalDate ?? q.contentDate) ?? ts
+      return { q, ts, evalTs }
+    })
+    .filter((item): item is { q: ValuationQuarterDto; ts: number; evalTs: number } => item !== null)
     .sort((a, b) => a.ts - b.ts)
 
   if (stamped.length === 0) return bars.map(() => undefined)
 
-  // Locate each quarter's contemporaneous chart close in the current `bars` adjustment plane (`ADJ` or `RAW`)
-  // so `effEps = refClose / cur.q.pe` and `effBvps = refClose / cur.q.pb` remain 100% invariant across `[ADJ] <-> [RAW]`.
-  // Note: VN `1D` bars open at `09:00 ICT` (`02:00Z`) while `cur.ts` is `00:00Z` on `contentDate`, so picking the
-  // temporally nearest valid bar (`|firstAfter - ts| <= |ts - lastBefore|`) anchors directly to publication day!
+  const isPriceRatioMetric = metric === 'pe' || metric === 'pb'
+  const rawMode = (options?.adjustmentMode ?? '').trim().toLowerCase()
+  const isUnadjustedPlane = rawMode === 'none' || rawMode === 'unadjusted' || rawMode === 'raw'
+  const adj1D =
+    isPriceRatioMetric && options?.adj1DBars && options.adj1DBars.length > 0
+      ? options.adj1DBars
+      : null
+  const raw1D =
+    isPriceRatioMetric && options?.raw1DBars && options.raw1DBars.length > 0
+      ? options.raw1DBars
+      : null
+
+  // Resolve split-adjusted reference bars for `findAnchorCloseNear(evalTs)` AND per-bar split-adjusted closes
+  let anchorSeries: ReadonlyArray<{ timestamp: number; close?: number }> = bars
+  let resolveBarEvalClose = (idx: number): number | undefined => bars[idx]?.close
+
+  if (adj1D) {
+    anchorSeries = adj1D
+    const cadence = detectBarCadenceKind(bars, options?.interval)
+    const adjByYmd = new Map<string, number>()
+    for (let i = 0; i < adj1D.length; i++) {
+      const b = adj1D[i]!
+      if (typeof b.close === 'number' && Number.isFinite(b.close) && b.close > 0) {
+        const ymd = timestampMsToIctYmd(b.timestamp)
+        if (ymd) adjByYmd.set(ymd, b.close)
+      }
+    }
+    const rawByYmd = new Map<string, number>()
+    if (raw1D) {
+      for (let i = 0; i < raw1D.length; i++) {
+        const b = raw1D[i]!
+        if (typeof b.close === 'number' && Number.isFinite(b.close) && b.close > 0) {
+          const ymd = timestampMsToIctYmd(b.timestamp)
+          if (ymd) rawByYmd.set(ymd, b.close)
+        }
+      }
+    }
+
+    if (cadence === 'daily') {
+      resolveBarEvalClose = (idx: number) => {
+        const b = bars[idx]
+        if (!b) return undefined
+        const ymd = timestampMsToIctYmd(b.timestamp)
+        if (ymd) {
+          const hit = adjByYmd.get(ymd)
+          if (hit !== undefined) return hit
+        }
+        const near = findNearestDailyBarWithinWindow(adj1D, b.timestamp, 36 * 3_600_000)
+        if (near !== null) return near
+        if (!isUnadjustedPlane) return b.close
+        return undefined
+      }
+    } else if (cadence === 'intraday') {
+      if (!isUnadjustedPlane) {
+        resolveBarEvalClose = (idx: number) => bars[idx]?.close
+      } else {
+        resolveBarEvalClose = (idx: number) => {
+          const b = bars[idx]
+          if (!b || typeof b.close !== 'number' || !Number.isFinite(b.close) || b.close <= 0) {
+            return undefined
+          }
+          const ymd = timestampMsToIctYmd(b.timestamp)
+          if (ymd) {
+            const adjDay = adjByYmd.get(ymd)
+            const rawDay = rawByYmd.get(ymd)
+            if (adjDay !== undefined && rawDay !== undefined && rawDay > 0) {
+              return b.close * (adjDay / rawDay)
+            }
+            if (adjDay !== undefined) {
+              return adjDay
+            }
+          }
+          const nearAdj = findNearestDailyBarWithinWindow(adj1D, b.timestamp, 72 * 3_600_000)
+          const nearRaw = raw1D
+            ? findNearestDailyBarWithinWindow(raw1D, b.timestamp, 72 * 3_600_000)
+            : null
+          if (nearAdj !== null && nearRaw !== null && nearRaw > 0) {
+            return b.close * (nearAdj / nearRaw)
+          }
+          return nearAdj ?? b.close
+        }
+      }
+    } else {
+      // Coarse (`1W` / `1M`)
+      if (!isUnadjustedPlane) {
+        resolveBarEvalClose = (idx: number) => bars[idx]?.close
+      } else if (raw1D) {
+        resolveBarEvalClose = (idx: number) => {
+          const b = bars[idx]
+          if (!b || typeof b.close !== 'number' || !Number.isFinite(b.close) || b.close <= 0) {
+            return undefined
+          }
+          const nearAdj = findNearestDailyBarWithinWindow(adj1D, b.timestamp, 8 * 86_400_000)
+          const nearRaw = findNearestDailyBarWithinWindow(raw1D, b.timestamp, 8 * 86_400_000)
+          if (nearAdj !== null && nearRaw !== null && nearRaw > 0) {
+            return b.close * (nearAdj / nearRaw)
+          }
+          return b.close
+        }
+      } else if (options?.corpEvents && options.corpEvents.length > 0) {
+        const projected = applyPriceAdjustment(bars, 'splits', options.corpEvents)
+        resolveBarEvalClose = (idx: number) => projected[idx]?.close
+      }
+    }
+  } else if (
+    isPriceRatioMetric &&
+    isUnadjustedPlane &&
+    options?.corpEvents &&
+    options.corpEvents.length > 0
+  ) {
+    const projected = applyPriceAdjustment(bars, 'splits', options.corpEvents)
+    anchorSeries = projected
+    resolveBarEvalClose = (idx: number) => projected[idx]?.close
+  }
+
+  // Locate each quarter's contemporaneous split-adjusted close at `evalTs` (`priceEvalDate ?? contentDate`).
+  // Note: VN `1D` bars open at `09:00 ICT` (`02:00Z`) while `evalTs` is `00:00Z`, so picking the temporally
+  // nearest valid bar (`|firstAfter - ts| <= |ts - lastBefore|`) anchors directly to that trading day!
   const findAnchorCloseNear = (ts: number): number | null => {
     let lastBefore: { ts: number; close: number } | null = null
     let firstAfter: { ts: number; close: number } | null = null
-    for (let i = 0; i < bars.length; i++) {
-      const c = bars[i].close
+    for (let i = 0; i < anchorSeries.length; i++) {
+      const c = anchorSeries[i]?.close
       if (typeof c !== 'number' || !Number.isFinite(c) || c <= 0) continue
-      const bTs = bars[i].timestamp
+      const bTs = anchorSeries[i]!.timestamp
       if (bTs <= ts) {
         lastBefore = { ts: bTs, close: c }
       } else {
@@ -114,9 +327,9 @@ export function buildQuarterlyStepSeries(
 
   const entries: QuarterEntry[] = []
   for (let i = 0; i < stamped.length; i++) {
-    const cur = stamped[i]
+    const cur = stamped[i]!
     if (metric === 'pe') {
-      const refClose = findAnchorCloseNear(cur.ts)
+      const refClose = findAnchorCloseNear(cur.evalTs)
       let effEps: number | undefined
       if (
         refClose !== null &&
@@ -124,7 +337,6 @@ export function buildQuarterlyStepSeries(
         Number.isFinite(cur.q.pe) &&
         cur.q.pe > 0
       ) {
-        // Anchor directly from authoritative split-adjusted `cur.q.pe` into the current `bars` (`ADJ` or `RAW`) plane!
         effEps = refClose / cur.q.pe
       } else if (typeof cur.q.eps === 'number' && Number.isFinite(cur.q.eps) && cur.q.eps > 0) {
         effEps = cur.q.eps
@@ -143,7 +355,7 @@ export function buildQuarterlyStepSeries(
         entries.push({ ts: cur.ts, effectiveEps: effEps, staticVal: staticPe })
       }
     } else if (metric === 'pb') {
-      const refClose = findAnchorCloseNear(cur.ts)
+      const refClose = findAnchorCloseNear(cur.evalTs)
       let effBvps: number | undefined
       if (
         refClose !== null &&
@@ -151,7 +363,6 @@ export function buildQuarterlyStepSeries(
         Number.isFinite(cur.q.pb) &&
         cur.q.pb > 0
       ) {
-        // Anchor directly from authoritative split-adjusted `cur.q.pb` into the current `bars` (`ADJ` or `RAW`) plane!
         effBvps = refClose / cur.q.pb
       } else if (typeof cur.q.bvps === 'number' && Number.isFinite(cur.q.bvps) && cur.q.bvps > 0) {
         effBvps = cur.q.bvps
@@ -178,9 +389,9 @@ export function buildQuarterlyStepSeries(
         const targetPrevTs = cur.ts - 365 * 86_400_000
         let bestPrev: { eps: number; diff: number } | null = null
         for (let k = 0; k < i; k++) {
-          const prevEps = stamped[k].q.eps
+          const prevEps = stamped[k]!.q.eps
           if (typeof prevEps !== 'number' || !Number.isFinite(prevEps) || Math.abs(prevEps) < 1e-6) continue
-          const diff = Math.abs(stamped[k].ts - targetPrevTs)
+          const diff = Math.abs(stamped[k]!.ts - targetPrevTs)
           if (diff <= 75 * 86_400_000 && (!bestPrev || diff < bestPrev.diff)) {
             bestPrev = { eps: prevEps, diff }
           }
@@ -200,16 +411,16 @@ export function buildQuarterlyStepSeries(
   const out: Array<number | undefined> = new Array(bars.length)
   let ptr = -1
   for (let i = 0; i < bars.length; i++) {
-    const bTs = bars[i].timestamp
-    while (ptr + 1 < entries.length && entries[ptr + 1].ts <= bTs) {
+    const bTs = bars[i]!.timestamp
+    while (ptr + 1 < entries.length && entries[ptr + 1]!.ts <= bTs) {
       ptr += 1
     }
     if (ptr < 0) {
       out[i] = undefined
       continue
     }
-    const active = entries[ptr]
-    const barClose = bars[i].close
+    const active = entries[ptr]!
+    const barClose = resolveBarEvalClose(i)
     if (metric === 'pe' && active.effectiveEps && typeof barClose === 'number' && Number.isFinite(barClose) && barClose > 0) {
       out[i] = barClose / active.effectiveEps
     } else if (metric === 'pb' && active.effectiveBvps && typeof barClose === 'number' && Number.isFinite(barClose) && barClose > 0) {
@@ -258,21 +469,21 @@ function drawFundaBadge(
   const placeBelowWindowBar = boundingHeight >= 48
   const rightInset = placeBelowWindowBar ? 8 : 140
   const bx = Math.max(6, boundingWidth - bw - rightInset)
-  const by = placeBelowWindowBar ? 30 : 4
+  const by = placeBelowWindowBar ? 32 : 4
   ctx.fillStyle = hasData
     ? isLight
       ? 'rgba(29, 78, 216, 0.13)'
       : 'rgba(41, 98, 255, 0.16)'
     : isLight
       ? 'rgba(75, 85, 99, 0.12)'
-      : 'rgba(120, 123, 134, 0.18)'
+      : 'rgba(148, 152, 164, 0.16)'
   ctx.strokeStyle = hasData
     ? isLight
       ? '#1D4ED8'
       : '#2962FF'
     : isLight
-      ? '#6B7280'
-      : '#787B86'
+      ? '#4B5563'
+      : '#9498A4'
   ctx.lineWidth = 1
   ctx.beginPath()
   ctx.roundRect(bx, by, bw, 17, 3)
@@ -281,10 +492,10 @@ function drawFundaBadge(
   ctx.fillStyle = hasData
     ? isLight
       ? '#1D4ED8'
-      : '#5B8DEF'
+      : '#82AAFF'
     : isLight
       ? '#374151'
-      : '#9CA3AF'
+      : '#9498A4'
   ctx.textBaseline = 'middle'
   ctx.fillText(label, bx + 6, by + 8.5)
   ctx.restore()
@@ -321,7 +532,7 @@ function createFundamentalIndicator(opts: {
       },
     ],
     calc: (dataList: KLineData[], indicator) => {
-      const ext = indicator.extendData as { ticker?: string; asOf?: string | null } | undefined
+      const ext = indicator.extendData as FundamentalExtendPayload | undefined
       const symHint = ext?.ticker ?? ''
       const cached = symHint ? getFundamentalsCache(symHint, ext?.asOf) : undefined
       if (!cached || cached.quarterlyValuations.length === 0) {
@@ -330,7 +541,13 @@ function createFundamentalIndicator(opts: {
         return dataList.map(() => ({ hasData: 0 }))
       }
 
-      const series = buildQuarterlyStepSeries(dataList, cached.quarterlyValuations, opts.metric)
+      const series = buildQuarterlyStepSeries(dataList, cached.quarterlyValuations, opts.metric, {
+        interval: ext?.interval,
+        adjustmentMode: ext?.adjustmentMode,
+        adj1DBars: ext?.adj1DBars,
+        raw1DBars: ext?.raw1DBars,
+        corpEvents: ext?.corpEvents,
+      })
       const anyVal = series.some((v) => v !== undefined)
       if (!anyVal) return dataList.map(() => ({ hasData: 0 }))
       return series.map((val) => ({ val, hasData: val !== undefined ? 1 : 0 }))
