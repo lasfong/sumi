@@ -299,7 +299,16 @@ pub async fn companion_get_forensics_report_cmd(
     year_filter: Option<i32>,
     mistake_code_filter: Option<String>,
 ) -> DesktopResult<PersonalForensicsFullReport> {
-    let guard = inspect_companion_replay_guardrail(&state).await;
+    companion_get_forensics_report_with_state(&state, as_of, year_filter, mistake_code_filter).await
+}
+
+pub async fn companion_get_forensics_report_with_state(
+    state: &AppState,
+    as_of: Option<String>,
+    year_filter: Option<i32>,
+    mistake_code_filter: Option<String>,
+) -> DesktopResult<PersonalForensicsFullReport> {
+    let guard = inspect_companion_replay_guardrail(state).await;
     if guard.blind_locked {
         let mut empty = sumi_core::forensics::run_personal_trade_forensics(
             "1970-01-01",
@@ -484,7 +493,22 @@ pub async fn companion_get_routine_status_cmd(
     guard_change_alert: Option<bool>,
     dispatch_due_notifications: Option<bool>,
 ) -> DesktopResult<CompanionRoutineStatusDto> {
-    let guard = inspect_companion_replay_guardrail(&state).await;
+    companion_get_routine_status_with_state(
+        &state,
+        nine_ball_ceiling,
+        guard_change_alert,
+        dispatch_due_notifications,
+    )
+    .await
+}
+
+pub async fn companion_get_routine_status_with_state(
+    state: &AppState,
+    nine_ball_ceiling: Option<String>,
+    guard_change_alert: Option<bool>,
+    dispatch_due_notifications: Option<bool>,
+) -> DesktopResult<CompanionRoutineStatusDto> {
+    let guard = inspect_companion_replay_guardrail(state).await;
     if guard.blind_locked {
         let phase = sumi_agent_memory::VietnamRoutinePhase::IntradayCalmMode;
         return Ok(CompanionRoutineStatusDto {

@@ -16,13 +16,14 @@ use sumi_core::backtest::{
     AutonomousSimConfig, AutonomousSymbolInput, AutonomousTraderSim, PitFundamentalObs,
     QmvRealDailyObs,
 };
-use sumi_core::fox_dna::apply_live_cand_q_gates_to_diagnosis;
+use sumi_core::fox_dna::{PrecomputedCausalDiagnosisTape, apply_live_cand_q_gates_to_diagnosis};
 use sumi_core::indicators::override_blackbox_bar_with_qmv_real;
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
-    MarketExposureCeiling, PitQuarterConfig, PitUniverseFeedInput, QmvMoneyTier, QmvSector,
-    QmvSectorGroup, QmvUniverseSymbolFeed, compute_qmv_topdown_radar_with_vnindex,
-    lookup_qmv_profile, resolve_live_pit_dt1_dt2_tiers,
+    MarketExposureCeiling, PitQuarterConfig, PitQuarterlyUniverseTable, PitUniverseFeedInput,
+    QmvMoneyTier, QmvSector, QmvSectorGroup, QmvUniverseSymbolFeed,
+    compute_qmv_topdown_radar_with_vnindex, lookup_qmv_profile, resolve_live_pit_dt1_dt2_tiers,
+    resolve_live_pit_dt1_dt2_tiers_with_table,
 };
 use sumi_data::{
     Adjustment, BarQueryMode, Interval, OhlcvBar, PitQuarterlyFundamentalRecord, SeriesKey,
@@ -1475,21 +1476,11 @@ impl SumiAgentMemoryStore {
         }
 
         let min_batch_ts_ms = first_cut_ms.saturating_sub(560 * 86_400_000);
-        let mut splits_batch = market_store
-            .load_vn_d1_recent_bars_batch(min_batch_ts_ms, Some(last_cut_ms))
-            .unwrap_or_default();
-        let mut unadj_batch = market_store
-            .load_vn_d1_recent_bars_batch_for_adjustment(
-                min_batch_ts_ms,
-                Some(last_cut_ms),
-                Adjustment::Unadjusted,
-            )
-            .unwrap_or_default();
-
         let tier_cache = sumi_data::PitUniverseTierCache::global();
         let all_syms = market_store
             .search_local_symbols("", None, 2_500)
             .unwrap_or_default();
+        let allow_per_sym_fallback = all_syms.len() <= 50 || min_batch_ts_ms == 0;
         let sym_qmode = BarQueryMode::Forward {
             before_ms: last_cut_ms.saturating_add(1),
         };
@@ -1505,6 +1496,13 @@ impl SumiAgentMemoryStore {
             HashSet::new()
         };
 
+        // Stage 1: Load & consume `splits_batch`, then drop it BEFORE loading `unadj_batch`
+        // so both full-universe OHLCV maps never coexist on the heap (`[P0-PERF-01]`).
+        let mut splits_batch = market_store
+            .load_vn_d1_recent_bars_batch(min_batch_ts_ms, Some(last_cut_ms))
+            .unwrap_or_default();
+        let mut staged_splits: Vec<(sumi_data::SymbolSearchResult, SymbolKey, Vec<Candle>)> =
+            Vec::with_capacity(all_syms.len().min(1_800));
         for s in all_syms {
             if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
                 || s.market_type == "index"
@@ -1522,7 +1520,7 @@ impl SumiAgentMemoryStore {
             let tk_key = key.ticker();
             let split_bars = match splits_batch.remove(&tk_key) {
                 Some(b) if b.len() >= 60 => b,
-                _ => match market_store.query_bars(
+                _ if allow_per_sym_fallback => match market_store.query_bars(
                     &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
                     sym_qmode,
                     380,
@@ -1530,20 +1528,41 @@ impl SumiAgentMemoryStore {
                     Ok(p) => p.bars,
                     Err(_) => continue,
                 },
+                _ => continue,
             };
             if split_bars.len() < 60 {
                 continue;
             }
-            let raw_bars = unadj_batch.remove(&tk_key).unwrap_or_else(|| {
-                market_store
+            let splits_candles: Vec<Candle> = split_bars
+                .into_iter()
+                .map(|b| b.to_core_candle_unlabeled())
+                .collect();
+            staged_splits.push((s, key, splits_candles));
+        }
+        drop(splits_batch);
+
+        let mut unadj_batch = market_store
+            .load_vn_d1_recent_bars_batch_for_adjustment(
+                min_batch_ts_ms,
+                Some(last_cut_ms),
+                Adjustment::Unadjusted,
+            )
+            .unwrap_or_default();
+
+        for (s, key, splits_candles) in staged_splits {
+            let tk_key = key.ticker();
+            let raw_bars = match unadj_batch.remove(&tk_key) {
+                Some(b) => b,
+                None if allow_per_sym_fallback => market_store
                     .query_bars(
                         &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
                         sym_qmode,
                         380,
                     )
                     .map(|p| p.bars)
-                    .unwrap_or_default()
-            });
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
             let (sg, sec) = tier_cache.resolve_symbol_sector(Some(market_store), &s.symbol, None);
             let group = if sg == QmvSectorGroup::MarketIndex {
                 sector_group_for(sec)
@@ -1553,9 +1572,6 @@ impl SumiAgentMemoryStore {
             let base_tier =
                 lookup_qmv_profile(&s.symbol).map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
             let sym_upper = s.symbol.to_ascii_uppercase();
-            if qmv_real_syms.contains(&sym_upper) {
-                target_qmv_syms.insert(sym_upper.clone());
-            }
             preloaded_syms.push(PreloadedAuditUniverseSym {
                 ticker: s.ticker,
                 symbol: s.symbol,
@@ -1564,18 +1580,92 @@ impl SumiAgentMemoryStore {
                 group,
                 sector: sec,
                 base_tier,
-                splits_candles: split_bars
-                    .into_iter()
-                    .map(|b| b.to_core_candle(Interval::D1))
-                    .collect(),
+                splits_candles,
                 raw_candles: raw_bars
                     .into_iter()
-                    .map(|b| b.to_core_candle(Interval::D1))
+                    .map(|b| b.to_core_candle_unlabeled())
                     .collect(),
             });
         }
-        drop(splits_batch);
         drop(unadj_batch);
+
+        let vni_all_candles: Vec<Candle> = vni_all_bars
+            .iter()
+            .map(OhlcvBar::to_core_candle_unlabeled)
+            .collect();
+
+        // Build `PitQuarterlyUniverseTable` ONCE across the preloaded universe and pre-resolve
+        // causal `DT1/DT2` tiers for every checkpoint (`[P1-PERF-04]`).
+        let shared_pit_table: Option<PitQuarterlyUniverseTable> = (preloaded_syms.len() >= 80)
+            .then(|| {
+                let full_pit_inputs: Vec<PitUniverseFeedInput<'_>> = preloaded_syms
+                    .iter()
+                    .map(|s| PitUniverseFeedInput {
+                        symbol: &s.ticker,
+                        adjusted_candles: &s.splits_candles,
+                        raw_unadjusted_candles: (!s.raw_candles.is_empty())
+                            .then_some(s.raw_candles.as_slice()),
+                    })
+                    .collect();
+                PitQuarterlyUniverseTable::build(&full_pit_inputs, PitQuarterConfig::default())
+            });
+
+        let full_pit_feeds: Vec<PitUniverseFeedInput<'_>> = if shared_pit_table.is_some() {
+            preloaded_syms
+                .iter()
+                .map(|s| PitUniverseFeedInput {
+                    symbol: &s.ticker,
+                    adjusted_candles: &s.splits_candles,
+                    raw_unadjusted_candles: (!s.raw_candles.is_empty())
+                        .then_some(s.raw_candles.as_slice()),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut dt12_union_syms: BTreeSet<String> = BTreeSet::new();
+        let mut precomputed_checkpoint_tiers: Vec<Option<HashMap<String, (QmvMoneyTier, bool)>>> =
+            Vec::with_capacity(checkpoint_ymds.len());
+
+        for ymd in &checkpoint_ymds {
+            let tiers_opt = shared_pit_table.as_ref().and_then(|pt| {
+                let req_cut_ms = end_of_day_ms(ymd)?;
+                let vni_end = vni_all_bars.partition_point(|b| b.timestamp <= req_cut_ms);
+                if vni_end == 0 {
+                    return None;
+                }
+                let eff_ymd = format_ms_ymd(vni_all_bars[vni_end - 1].timestamp);
+                let eff_cut_ms =
+                    end_of_day_ms(&eff_ymd).unwrap_or(vni_all_bars[vni_end - 1].timestamp);
+                let eff_cut_sec = eff_cut_ms.div_euclid(1_000);
+                let tmap = resolve_live_pit_dt1_dt2_tiers_with_table(
+                    pt,
+                    &full_pit_feeds,
+                    Some(eff_cut_sec),
+                );
+                for (sym_u, &(tier, _)) in &tmap {
+                    if matches!(tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) {
+                        dt12_union_syms.insert(sym_u.clone());
+                    }
+                }
+                Some(tmap)
+            });
+            precomputed_checkpoint_tiers.push(tiers_opt);
+        }
+        drop(full_pit_feeds);
+        drop(shared_pit_table);
+
+        if dt12_union_syms.is_empty() {
+            for s in &preloaded_syms {
+                dt12_union_syms.insert(s.sym_upper.clone());
+            }
+        }
+        for sym_u in &dt12_union_syms {
+            if qmv_real_syms.contains(sym_u) {
+                target_qmv_syms.insert(sym_u.clone());
+            }
+        }
 
         let preloaded_qmv_tech: HashMap<String, Vec<QmvTechnicalMetricsPointDto>> =
             if !target_qmv_syms.is_empty() {
@@ -1586,33 +1676,160 @@ impl SumiAgentMemoryStore {
                 HashMap::new()
             };
         let all_pit_funda = market_store
-            .load_all_pit_quarterly_fundamentals()
+            .load_pit_quarterly_fundamentals_for_symbols(&dt12_union_syms)
             .unwrap_or_default();
-        let vni_all_candles: Vec<Candle> = vni_all_bars
-            .iter()
-            .map(|b| b.to_core_candle(Interval::D1))
-            .collect();
+        let universe_has_pit_bctc =
+            all_pit_funda.len() >= 50 || (preloaded_syms.len() >= 80 && !all_pit_funda.is_empty());
+
+        // Build ONE causal `AutonomousTraderSim` across the `DT1 ∪ DT2` candidate set instead of
+        // rebuilding 9 indicator series × 160 symbols × 13 checkpoints (`[P1-PERF-04]`).
+        let shared_sim: Option<AutonomousTraderSim> = {
+            let mut sim_inputs: Vec<AutonomousSymbolInput> =
+                Vec::with_capacity(dt12_union_syms.len());
+            for item in &preloaded_syms {
+                if !dt12_union_syms.contains(&item.sym_upper) {
+                    continue;
+                }
+                let qmv_real_by_ts = build_qmv_real_obs_by_ts(
+                    preloaded_qmv_tech.get(&item.sym_upper).map(Vec::as_slice),
+                    last_cut_ms,
+                );
+                let pit_fundamentals: Vec<PitFundamentalObs> = all_pit_funda
+                    .get(&item.sym_upper)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|r| r.public_visible_ts_ms <= last_cut_ms)
+                            .map(|r| PitFundamentalObs {
+                                fiscal_year: r.fiscal_year,
+                                fiscal_quarter: r.fiscal_quarter,
+                                public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                                eps_ttm: r.eps_ttm,
+                                eps_yoy_pct: r.eps_yoy_pct,
+                                roe_pct: r.roe_pct,
+                                net_profit_yoy_pct: r.net_profit_yoy_pct,
+                                dilution_pct: r.dilution_pct,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let venue_limit_pct = match item.exchange.as_str() {
+                    "UPCOM" => 0.15,
+                    "HNX" => 0.10,
+                    _ => 0.07,
+                };
+                sim_inputs.push(AutonomousSymbolInput {
+                    ticker: item.ticker.clone(),
+                    symbol: item.symbol.clone(),
+                    exchange: item.exchange.clone(),
+                    venue_limit_pct,
+                    adjusted_candles: item.splits_candles.clone(),
+                    raw_unadjusted_candles: if item.raw_candles.is_empty() {
+                        item.splits_candles.clone()
+                    } else {
+                        item.raw_candles.clone()
+                    },
+                    qmv_real_by_ts,
+                    pit_fundamentals,
+                });
+            }
+            if sim_inputs.is_empty() {
+                None
+            } else {
+                let mut chunks = sim_inputs.chunks(64);
+                AutonomousTraderSim::build_from_symbol_batches(
+                    &vni_all_candles,
+                    PitQuarterConfig::default(),
+                    universe_has_pit_bctc,
+                    sim_inputs.len(),
+                    || Ok(chunks.next().map(|sl| sl.to_vec())),
+                )
+                .ok()
+            }
+        };
+
         let now_ms = Utc::now().timestamp_millis();
 
         let num_workers = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4)
             .min(checkpoint_ymds.len().max(1));
+
+        // Precompute causal 9-indicator tapes ONCE in parallel across the `DT1 ∪ DT2` candidate set
+        // (`~170` symbols instead of `13 × 160 = 2,080` redundant full-series evaluations, `[P1-PERF-04]`).
+        let dt12_sym_refs: Vec<&PreloadedAuditUniverseSym> = preloaded_syms
+            .iter()
+            .filter(|s| dt12_union_syms.contains(&s.sym_upper))
+            .collect();
+        let precomputed_diag_tapes: HashMap<String, PrecomputedCausalDiagnosisTape> =
+            if dt12_sym_refs.is_empty() {
+                HashMap::new()
+            } else {
+                let diag_workers = std::thread::available_parallelism()
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or(4)
+                    .min(dt12_sym_refs.len().max(1));
+                let diag_chunk = dt12_sym_refs.len().div_ceil(diag_workers).max(1);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for sym_chunk in dt12_sym_refs.chunks(diag_chunk) {
+                        let vni_c = &vni_all_candles;
+                        handles.push(scope.spawn(move || {
+                            let mut part = Vec::with_capacity(sym_chunk.len());
+                            for item in sym_chunk {
+                                let lim_pct = match item.exchange.as_str() {
+                                    "UPCOM" => 0.15,
+                                    "HNX" => 0.10,
+                                    _ => 0.07,
+                                };
+                                let tape = PrecomputedCausalDiagnosisTape::build(
+                                    &item.symbol,
+                                    &item.splits_candles,
+                                    (!item.raw_candles.is_empty())
+                                        .then_some(item.raw_candles.as_slice()),
+                                    Some(vni_c),
+                                    lim_pct,
+                                );
+                                part.push((item.sym_upper.clone(), tape));
+                            }
+                            part
+                        }));
+                    }
+                    let mut map = HashMap::with_capacity(dt12_sym_refs.len());
+                    for h in handles {
+                        if let Ok(part) = h.join() {
+                            for (k, v) in part {
+                                map.insert(k, v);
+                            }
+                        }
+                    }
+                    map
+                })
+            };
+
         let chunk_size = checkpoint_ymds.len().div_ceil(num_workers).max(1);
+        let indexed_ymds: Vec<(usize, &str)> = checkpoint_ymds
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.as_str()))
+            .collect();
 
         let per_checkpoint_batches: Vec<(String, Vec<ForwardShadowEntryDto>)> =
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
-                for ymd_chunk in checkpoint_ymds.chunks(chunk_size) {
+                for ymd_chunk in indexed_ymds.chunks(chunk_size) {
                     let vni_bars_ref = &vni_all_bars;
                     let vni_candles_ref = &vni_all_candles;
                     let syms_ref = &preloaded_syms;
                     let qmv_syms_ref = &qmv_real_syms;
                     let qmv_tech_ref = &preloaded_qmv_tech;
                     let pit_funda_ref = &all_pit_funda;
+                    let tiers_slice_ref = &precomputed_checkpoint_tiers;
+                    let shared_sim_ref = shared_sim.as_ref();
+                    let diag_tapes_ref = &precomputed_diag_tapes;
                     handles.push(scope.spawn(move || {
                         let mut local = Vec::with_capacity(ymd_chunk.len());
-                        for ymd in ymd_chunk {
+                        for &(cp_idx, ymd) in ymd_chunk {
+                            let pre_tiers = tiers_slice_ref.get(cp_idx).and_then(Option::as_ref);
                             if let Some(batch) = evaluate_audit_checkpoint_in_ram(
                                 ymd,
                                 vni_bars_ref,
@@ -1621,6 +1838,10 @@ impl SumiAgentMemoryStore {
                                 qmv_syms_ref,
                                 qmv_tech_ref,
                                 pit_funda_ref,
+                                universe_has_pit_bctc,
+                                pre_tiers,
+                                shared_sim_ref,
+                                diag_tapes_ref,
                                 now_ms,
                             ) {
                                 local.push(batch);
@@ -3004,6 +3225,10 @@ fn evaluate_audit_checkpoint_in_ram(
     qmv_real_syms: &HashSet<String>,
     preloaded_qmv_tech: &HashMap<String, Vec<QmvTechnicalMetricsPointDto>>,
     all_pit_funda: &HashMap<String, Vec<PitQuarterlyFundamentalRecord>>,
+    universe_has_pit_bctc: bool,
+    precomputed_tiers: Option<&HashMap<String, (QmvMoneyTier, bool)>>,
+    shared_sim: Option<&AutonomousTraderSim>,
+    diag_tapes: &HashMap<String, PrecomputedCausalDiagnosisTape>,
     now_ms: i64,
 ) -> Option<(String, Vec<ForwardShadowEntryDto>)> {
     let mode_clean = "replay_60d_audit";
@@ -3023,6 +3248,8 @@ fn evaluate_audit_checkpoint_in_ram(
 
     struct SlicedSym<'a> {
         src: &'a PreloadedAuditUniverseSym,
+        sp_end: usize,
+        raw_end: usize,
         tier: QmvMoneyTier,
         raw_px: Option<f64>,
         matched_vni_date: bool,
@@ -3062,6 +3289,8 @@ fn evaluate_audit_checkpoint_in_ram(
         }
         loaded.push(SlicedSym {
             src: s,
+            sp_end,
+            raw_end,
             tier: eff_tier,
             raw_px,
             matched_vni_date,
@@ -3071,7 +3300,15 @@ fn evaluate_audit_checkpoint_in_ram(
     }
 
     let cutoff_sec = Some(effective_cut_sec);
-    if loaded.len() >= 80 {
+    if let Some(dynamic_tiers) = precomputed_tiers {
+        for l in &mut loaded {
+            if let Some(&(dyn_tier, _)) = dynamic_tiers.get(&l.src.sym_upper) {
+                l.tier = dyn_tier;
+            } else {
+                l.tier = QmvMoneyTier::Dt3;
+            }
+        }
+    } else if loaded.len() >= 80 {
         let pit_inputs: Vec<PitUniverseFeedInput<'_>> = loaded
             .iter()
             .map(|l| PitUniverseFeedInput {
@@ -3112,147 +3349,164 @@ fn evaluate_audit_checkpoint_in_ram(
     let guard_alert = nine_ball.guard_change_red_alert;
     let macro_locked_zero = ceiling_code == "0/3" || guard_alert;
 
+    let matched_dt12_syms: HashSet<&str> = loaded
+        .iter()
+        .filter(|l| l.matched_vni_date && matches!(l.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2))
+        .map(|l| l.src.sym_upper.as_str())
+        .collect();
+
     let mut cand_k_armed_entries: Vec<ForwardShadowEntryDto> = Vec::new();
     let mut cand_k_armed_syms: HashSet<String> = HashSet::new();
-    if !macro_locked_zero && let Some(end_ymd_tup) = parse_ymd_tuple(&effective_ymd) {
+    if !macro_locked_zero
+        && !matched_dt12_syms.is_empty()
+        && let Some(end_ymd_tup) = parse_ymd_tuple(&effective_ymd)
+    {
         let start_bar_ts = vni_bars
             .get(vni_bars.len().saturating_sub(140))
             .map_or(last_vni_bar.timestamp, |b| b.timestamp);
         let start_ymd_tup = parse_ymd_tuple(&format_ms_ymd(start_bar_ts)).unwrap_or(end_ymd_tup);
-        let mut sim_inputs: Vec<AutonomousSymbolInput> = Vec::new();
-        for item in loaded.iter().filter(|l| {
-            l.matched_vni_date && matches!(l.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-        }) {
-            let qmv_real_by_ts = build_qmv_real_obs_by_ts(
-                preloaded_qmv_tech
+        let sim_cfg = AutonomousSimConfig {
+            start_ymd: start_ymd_tup,
+            end_ymd: end_ymd_tup,
+            ..AutonomousSimConfig::default()
+        };
+        let sim_rep_opt = if let Some(sim) = shared_sim {
+            Some(sim.run(&sim_cfg))
+        } else {
+            let mut sim_inputs: Vec<AutonomousSymbolInput> = Vec::new();
+            for item in loaded.iter().filter(|l| {
+                l.matched_vni_date && matches!(l.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            }) {
+                let qmv_real_by_ts = build_qmv_real_obs_by_ts(
+                    preloaded_qmv_tech
+                        .get(&item.src.sym_upper)
+                        .map(Vec::as_slice),
+                    effective_cut_ms,
+                );
+                let pit_fundamentals: Vec<PitFundamentalObs> = all_pit_funda
                     .get(&item.src.sym_upper)
-                    .map(Vec::as_slice),
-                effective_cut_ms,
-            );
-            let pit_fundamentals: Vec<PitFundamentalObs> = all_pit_funda
-                .get(&item.src.sym_upper)
-                .map(|rows| {
-                    rows.iter()
-                        .filter(|r| r.public_visible_ts_ms <= effective_cut_ms)
-                        .map(|r| PitFundamentalObs {
-                            fiscal_year: r.fiscal_year,
-                            fiscal_quarter: r.fiscal_quarter,
-                            public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
-                            eps_ttm: r.eps_ttm,
-                            eps_yoy_pct: r.eps_yoy_pct,
-                            roe_pct: r.roe_pct,
-                            net_profit_yoy_pct: r.net_profit_yoy_pct,
-                            dilution_pct: r.dilution_pct,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let venue_limit_pct = match item.src.exchange.as_str() {
-                "UPCOM" => 0.15,
-                "HNX" => 0.10,
-                _ => 0.07,
-            };
-            sim_inputs.push(AutonomousSymbolInput {
-                ticker: item.src.ticker.clone(),
-                symbol: item.src.symbol.clone(),
-                exchange: item.src.exchange.clone(),
-                venue_limit_pct,
-                adjusted_candles: item.candles.to_vec(),
-                raw_unadjusted_candles: if item.raw_candles.is_empty() {
-                    item.candles.to_vec()
-                } else {
-                    item.raw_candles.to_vec()
-                },
-                qmv_real_by_ts,
-                pit_fundamentals,
-            });
-        }
-        if !sim_inputs.is_empty() {
-            let sim =
-                AutonomousTraderSim::new(vni_candles, &sim_inputs, PitQuarterConfig::default());
-            let sim_cfg = AutonomousSimConfig {
-                start_ymd: start_ymd_tup,
-                end_ymd: end_ymd_tup,
-                ..AutonomousSimConfig::default()
-            };
-            let sim_rep = sim.run(&sim_cfg);
-            drop(sim);
-            drop(sim_inputs);
-            if sim_rep.latest_nine_ball_ceiling != "0/3" {
-                for ord in sim_rep.armed_next_session_orders {
-                    if !matches!(
-                        ord.action_kind.as_str(),
-                        "BUY_LO_1" | "ADD_LO_2" | "ADD_LO_3"
-                    ) {
-                        continue;
-                    }
-                    let sym_clean = ord
-                        .ticker
-                        .split(':')
-                        .next_back()
-                        .unwrap_or(&ord.ticker)
-                        .to_ascii_uppercase();
-                    if !cand_k_armed_syms.insert(sym_clean.clone()) {
-                        continue;
-                    }
-                    let sig_px = ord.adj_order_price.max(1e-6);
-                    let ent_px = Some(sig_px);
-                    let sl_px = Some(ord.adj_stop_loss.max(1e-6));
-                    let tp1_px = Some(ord.adj_target_price.max(sig_px * 1.02));
-                    let sha = compute_forward_entry_sha256(
-                        mode_clean,
-                        &effective_ymd,
-                        &ord.ticker,
-                        "ACTIONABLE_LONG",
-                        "LIMIT_TOUCH_LINE",
-                        &ceiling_code,
-                        sig_px,
-                        ent_px,
-                        sl_px,
-                        tp1_px,
-                    );
-                    let prov = if qmv_real_syms.contains(&sym_clean) {
-                        "qmv_real".to_owned()
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|r| r.public_visible_ts_ms <= effective_cut_ms)
+                            .map(|r| PitFundamentalObs {
+                                fiscal_year: r.fiscal_year,
+                                fiscal_quarter: r.fiscal_quarter,
+                                public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                                eps_ttm: r.eps_ttm,
+                                eps_yoy_pct: r.eps_yoy_pct,
+                                roe_pct: r.roe_pct,
+                                net_profit_yoy_pct: r.net_profit_yoy_pct,
+                                dilution_pct: r.dilution_pct,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let venue_limit_pct = match item.src.exchange.as_str() {
+                    "UPCOM" => 0.15,
+                    "HNX" => 0.10,
+                    _ => 0.07,
+                };
+                sim_inputs.push(AutonomousSymbolInput {
+                    ticker: item.src.ticker.clone(),
+                    symbol: item.src.symbol.clone(),
+                    exchange: item.src.exchange.clone(),
+                    venue_limit_pct,
+                    adjusted_candles: item.candles.to_vec(),
+                    raw_unadjusted_candles: if item.raw_candles.is_empty() {
+                        item.candles.to_vec()
                     } else {
-                        "local_proxy_calibrated".to_owned()
-                    };
-                    cand_k_armed_entries.push(ForwardShadowEntryDto {
-                        entry_id: format!("fsc_{mode_clean}_{effective_ymd}_{sym_clean}_cand_k_t1"),
-                        seal_mode: mode_clean.to_owned(),
-                        seal_date: effective_ymd.clone(),
-                        sealed_at_ms: now_ms,
-                        ticker: ord.ticker,
-                        money_tier: ord.pit_money_tier,
-                        source_actor: "cand_k_armed_t1".to_owned(),
-                        strategy_id: ord.playbook,
-                        verdict_kind: "ACTIONABLE_LONG".to_owned(),
-                        order_type: "LIMIT_TOUCH_LINE".to_owned(),
-                        nine_ball_ceiling: ceiling_code.clone(),
-                        guard_change_alert: guard_alert,
-                        vnindex_matched_date: true,
-                        blackbox_provenance: prov,
-                        blackbox_stars: 4,
-                        signal_close_price: sig_px,
-                        planned_entry_price: ent_px,
-                        stop_loss_price: sl_px,
-                        target_tp1_price: tp1_px,
-                        dojo_discipline_score: 95.0,
-                        payload_sha256: sha,
-                        sha256_valid: true,
-                        fill_status: "PENDING".to_owned(),
-                        filled_date: None,
-                        filled_price: None,
-                        ret_t3_net_pct: None,
-                        ret_t10_net_pct: None,
-                        ret_t20_net_pct: None,
-                        realized_r_t20: None,
-                        mfe_20d_pct: None,
-                        mae_20d_pct: None,
-                        veto_saved_loss: false,
-                        status_stage: "OPEN_PENDING".to_owned(),
-                        last_graded_bar_date: None,
-                    });
+                        item.raw_candles.to_vec()
+                    },
+                    qmv_real_by_ts,
+                    pit_fundamentals,
+                });
+            }
+            if sim_inputs.is_empty() {
+                None
+            } else {
+                let sim =
+                    AutonomousTraderSim::new(vni_candles, &sim_inputs, PitQuarterConfig::default());
+                Some(sim.run(&sim_cfg))
+            }
+        };
+        if let Some(sim_rep) = sim_rep_opt
+            && sim_rep.latest_nine_ball_ceiling != "0/3"
+        {
+            for ord in sim_rep.armed_next_session_orders {
+                if !matches!(
+                    ord.action_kind.as_str(),
+                    "BUY_LO_1" | "ADD_LO_2" | "ADD_LO_3"
+                ) {
+                    continue;
                 }
+                let sym_clean = ord
+                    .ticker
+                    .split(':')
+                    .next_back()
+                    .unwrap_or(&ord.ticker)
+                    .to_ascii_uppercase();
+                if !matched_dt12_syms.contains(sym_clean.as_str())
+                    || !cand_k_armed_syms.insert(sym_clean.clone())
+                {
+                    continue;
+                }
+                let sig_px = ord.adj_order_price.max(1e-6);
+                let ent_px = Some(sig_px);
+                let sl_px = Some(ord.adj_stop_loss.max(1e-6));
+                let tp1_px = Some(ord.adj_target_price.max(sig_px * 1.02));
+                let sha = compute_forward_entry_sha256(
+                    mode_clean,
+                    &effective_ymd,
+                    &ord.ticker,
+                    "ACTIONABLE_LONG",
+                    "LIMIT_TOUCH_LINE",
+                    &ceiling_code,
+                    sig_px,
+                    ent_px,
+                    sl_px,
+                    tp1_px,
+                );
+                let prov = if qmv_real_syms.contains(&sym_clean) {
+                    "qmv_real".to_owned()
+                } else {
+                    "local_proxy_calibrated".to_owned()
+                };
+                cand_k_armed_entries.push(ForwardShadowEntryDto {
+                    entry_id: format!("fsc_{mode_clean}_{effective_ymd}_{sym_clean}_cand_k_t1"),
+                    seal_mode: mode_clean.to_owned(),
+                    seal_date: effective_ymd.clone(),
+                    sealed_at_ms: now_ms,
+                    ticker: ord.ticker,
+                    money_tier: ord.pit_money_tier,
+                    source_actor: "cand_k_armed_t1".to_owned(),
+                    strategy_id: ord.playbook,
+                    verdict_kind: "ACTIONABLE_LONG".to_owned(),
+                    order_type: "LIMIT_TOUCH_LINE".to_owned(),
+                    nine_ball_ceiling: ceiling_code.clone(),
+                    guard_change_alert: guard_alert,
+                    vnindex_matched_date: true,
+                    blackbox_provenance: prov,
+                    blackbox_stars: 4,
+                    signal_close_price: sig_px,
+                    planned_entry_price: ent_px,
+                    stop_loss_price: sl_px,
+                    target_tp1_price: tp1_px,
+                    dojo_discipline_score: 95.0,
+                    payload_sha256: sha,
+                    sha256_valid: true,
+                    fill_status: "PENDING".to_owned(),
+                    filled_date: None,
+                    filled_price: None,
+                    ret_t3_net_pct: None,
+                    ret_t10_net_pct: None,
+                    ret_t20_net_pct: None,
+                    realized_r_t20: None,
+                    mfe_20d_pct: None,
+                    mae_20d_pct: None,
+                    veto_saved_loss: false,
+                    status_stage: "OPEN_PENDING".to_owned(),
+                    last_graded_bar_date: None,
+                });
             }
         }
     }
@@ -3265,22 +3519,37 @@ fn evaluate_audit_checkpoint_in_ram(
         .iter()
         .filter(|l| l.matched_vni_date && matches!(l.tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2))
     {
-        let lim_pct = match item.src.exchange.as_str() {
-            "UPCOM" => 0.15,
-            "HNX" => 0.10,
-            _ => 0.07,
+        let diag_opt = if let Some(tape) = diag_tapes.get(&item.src.sym_upper) {
+            let raw_prefix = (item.raw_end > 0).then_some(&item.src.raw_candles[..item.raw_end]);
+            tape.evaluate_prefix(
+                &item.src.symbol,
+                &item.src.splits_candles,
+                item.sp_end,
+                raw_prefix,
+                Some(vni_candles),
+                item.raw_px,
+                Some(item.tier),
+                Some(item.src.sector),
+            )
+        } else {
+            let lim_pct = match item.src.exchange.as_str() {
+                "UPCOM" => 0.15,
+                "HNX" => 0.10,
+                _ => 0.07,
+            };
+            sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
+                Some(item.src.symbol.as_str()),
+                item.candles,
+                (!item.raw_candles.is_empty()).then_some(item.raw_candles),
+                Some(vni_candles),
+                item.raw_px,
+                lim_pct,
+                Some(item.tier),
+                Some(item.src.sector),
+                false,
+            )
         };
-        let Some(mut diag) = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
-            Some(item.src.symbol.as_str()),
-            item.candles,
-            (!item.raw_candles.is_empty()).then_some(item.raw_candles),
-            Some(vni_candles),
-            item.raw_px,
-            lim_pct,
-            Some(item.tier),
-            Some(item.src.sector),
-            false,
-        ) else {
+        let Some(mut diag) = diag_opt else {
             continue;
         };
 
@@ -3341,7 +3610,7 @@ fn evaluate_audit_checkpoint_in_ram(
             breadth.vnindex_uptrend,
             Some(breadth.bbs20_pct),
             Some(breadth.index_breadth_divergence),
-            all_pit_funda.len() >= 50,
+            universe_has_pit_bctc,
             false,
         );
 

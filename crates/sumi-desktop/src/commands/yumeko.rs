@@ -1,4 +1,8 @@
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use sumi_core::indicators::{
     NATIVE_BB_V41_ALPHA_DEMAND, compute_sumi_native_bb_v41_with_benchmark,
@@ -64,15 +68,212 @@ fn empty_blind_topdown_context(as_of: Option<String>) -> TopDownSymbolContextDto
     }
 }
 
+const MAX_HYDRATED_TOPDOWN_LRU_ENTRIES: usize = 36;
+const MAX_HYDRATED_QMV_SERIES_LRU_ENTRIES: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CmdSqliteStamp {
+    path_or_mem: String,
+    db_len: u64,
+    db_mtime_ns: u128,
+    wal_len: u64,
+    wal_mtime_ns: u128,
+    hdr_sig: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HydratedYumekoLruKey {
+    bridge_sig: Option<CmdSqliteStamp>,
+    shared_sig: Option<CmdSqliteStamp>,
+    market_db_sig: CmdSqliteStamp,
+    aux_sig: u128,
+    canonical_ticker: String,
+    interval: &'static str,
+    effective_as_of: Option<String>,
+}
+
+struct BoundedCmdLru<V> {
+    cap: usize,
+    order: VecDeque<HydratedYumekoLruKey>,
+    map: HashMap<HydratedYumekoLruKey, V>,
+}
+
+impl<V: Clone> BoundedCmdLru<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            order: VecDeque::with_capacity(cap),
+            map: HashMap::with_capacity(cap),
+        }
+    }
+
+    fn get(&mut self, key: &HydratedYumekoLruKey) -> Option<V> {
+        let hit = self.map.get(key)?.clone();
+        if self.order.back() != Some(key)
+            && let Some(pos) = self.order.iter().position(|k| k == key)
+            && let Some(k) = self.order.remove(pos)
+        {
+            self.order.push_back(k);
+        }
+        Some(hit)
+    }
+
+    fn insert(&mut self, key: HydratedYumekoLruKey, val: V) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key.clone(), val);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some(evict) = self.order.pop_front() else {
+                self.map.clear();
+                break;
+            };
+            self.map.remove(&evict);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+}
+
+fn hydrated_topdown_lru() -> &'static Mutex<BoundedCmdLru<TopDownSymbolContextDto>> {
+    static CACHE: OnceLock<Mutex<BoundedCmdLru<TopDownSymbolContextDto>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedCmdLru::new(MAX_HYDRATED_TOPDOWN_LRU_ENTRIES)))
+}
+
+fn hydrated_qmv_series_lru() -> &'static Mutex<BoundedCmdLru<QmvRealChartSeriesDto>> {
+    static CACHE: OnceLock<Mutex<BoundedCmdLru<QmvRealChartSeriesDto>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedCmdLru::new(MAX_HYDRATED_QMV_SERIES_LRU_ENTRIES)))
+}
+
+fn fnv1a64(mut acc: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        acc ^= u64::from(b);
+        acc = acc.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    acc
+}
+
+fn compute_cmd_sqlite_stamp(path: &Path) -> Option<CmdSqliteStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let db_len = meta.len();
+    let db_mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let (wal_len, wal_mtime_ns) = match std::fs::metadata(&wal_path) {
+        Ok(wm) if wm.is_file() => (
+            wm.len(),
+            wm.modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos()),
+        ),
+        _ => (0, 0),
+    };
+    let mut sig = 0xCBF2_9CE4_8422_2325_u64;
+    if db_len >= 48
+        && let Ok(mut f) = std::fs::File::open(path)
+        && f.seek(SeekFrom::Start(24)).is_ok()
+    {
+        let mut hdr = [0u8; 24];
+        if f.read_exact(&mut hdr).is_ok() {
+            sig = fnv1a64(sig, &hdr);
+        }
+    }
+    if wal_len >= 32
+        && let Ok(mut wf) = std::fs::File::open(&wal_path)
+    {
+        let mut whdr = [0u8; 32];
+        if wf.read_exact(&mut whdr).is_ok() {
+            sig = fnv1a64(sig, &whdr[16..32]);
+        }
+        if wal_len >= 56 && wf.seek(SeekFrom::End(-24)).is_ok() {
+            let mut wtail = [0u8; 24];
+            if wf.read_exact(&mut wtail).is_ok() {
+                sig = fnv1a64(sig, &wtail);
+            }
+        }
+    }
+    Some(CmdSqliteStamp {
+        path_or_mem: path.to_string_lossy().into_owned(),
+        db_len,
+        db_mtime_ns,
+        wal_len,
+        wal_mtime_ns,
+        hdr_sig: sig,
+    })
+}
+
+fn compute_market_store_stamp(store: &sumi_data::SqliteMarketStore) -> CmdSqliteStamp {
+    if store.is_in_memory() {
+        return CmdSqliteStamp {
+            path_or_mem: format!("mem:{}", store.instance_id()),
+            db_len: store.total_changes(),
+            db_mtime_ns: u128::from(sumi_data::local_market_write_epoch()),
+            wal_len: 0,
+            wal_mtime_ns: 0,
+            hdr_sig: store.total_changes(),
+        };
+    }
+    compute_cmd_sqlite_stamp(store.path()).unwrap_or_else(|| CmdSqliteStamp {
+        path_or_mem: store.path().to_string_lossy().into_owned(),
+        db_len: 0,
+        db_mtime_ns: u128::from(sumi_data::local_market_write_epoch()),
+        wal_len: 0,
+        wal_mtime_ns: 0,
+        hdr_sig: 0,
+    })
+}
+
+fn compute_shallow_dir_sig(dir: &Path) -> u128 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut max_ns = 0_u128;
+    let mut count = 0_u128;
+    let mut total_len = 0_u128;
+    for ent in rd.flatten() {
+        if let Ok(m) = ent.metadata()
+            && m.is_file()
+        {
+            count += 1;
+            total_len = total_len.wrapping_add(u128::from(m.len()));
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |dur| dur.as_nanos());
+            if ns > max_ns {
+                max_ns = ns;
+            }
+        }
+    }
+    max_ns ^ (count << 64) ^ (total_len << 32)
+}
+
 /// Hydrates 59-column PIT BCTC quarterly valuations & corporate safety audit from Sumi's standalone
-/// `SqliteMarketStore` (`<= effective_as_of`) onto `TopDownSymbolContextDto` so `TopDownContextStrip`
-/// and `RightWidgetBar` always show `1:1` identical `P/E, P/B` without false `dn01_valuation_missing` gaps.
-fn hydrate_topdown_context_from_market_store(
-    ctx: &mut TopDownSymbolContextDto,
+/// `SqliteMarketStore` (`<= effective_as_of`) onto `TopDownSymbolContextDto` in a single BCTC read pass
+/// so `TopDownContextStrip` and `RightWidgetBar` always show `1:1` identical `P/E, P/B` without false
+/// `dn01_valuation_missing` gaps (`[P0-PERF-02]`).
+fn prehydrate_topdown_dn01_from_market_store(
     market_store: &sumi_data::SqliteMarketStore,
     ticker: &str,
     effective_as_of: Option<&str>,
-) {
+) -> Option<(
+    Vec<sumi_yumeko_bridge::ValuationQuarterDto>,
+    Option<sumi_yumeko_bridge::CorporateSafetyAuditDto>,
+)> {
     let resolved_sym_opt = SymbolKey::parse(ticker).ok().or_else(|| {
         let plain = normalize_plain_symbol(ticker);
         (!plain.is_empty()).then(|| {
@@ -82,41 +283,67 @@ fn hydrate_topdown_context_from_market_store(
             )
         })
     });
-    let Some(sym_key) = resolved_sym_opt else {
-        return;
-    };
+    let sym_key = resolved_sym_opt?;
     let is_vn_equity = matches!(sym_key.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
         && !sumi_core::forensics::is_non_equity_index_or_derivative(
             &sym_key.symbol,
             &sym_key.to_string(),
         );
     if !is_vn_equity {
-        return;
+        return None;
     }
-    if let Ok(vals) = sumi_yumeko_bridge::build_market_store_quarterly_valuations(
+    sumi_yumeko_bridge::hydrate_symbol_valuations_and_safety_from_market_store_capped(
         market_store,
         &sym_key,
         effective_as_of,
-    ) && !vals.is_empty()
-    {
+        8,
+    )
+    .ok()
+}
+
+fn apply_prehydrated_dn01_to_topdown_context(
+    ctx: &mut TopDownSymbolContextDto,
+    prehydrated: Option<(
+        Vec<sumi_yumeko_bridge::ValuationQuarterDto>,
+        Option<sumi_yumeko_bridge::CorporateSafetyAuditDto>,
+    )>,
+) {
+    let Some((vals, safety_opt)) = prehydrated else {
+        return;
+    };
+    if !vals.is_empty() {
         ctx.dn01_valuations = vals;
         ctx.gaps
             .retain(|g| !g.starts_with("dn01_valuation_missing_for_"));
     }
-    if let Ok(audit) = sumi_yumeko_bridge::evaluate_market_store_corporate_safety(
-        market_store,
-        &sym_key.symbol,
-        effective_as_of,
-    ) && audit.data_available
-    {
+    if let Some(audit) = safety_opt {
         ctx.dn01_safety_audit = Some(audit);
     }
+}
+
+#[allow(dead_code)]
+fn hydrate_topdown_context_from_market_store(
+    ctx: &mut TopDownSymbolContextDto,
+    market_store: &sumi_data::SqliteMarketStore,
+    ticker: &str,
+    effective_as_of: Option<&str>,
+) {
+    let pre = prehydrate_topdown_dn01_from_market_store(market_store, ticker, effective_as_of);
+    apply_prehydrated_dn01_to_topdown_context(ctx, pre);
 }
 
 /// Loads full Top-Down context (`VM01 -> HP01 -> DN01 -> DM01`) for `ticker` at optional PIT `as_of`.
 #[tauri::command]
 pub async fn yumeko_get_topdown_context(
     state: State<'_, AppState>,
+    ticker: String,
+    as_of: Option<String>,
+) -> DesktopResult<TopDownSymbolContextDto> {
+    yumeko_get_topdown_context_with_state(&state, ticker, as_of).await
+}
+
+pub async fn yumeko_get_topdown_context_with_state(
+    state: &AppState,
     ticker: String,
     as_of: Option<String>,
 ) -> DesktopResult<TopDownSymbolContextDto> {
@@ -176,14 +403,53 @@ pub async fn yumeko_get_topdown_context(
 
     let data_dir = state.data_dir.clone();
     let market_store = state.market_store.clone();
+    let bridge = YumekoReadOnlyBridge::discover_default();
+    let canonical_ticker = SymbolKey::parse(&ticker)
+        .map(|k| k.ticker())
+        .unwrap_or_else(|_| ticker.trim().to_ascii_uppercase());
+    let agent_mem_sig = compute_cmd_sqlite_stamp(
+        &data_dir
+            .join("agent_brain")
+            .join("sumi_agent_memory.sqlite"),
+    )
+    .map_or(0_u128, |st| {
+        st.db_mtime_ns ^ (u128::from(st.wal_len) << 64) ^ u128::from(st.hdr_sig)
+    });
+    let plans_sig = compute_shallow_dir_sig(&data_dir.join("weekly_scenario_plans"));
+    let lru_key = HydratedYumekoLruKey {
+        bridge_sig: compute_cmd_sqlite_stamp(bridge.sqlite_path()),
+        shared_sig: bridge.qmv_shared_path().and_then(compute_cmd_sqlite_stamp),
+        market_db_sig: compute_market_store_stamp(&market_store),
+        aux_sig: agent_mem_sig ^ plans_sig.rotate_left(17),
+        canonical_ticker,
+        interval: "1D",
+        effective_as_of: effective_as_of.clone(),
+    };
+    if let Ok(mut guard) = hydrated_topdown_lru().lock()
+        && let Some(hit) = guard.get(&lru_key)
+    {
+        return Ok(hit);
+    }
+
     tokio::task::spawn_blocking(move || {
-        let bridge = YumekoReadOnlyBridge::discover_default();
-        let mut ctx = bridge
-            .load_topdown_context(&ticker, effective_as_of.as_deref())
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        if let Ok(Some(plan)) = bridge.read_active_weekly_scenario_plan_with_sumi_dir_as_of(
+        let prehydrated = prehydrate_topdown_dn01_from_market_store(
+            &market_store,
+            &ticker,
             effective_as_of.as_deref(),
-            Some(&data_dir),
+        );
+        let skip_yumeko_dn01 = prehydrated
+            .as_ref()
+            .is_some_and(|(vals, safety)| !vals.is_empty() && safety.is_some());
+        let mut ctx = bridge
+            .load_topdown_context_with_options(
+                &ticker,
+                effective_as_of.as_deref(),
+                skip_yumeko_dn01,
+            )
+            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        if let Some(plan) = sumi_yumeko_bridge::read_weekly_scenario_plan_from_cache_dir(
+            &data_dir.join("weekly_scenario_plans"),
+            effective_as_of.as_deref(),
         ) {
             ctx.active_weekly_scenario_plan = sumi_yumeko_bridge::merge_best_weekly_scenario_plan(
                 ctx.active_weekly_scenario_plan.take(),
@@ -191,12 +457,10 @@ pub async fn yumeko_get_topdown_context(
                 effective_as_of.as_deref(),
             );
         }
-        hydrate_topdown_context_from_market_store(
-            &mut ctx,
-            &market_store,
-            &ticker,
-            effective_as_of.as_deref(),
-        );
+        apply_prehydrated_dn01_to_topdown_context(&mut ctx, prehydrated);
+        if let Ok(mut guard) = hydrated_topdown_lru().lock() {
+            guard.insert(lru_key, ctx.clone());
+        }
         Ok(ctx)
     })
     .await
@@ -209,6 +473,14 @@ pub async fn yumeko_get_topdown_context(
 #[tauri::command]
 pub async fn yumeko_get_qmv_series(
     state: State<'_, AppState>,
+    ticker: String,
+    as_of: Option<String>,
+) -> DesktopResult<QmvRealChartSeriesDto> {
+    yumeko_get_qmv_series_with_state(&state, ticker, as_of).await
+}
+
+pub async fn yumeko_get_qmv_series_with_state(
+    state: &AppState,
     ticker: String,
     as_of: Option<String>,
 ) -> DesktopResult<QmvRealChartSeriesDto> {
@@ -284,17 +556,39 @@ pub async fn yumeko_get_qmv_series(
     }
 
     let store = state.market_store.clone();
-    let screener_cache = state.screener_cache.clone();
+    let bridge = YumekoReadOnlyBridge::discover_default();
+    let canonical_ticker = SymbolKey::parse(&ticker)
+        .map(|k| k.ticker())
+        .unwrap_or_else(|_| ticker.trim().to_ascii_uppercase());
+    let cutoff_ms = effective_as_of
+        .as_deref()
+        .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms);
+    let cached_breadth =
+        state.screener_cache.read().ok().and_then(|g| {
+            crate::commands::scanner::cached_pit_breadth_above_sma50_pct(&g, cutoff_ms)
+        });
+    let breadth_sig = cached_breadth.map_or(u128::MAX, |v| u128::from(v.to_bits()));
+    let lru_key = HydratedYumekoLruKey {
+        bridge_sig: compute_cmd_sqlite_stamp(bridge.sqlite_path()),
+        shared_sig: bridge.qmv_shared_path().and_then(compute_cmd_sqlite_stamp),
+        market_db_sig: compute_market_store_stamp(&store),
+        aux_sig: breadth_sig,
+        canonical_ticker,
+        interval: "1D",
+        effective_as_of: effective_as_of.clone(),
+    };
+    if let Ok(mut guard) = hydrated_qmv_series_lru().lock()
+        && let Some(hit) = guard.get(&lru_key)
+    {
+        return Ok(hit);
+    }
+
     tokio::task::spawn_blocking(move || {
-        let bridge = YumekoReadOnlyBridge::discover_default();
         let mut dto = bridge
             .load_qmv_stock_series(&ticker, effective_as_of.as_deref())
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
 
         if let Ok(sym_key) = SymbolKey::parse(&ticker) {
-            let cutoff_ms = effective_as_of
-                .as_deref()
-                .and_then(sumi_yumeko_bridge::vn_as_of_end_of_day_ms);
             let mode = match cutoff_ms {
                 Some(cut) => BarQueryMode::Forward {
                     before_ms: cut.saturating_add(1),
@@ -309,8 +603,21 @@ pub async fn yumeko_get_qmv_series(
                 )
                 .map(|p| p.bars)
                 .unwrap_or_default();
-            if let Ok(Some(dnse)) =
-                bridge.load_dnse_ohlcv_series(&sym_key.ticker(), effective_as_of.as_deref())
+            let should_check_dnse = if effective_as_of.is_some() || adj_bars.is_empty() {
+                true
+            } else {
+                let last_local_ymd = sumi_data::format_ymd_utc(
+                    adj_bars
+                        .last()
+                        .unwrap()
+                        .timestamp
+                        .saturating_add(7 * 3_600_000),
+                );
+                bridge.has_dnse_ohlcv_newer_than(&sym_key.ticker(), &last_local_ymd)
+            };
+            if should_check_dnse
+                && let Ok(Some(dnse)) =
+                    bridge.load_dnse_ohlcv_series(&sym_key.ticker(), effective_as_of.as_deref())
                 && !dnse.sumi_bars.is_empty()
             {
                 if effective_as_of.is_some() {
@@ -346,7 +653,7 @@ pub async fn yumeko_get_qmv_series(
             if !adj_bars.is_empty() {
                 let adj_candles: Vec<Candle> = adj_bars
                     .iter()
-                    .map(|b| b.to_core_candle(Interval::D1))
+                    .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
                     .collect();
                 let unadj_candles: Vec<Candle> = store
                     .query_bars(
@@ -358,7 +665,7 @@ pub async fn yumeko_get_qmv_series(
                         p.bars
                             .iter()
                             .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                            .map(|b| b.to_core_candle(Interval::D1))
+                            .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
                             .collect()
                     })
                     .unwrap_or_default();
@@ -377,7 +684,7 @@ pub async fn yumeko_get_qmv_series(
                         p.bars
                             .iter()
                             .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                            .map(|b| b.to_core_candle(Interval::D1))
+                            .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
                             .collect()
                     })
                     .unwrap_or_default();
@@ -388,18 +695,14 @@ pub async fn yumeko_get_qmv_series(
                     (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
                     NATIVE_BB_V41_ALPHA_DEMAND,
                 );
-                let vn_tz = chrono::FixedOffset::east_opt(7 * 3_600);
+                const VN_UTC_PLUS_7_MS: i64 = 7 * 3_600_000;
                 dto.native_bb_v41 = nb
                     .bars
                     .into_iter()
                     .map(|pt| {
                         let ts_ms = pt.timestamp.saturating_mul(1_000);
-                        let date = vn_tz
-                            .and_then(|tz| {
-                                chrono::TimeZone::timestamp_millis_opt(&tz, ts_ms).single()
-                            })
-                            .map(|dt| dt.format("%Y-%m-%d").to_string())
-                            .unwrap_or_else(|| sumi_data::format_ymd_utc(ts_ms));
+                        let date =
+                            sumi_data::format_ymd_utc(ts_ms.saturating_add(VN_UTC_PLUS_7_MS));
                         NativeBbV41ChartPointDto {
                             date,
                             timestamp_ms: ts_ms,
@@ -432,9 +735,6 @@ pub async fn yumeko_get_qmv_series(
                     dto.source_provenance = "sumi_native_bb_v41".to_owned();
                 }
 
-                let cached_breadth = screener_cache.read().ok().and_then(|g| {
-                    crate::commands::scanner::cached_pit_breadth_above_sma50_pct(&g, cutoff_ms)
-                });
                 dto.market_slot_gearbox =
                     Some(sumi_core::indicators::compute_causal_market_slot_gearbox(
                         (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
@@ -479,6 +779,9 @@ pub async fn yumeko_get_qmv_series(
                     );
                 }
             }
+        }
+        if let Ok(mut guard) = hydrated_qmv_series_lru().lock() {
+            guard.insert(lru_key, dto.clone());
         }
         Ok(dto)
     })

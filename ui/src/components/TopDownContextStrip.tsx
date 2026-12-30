@@ -167,7 +167,7 @@ export const TopDownContextStrip: React.FC = () => {
           className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
           style={{
             backgroundColor: yumekoStatus?.available ? 'rgba(8, 153, 129, 0.16)' : 'rgba(251, 192, 45, 0.14)',
-            color: yumekoStatus?.available ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
+            color: yumekoStatus?.available ? 'var(--tv-up-badge-text)' : 'var(--tv-warn-text)',
           }}
           title={
             yumekoStatus?.available

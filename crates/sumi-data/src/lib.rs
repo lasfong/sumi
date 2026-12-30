@@ -87,7 +87,7 @@ pub use pit_bctc_importer::{
 pub use pit_tier_cache::{PitUniverseTierCache, sector_group_for_sector, sqlite_family_mtime_ms};
 pub use pit_valuation::{
     PitLiveValuationSnapshot, SourcedDailyBar, compute_clamped_ttm_minority_leakage_pct,
-    compute_pit_split_adjusted_live_valuation,
+    compute_pit_split_adjusted_live_valuation, compute_pit_split_adjusted_live_valuations_batch,
 };
 pub use prewarm::{
     DEFAULT_PREWARM_INTERVALS, PrewarmConfig, PrewarmReportDto, bars_per_vn_day,
@@ -131,6 +131,23 @@ pub fn ensure_rustls_crypto_provider() {
     INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+/// Returns unused free allocator pages to the OS kernel after temporary bulk batch scans or
+/// 16-year simulations (`[P0-PERF-01]`, 100% Dual-OS `macOS + Windows MSVC` safe, `0` `std::os::unix`).
+#[inline]
+pub fn release_unused_allocator_pages() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: `malloc_zone_pressure_relief(NULL, 0)` is the documented thread-safe macOS
+        // `libSystem` API instructing all `libmalloc` zones to release unused free pages to Mach VM.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
+        }
+    }
 }
 
 #[cfg(test)]

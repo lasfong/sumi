@@ -406,21 +406,24 @@ export const cvdIndicator: IndicatorTemplate<CvdPoint> = {
     })
   },
   draw: ({ ctx, bounding }) => {
+    if (bounding.height <= 26) return false
     const label = '⚠ OHLCV Proxy (CLV Delta)'
     ctx.save()
     ctx.font = '600 9.5px Inter, -apple-system, sans-serif'
     const bw = ctx.measureText(label).width + 10
-    const bx = Math.max(6, bounding.width - bw - 8)
+    const placeBelowWindowBar = bounding.height >= 48
+    const bx = Math.max(6, bounding.width - bw - (placeBelowWindowBar ? 8 : 140))
+    const by = placeBelowWindowBar ? 30 : 5
     ctx.fillStyle = 'rgba(251, 192, 45, 0.16)'
     ctx.strokeStyle = '#FBC02D'
     ctx.lineWidth = 1
     ctx.beginPath()
-    ctx.roundRect(bx, 5, bw, 16, 3)
+    ctx.roundRect(bx, by, bw, 16, 3)
     ctx.fill()
     ctx.stroke()
     ctx.fillStyle = '#FBC02D'
     ctx.textBaseline = 'middle'
-    ctx.fillText(label, bx + 5, 13)
+    ctx.fillText(label, bx + 5, by + 8)
     ctx.restore()
     return false
   },

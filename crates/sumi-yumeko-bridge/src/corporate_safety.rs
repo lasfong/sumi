@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use chrono::{Datelike, Duration, NaiveDate};
 use rusqlite::{Connection, params};
@@ -1479,6 +1481,242 @@ fn table_exists_ro(conn: &Connection, name: &str) -> BridgeResult<bool> {
     Ok(n > 0)
 }
 
+const MAX_DISTINCT_OWNERS_FAST_SEEK: usize = 8;
+const MAX_OWNER_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnerScope {
+    /// Table has `owner_col`, `0` `NULL` rows, and `0` non-null owners (table is empty).
+    EmptyTable,
+    /// Table has `1..=8` distinct non-null `owner_col` values (`0` `NULL` rows) — safe to bind `owner IN (...)`.
+    Bounded(Vec<String>),
+    /// Table lacks `owner_col` (legacy `qmv-shared.sqlite` / minimal test schema) or has `NULL` / `> 8` owners.
+    Unconstrained,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OwnerCacheKey {
+    db_path: String,
+    db_len: u64,
+    db_mtime_ns: u128,
+    wal_len: u64,
+    wal_mtime_ns: u128,
+    table_name: String,
+    owner_col: String,
+}
+
+fn owner_scope_cache() -> &'static Mutex<HashMap<OwnerCacheKey, OwnerScope>> {
+    static CACHE: OnceLock<Mutex<HashMap<OwnerCacheKey, OwnerScope>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
+}
+
+fn build_conn_owner_cache_key(
+    conn: &Connection,
+    table_name: &str,
+    owner_col: &str,
+) -> Option<OwnerCacheKey> {
+    let raw_path = conn.path()?.trim();
+    if raw_path.is_empty() {
+        return None;
+    }
+    let db_meta = std::fs::metadata(raw_path).ok()?;
+    if !db_meta.is_file() {
+        return None;
+    }
+    let db_len = db_meta.len();
+    let db_mtime_ns = db_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let wal_path = format!("{raw_path}-wal");
+    let (wal_len, wal_mtime_ns) = match std::fs::metadata(&wal_path) {
+        Ok(wm) if wm.is_file() => (
+            wm.len(),
+            wm.modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos()),
+        ),
+        _ => (0, 0),
+    };
+    Some(OwnerCacheKey {
+        db_path: raw_path.to_owned(),
+        db_len,
+        db_mtime_ns,
+        wal_len,
+        wal_mtime_ns,
+        table_name: table_name.to_owned(),
+        owner_col: owner_col.to_owned(),
+    })
+}
+
+fn is_safe_sql_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn table_has_col_fast(conn: &Connection, table_name: &str, col_name: &str) -> bool {
+    if !is_safe_sql_ident(table_name) || !is_safe_sql_ident(col_name) {
+        return false;
+    }
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info(\"{table_name}\")")) else {
+        return false;
+    };
+    stmt.query_map([], |r| r.get::<_, String>(1))
+        .ok()
+        .is_some_and(|mut it| it.any(|c| c.ok().as_deref() == Some(col_name)))
+}
+
+fn resolve_distinct_owners_uncached(
+    conn: &Connection,
+    table_name: &str,
+    owner_col: &str,
+) -> OwnerScope {
+    if !table_has_col_fast(conn, table_name, owner_col) {
+        return OwnerScope::Unconstrained;
+    }
+    // Left-edge B-tree NULL check (`0.005 ms`, 1 index leaf entry because NULL sorts before MIN).
+    let null_sql = format!("SELECT 1 FROM \"{table_name}\" WHERE \"{owner_col}\" IS NULL LIMIT 1");
+    let has_null = conn
+        .query_row(&null_sql, [], |r| r.get::<_, i32>(0))
+        .is_ok();
+    if has_null {
+        return OwnerScope::Unconstrained;
+    }
+
+    // O(K log N) B-tree skip-scan (`<= 8` hops, `~0.02 ms`, `0` table scan).
+    let first_sql = format!(
+        "SELECT MIN(\"{owner_col}\") FROM \"{table_name}\" WHERE \"{owner_col}\" IS NOT NULL"
+    );
+    let first_opt: Option<String> = conn.query_row(&first_sql, [], |r| r.get(0)).ok().flatten();
+    let Some(mut cur) = first_opt else {
+        return OwnerScope::EmptyTable;
+    };
+    let next_sql =
+        format!("SELECT MIN(\"{owner_col}\") FROM \"{table_name}\" WHERE \"{owner_col}\" > ?1");
+    let Ok(mut next_stmt) = conn.prepare(&next_sql) else {
+        return OwnerScope::Bounded(vec![cur]);
+    };
+    let mut owners = Vec::with_capacity(2);
+    owners.push(cur.clone());
+    while owners.len() < MAX_DISTINCT_OWNERS_FAST_SEEK {
+        let next_opt: Option<String> = next_stmt
+            .query_row(params![&cur], |r| r.get(0))
+            .ok()
+            .flatten();
+        match next_opt {
+            Some(nxt) => {
+                cur = nxt.clone();
+                owners.push(nxt);
+            }
+            None => return OwnerScope::Bounded(owners),
+        }
+    }
+    // Check if a 9th distinct owner exists; if so, fall back to unconstrained query.
+    let overflow: Option<String> = next_stmt
+        .query_row(params![&cur], |r| r.get(0))
+        .ok()
+        .flatten();
+    if overflow.is_some() {
+        OwnerScope::Unconstrained
+    } else {
+        OwnerScope::Bounded(owners)
+    }
+}
+
+/// Resolves distinct `owner` / `owner_id` values in `O(K log N)` (`~0.02 ms`, `0` table scan)
+/// using B-Tree `SELECT MIN(col) WHERE col > ?` skip-hops, cached by `(db_path, db_len, mtime, wal_len, wal_mtime)`
+/// (`[P0-PERF-02]` / `[P0-PERF-03]` / `[P1-PERF-04]`).
+pub(crate) fn resolve_cached_distinct_owners(
+    conn: &Connection,
+    table_name: &str,
+    owner_col: &str,
+) -> OwnerScope {
+    let key_opt = build_conn_owner_cache_key(conn, table_name, owner_col);
+    if let Some(ref key) = key_opt
+        && let Ok(guard) = owner_scope_cache().lock()
+        && let Some(hit) = guard.get(key)
+    {
+        return hit.clone();
+    }
+    let resolved = resolve_distinct_owners_uncached(conn, table_name, owner_col);
+    if let Some(key) = key_opt
+        && let Ok(mut guard) = owner_scope_cache().lock()
+    {
+        if guard.len() >= MAX_OWNER_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, resolved.clone());
+    }
+    resolved
+}
+
+/// Builds `(leading_where_prefix_with_trailing_and, next_1based_param_idx)` for `col_expr IN (?1..)`
+/// when `owners` is `Some(&[..])`, or `("", 1)` when `owners` is `None`.
+pub(crate) fn build_leading_owner_sql_prefix(
+    col_expr: &str,
+    owners: Option<&[String]>,
+) -> (String, usize) {
+    match owners {
+        Some(list) if !list.is_empty() => {
+            let ph = (1..=list.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (format!("{col_expr} IN ({ph}) AND "), list.len() + 1)
+        }
+        _ => (String::new(), 1),
+    }
+}
+
+type CompactSchemaFieldMap = HashMap<String, Vec<String>>;
+
+fn compact_schema_cache()
+-> &'static Mutex<HashMap<OwnerCacheKey, std::sync::Arc<CompactSchemaFieldMap>>> {
+    static CACHE: OnceLock<Mutex<HashMap<OwnerCacheKey, std::sync::Arc<CompactSchemaFieldMap>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn resolve_cached_compact_schema_fields(
+    conn: &Connection,
+) -> BridgeResult<std::sync::Arc<CompactSchemaFieldMap>> {
+    let key_opt = build_conn_owner_cache_key(conn, "qmv_compact_schemas", "id");
+    if let Some(ref key) = key_opt
+        && let Ok(guard) = compact_schema_cache().lock()
+        && let Some(hit) = guard.get(key)
+    {
+        return Ok(std::sync::Arc::clone(hit));
+    }
+    let mut schemas: CompactSchemaFieldMap = HashMap::new();
+    if table_exists_ro(conn, "qmv_compact_schemas")? {
+        let mut s_stmt = conn.prepare("SELECT id, body FROM qmv_compact_schemas")?;
+        let s_rows =
+            s_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for (id, body) in s_rows.flatten() {
+            if let Ok(val) = serde_json::from_str::<Value>(&body)
+                && let Some(arr) = val.get("fields").and_then(Value::as_array)
+            {
+                let fields: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                    .collect();
+                schemas.insert(id, fields);
+            }
+        }
+    }
+    let arc = std::sync::Arc::new(schemas);
+    if let Some(key) = key_opt
+        && let Ok(mut guard) = compact_schema_cache().lock()
+    {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, std::sync::Arc::clone(&arc));
+    }
+    Ok(arc)
+}
+
 /// Computes the minimum statutory public disclosure date on the Vietnam stock market (`Circular 96/2020/TT-BTC`)
 /// for a given fiscal `period` (`Q1/Q3/Q4 + 45 days`, `Q2 semi-annual review + 60 days`, `Annual audited YYYY+1-03-31` `+90 days`),
 /// preventing future financial statement lookahead even when `content_date` is `NULL` (`BUG-V32-007` & `Yumeko Wave 1` parity).
@@ -1701,127 +1939,137 @@ fn load_symbol_financial_inputs_ro(
     for conn in [shared_conn, primary_conn].into_iter().flatten() {
         // 1. Load from `symbol_valuation_snapshots` (with `roea` fallback when `roe == 0.0` and `+90d` annual PIT)
         if table_exists_ro(conn, "symbol_valuation_snapshots")? {
-            let cols: HashSet<String> = conn
-                .prepare("PRAGMA table_info(symbol_valuation_snapshots)")?
-                .query_map([], |r| r.get::<_, String>(1))?
-                .flatten()
-                .collect();
-            let has_metrics_col = cols.contains("metrics_json");
-            let roe_expr = if cols.contains("roea") {
-                "COALESCE(NULLIF(roe, 0.0), roea)"
-            } else {
-                "roe"
+            let val_owners = match resolve_cached_distinct_owners(
+                conn,
+                "symbol_valuation_snapshots",
+                "owner_id",
+            ) {
+                OwnerScope::EmptyTable => None,
+                OwnerScope::Bounded(v) => Some(Some(v)),
+                OwnerScope::Unconstrained => Some(None),
             };
-            let metrics_expr = if has_metrics_col {
-                "COALESCE(metrics_json, '{}')"
-            } else {
-                "'{}'"
-            };
-            let sql = if as_of_clean.is_some() {
-                format!(
-                    "SELECT period, eps, bvps, {roe_expr}, roa, debt_to_equity, {metrics_expr}, content_date
-                     FROM symbol_valuation_snapshots
-                     WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-                       AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?7)
-                     ORDER BY period DESC LIMIT 120"
-                )
-            } else {
-                format!(
-                    "SELECT period, eps, bvps, {roe_expr}, roa, debt_to_equity, {metrics_expr}, content_date
-                     FROM symbol_valuation_snapshots
-                     WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-                     ORDER BY period DESC LIMIT 60"
-                )
-            };
-            let mut stmt = conn.prepare(&sql)?;
-            let map_fn = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(PeriodFinancialInput, Option<String>)> {
-                let period: String = r.get(0)?;
-                let (fy, fq) = parse_period_yq(&period);
-                let mjson: String = r.get(6)?;
-                let cdate: Option<String> = r.get(7)?;
-                let mut inp = PeriodFinancialInput {
-                    period,
-                    fiscal_year: fy,
-                    fiscal_quarter: fq,
-                    eps: r.get(1)?,
-                    bvps: r.get(2)?,
-                    roe: r.get(3)?,
-                    roa: r.get(4)?,
-                    debt_to_equity: r.get(5)?,
-                    ..PeriodFinancialInput::default()
-                };
-                parse_metrics_json_into_input(&mut inp, &mjson);
-                if (inp.roe.is_none() || inp.roe == Some(0.0))
-                    && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&mjson)
-                    && let Some(roea) = pick_json_num(&obj, &["roea", "ROEA"])
-                    && roea != 0.0
-                {
-                    inp.roe = Some(roea);
-                }
-                Ok((inp, cdate))
-            };
-            let collected: Vec<(PeriodFinancialInput, Option<String>)> =
-                if let Some(cut) = as_of_clean {
-                    stmt.query_map(
-                        params![
-                            &sym_vars[0],
-                            &sym_vars[1],
-                            &sym_vars[2],
-                            &sym_vars[3],
-                            &sym_vars[4],
-                            &sym_vars[5],
-                            cut
-                        ],
-                        map_fn,
-                    )?
+            if let Some(val_owners_opt) = val_owners {
+                let cols: HashSet<String> = conn
+                    .prepare("PRAGMA table_info(symbol_valuation_snapshots)")?
+                    .query_map([], |r| r.get::<_, String>(1))?
                     .flatten()
-                    .collect()
+                    .collect();
+                let has_metrics_col = cols.contains("metrics_json");
+                let roe_expr = if cols.contains("roea") {
+                    "COALESCE(NULLIF(roe, 0.0), roea)"
                 } else {
-                    stmt.query_map(
-                        params![
-                            &sym_vars[0],
-                            &sym_vars[1],
-                            &sym_vars[2],
-                            &sym_vars[3],
-                            &sym_vars[4],
-                            &sym_vars[5]
-                        ],
-                        map_fn,
-                    )?
-                    .flatten()
-                    .collect()
+                    "roe"
                 };
-
-            for (row, cdate_opt) in collected {
-                if let Some(cut_dt) = as_of_date {
-                    if let Some(cd_raw) = cdate_opt
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| s.len() >= 10)
-                        && let Ok(cd) = NaiveDate::parse_from_str(&cd_raw[..10], "%Y-%m-%d")
-                        && cd > cut_dt
+                let metrics_expr = if has_metrics_col {
+                    "COALESCE(metrics_json, '{}')"
+                } else {
+                    "'{}'"
+                };
+                let (owner_pfx, p0) =
+                    build_leading_owner_sql_prefix("owner_id", val_owners_opt.as_deref());
+                let sym_ph = format!(
+                    "?{}, ?{}, ?{}, ?{}, ?{}, ?{}",
+                    p0,
+                    p0 + 1,
+                    p0 + 2,
+                    p0 + 3,
+                    p0 + 4,
+                    p0 + 5
+                );
+                let cut_p = p0 + 6;
+                let sql = if as_of_clean.is_some() {
+                    format!(
+                        "SELECT period, eps, bvps, {roe_expr}, roa, debt_to_equity, {metrics_expr}, content_date
+                         FROM symbol_valuation_snapshots
+                         WHERE {owner_pfx}symbol IN ({sym_ph})
+                           AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?{cut_p})
+                         ORDER BY period DESC LIMIT 120"
+                    )
+                } else {
+                    format!(
+                        "SELECT period, eps, bvps, {roe_expr}, roa, debt_to_equity, {metrics_expr}, content_date
+                         FROM symbol_valuation_snapshots
+                         WHERE {owner_pfx}symbol IN ({sym_ph})
+                         ORDER BY period DESC LIMIT 60"
+                    )
+                };
+                let mut stmt = conn.prepare(&sql)?;
+                let map_fn = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(PeriodFinancialInput, Option<String>)> {
+                    let period: String = r.get(0)?;
+                    let (fy, fq) = parse_period_yq(&period);
+                    let mjson: String = r.get(6)?;
+                    let cdate: Option<String> = r.get(7)?;
+                    let mut inp = PeriodFinancialInput {
+                        period,
+                        fiscal_year: fy,
+                        fiscal_quarter: fq,
+                        eps: r.get(1)?,
+                        bvps: r.get(2)?,
+                        roe: r.get(3)?,
+                        roa: r.get(4)?,
+                        debt_to_equity: r.get(5)?,
+                        ..PeriodFinancialInput::default()
+                    };
+                    parse_metrics_json_into_input(&mut inp, &mjson);
+                    if (inp.roe.is_none() || inp.roe == Some(0.0))
+                        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&mjson)
+                        && let Some(roea) = pick_json_num(&obj, &["roea", "ROEA"])
+                        && roea != 0.0
                     {
-                        continue;
+                        inp.roe = Some(roea);
                     }
-                    match min_statutory_publication_date_for_period(&row.period) {
-                        Some(min_pub) if min_pub > cut_dt => continue,
-                        None if row.fiscal_year > cut_dt.year() || row.fiscal_year == 0 => continue,
-                        _ => {}
+                    Ok((inp, cdate))
+                };
+                let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(16);
+                if let Some(ref ows) = val_owners_opt {
+                    for o in ows {
+                        bind_vals.push(o);
                     }
                 }
-                let key = (
-                    row.fiscal_year,
-                    period_end_sort_slot(row.fiscal_quarter),
-                    row.period.clone(),
-                );
-                by_period
-                    .entry(key)
-                    .and_modify(|e| {
-                        let mut newer = row.clone();
-                        merge_period_input(&mut newer, e.clone());
-                        *e = newer;
-                    })
-                    .or_insert(row);
+                for sv in &sym_vars {
+                    bind_vals.push(sv);
+                }
+                if let Some(ref cut) = as_of_clean {
+                    bind_vals.push(cut);
+                }
+                let collected: Vec<(PeriodFinancialInput, Option<String>)> = stmt
+                    .query_map(bind_vals.as_slice(), map_fn)?
+                    .flatten()
+                    .collect();
+
+                for (row, cdate_opt) in collected {
+                    if let Some(cut_dt) = as_of_date {
+                        if let Some(cd_raw) = cdate_opt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| s.len() >= 10)
+                            && let Ok(cd) = NaiveDate::parse_from_str(&cd_raw[..10], "%Y-%m-%d")
+                            && cd > cut_dt
+                        {
+                            continue;
+                        }
+                        match min_statutory_publication_date_for_period(&row.period) {
+                            Some(min_pub) if min_pub > cut_dt => continue,
+                            None if row.fiscal_year > cut_dt.year() || row.fiscal_year == 0 => {
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let key = (
+                        row.fiscal_year,
+                        period_end_sort_slot(row.fiscal_quarter),
+                        row.period.clone(),
+                    );
+                    by_period
+                        .entry(key)
+                        .and_modify(|e| {
+                            let mut newer = row.clone();
+                            merge_period_input(&mut newer, e.clone());
+                            *e = newer;
+                        })
+                        .or_insert(row);
+                }
             }
         }
 
@@ -2135,172 +2383,276 @@ fn load_symbol_financial_inputs_ro(
         if table_exists_ro(conn, "qmv_compact_rows")?
             && table_exists_ro(conn, "qmv_compact_schemas")?
         {
-            let mut schemas: HashMap<String, Vec<String>> = HashMap::new();
-            if let Ok(mut s_stmt) = conn.prepare("SELECT id, body FROM qmv_compact_schemas")
-                && let Ok(s_rows) =
-                    s_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            {
-                for (id, body) in s_rows.flatten() {
-                    if let Ok(val) = serde_json::from_str::<Value>(&body)
-                        && let Some(arr) = val.get("fields").and_then(Value::as_array)
-                    {
-                        let fields: Vec<String> = arr
-                            .iter()
-                            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                            .collect();
-                        schemas.insert(id, fields);
-                    }
-                }
-            }
-            if !schemas.is_empty() {
-                let sql_tab = if as_of_clean.is_some() {
-                    "SELECT content_date, schema_ref, body
-                     FROM qmv_compact_rows
-                     WHERE family = 'symbol_tab' AND entity IN (?1, ?2, ?3, ?4, ?5, ?6)
-                       AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?7)
-                       AND (body LIKE '%\"KQKD\"%' OR body LIKE '%\"CDKT\"%' OR body LIKE '%\"LCTT\"%' OR body LIKE '%\"CSTC\"%')
-                     ORDER BY COALESCE(content_date, '') DESC, revision DESC"
-                } else {
-                    "SELECT content_date, schema_ref, body
-                     FROM qmv_compact_rows
-                     WHERE family = 'symbol_tab' AND entity IN (?1, ?2, ?3, ?4, ?5, ?6)
-                       AND (body LIKE '%\"KQKD\"%' OR body LIKE '%\"CDKT\"%' OR body LIKE '%\"LCTT\"%' OR body LIKE '%\"CSTC\"%')
-                     ORDER BY COALESCE(content_date, '') DESC, revision DESC"
+            let schemas = resolve_cached_compact_schema_fields(conn)?;
+            let compact_owners =
+                match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner") {
+                    OwnerScope::EmptyTable => None,
+                    OwnerScope::Bounded(v) => Some(Some(v)),
+                    OwnerScope::Unconstrained => Some(None),
                 };
-                if let Ok(mut stmt) = conn.prepare(sql_tab) {
-                    let row_fn = |r: &rusqlite::Row<'_>| {
-                        Ok((
-                            r.get::<_, Option<String>>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    };
-                    let tab_rows: Vec<(Option<String>, String, String)> =
-                        if let Some(cut) = as_of_clean {
-                            stmt.query_map(
-                                params![
-                                    &sym_vars[0],
-                                    &sym_vars[1],
-                                    &sym_vars[2],
-                                    &sym_vars[3],
-                                    &sym_vars[4],
-                                    &sym_vars[5],
-                                    cut
-                                ],
-                                row_fn,
-                            )?
-                            .flatten()
-                            .collect()
-                        } else {
-                            stmt.query_map(
-                                params![
-                                    &sym_vars[0],
-                                    &sym_vars[1],
-                                    &sym_vars[2],
-                                    &sym_vars[3],
-                                    &sym_vars[4],
-                                    &sym_vars[5]
-                                ],
-                                row_fn,
-                            )?
-                            .flatten()
-                            .collect()
-                        };
-                    for (cdate_opt, sref, body_str) in tab_rows {
-                        let Some(fields) = schemas.get(&sref) else {
-                            continue;
-                        };
-                        let Ok(Value::Object(raw_obj)) = serde_json::from_str::<Value>(&body_str)
-                        else {
-                            continue;
-                        };
-                        let missing: BTreeSet<usize> = raw_obj
-                            .get("missing_fields")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_u64().map(|n| n as usize))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let Some(vals) = raw_obj.get("values").and_then(Value::as_array) else {
-                            continue;
-                        };
-                        let mut kv = serde_json::Map::new();
-                        for (idx, fname) in fields.iter().enumerate() {
-                            if !missing.contains(&idx)
-                                && let Some(v) = vals.get(idx)
-                            {
-                                kv.insert(fname.clone(), v.clone());
-                            }
+            if !schemas.is_empty()
+                && let Some(compact_owners_opt) = compact_owners
+            {
+                let mut tab_rows: Vec<(Option<String>, String, String)> = Vec::new();
+                if let Some(ref ows) = compact_owners_opt {
+                    let has_nat_key: bool = conn
+                        .prepare("PRAGMA table_info(qmv_compact_rows)")
+                        .and_then(|mut s| {
+                            let cols: Vec<String> = s
+                                .query_map([], |r| r.get::<_, String>(1))?
+                                .flatten()
+                                .collect();
+                            Ok(cols.iter().any(|c| c == "natural_key"))
+                        })
+                        .unwrap_or(false);
+                    let mut uniq_vars: Vec<&str> = Vec::with_capacity(6);
+                    for sv in &sym_vars {
+                        if !sv.is_empty() && !uniq_vars.contains(&sv.as_str()) {
+                            uniq_vars.push(sv.as_str());
                         }
-                        let tab_id = raw_obj
-                            .get("dimensions")
-                            .and_then(Value::as_object)
-                            .and_then(|d| d.get("type").or_else(|| d.get("tab_id")))
-                            .or_else(|| kv.get("tab_id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_uppercase();
-                        if !matches!(tab_id.as_str(), "KQKD" | "CDKT" | "LCTT" | "CSTC") {
-                            continue;
-                        }
-                        let Some(label) = kv
-                            .get("label")
-                            .or_else(|| kv.get("column_0"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        else {
-                            continue;
-                        };
-                        let Some(period) = kv
-                            .get("reporting_period")
-                            .or_else(|| kv.get("Period"))
-                            .or_else(|| kv.get("column_2"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        else {
-                            continue;
-                        };
-                        let (fy, fq) = parse_period_yq(period);
-                        if fy == 0 {
-                            continue;
-                        }
-                        if let Some(cut_dt) = as_of_date {
-                            if let Some(cd_raw) = cdate_opt
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| s.len() >= 10)
-                                && let Ok(cd) = NaiveDate::parse_from_str(&cd_raw[..10], "%Y-%m-%d")
-                                && cd > cut_dt
-                            {
+                    }
+                    let mut exists_stmt = conn.prepare(
+                        "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE owner = ?1 AND family = 'symbol_tab' AND entity = ?2 LIMIT 1)",
+                    )?;
+                    for own in ows {
+                        for &ev in &uniq_vars {
+                            let present: bool = exists_stmt
+                                .query_row(params![own, ev], |r| r.get(0))
+                                .unwrap_or(false);
+                            if !present {
                                 continue;
                             }
-                            match min_statutory_publication_date_for_period(period) {
-                                Some(min_pub) if min_pub > cut_dt => continue,
-                                None => continue,
-                                _ => {}
+                            if has_nat_key {
+                                let rid_sql = if as_of_clean.is_some() {
+                                    "SELECT MAX(rowid) FROM qmv_compact_rows
+                                     WHERE owner = ?1 AND family = 'symbol_tab' AND entity = ?2
+                                       AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?3)
+                                     GROUP BY natural_key"
+                                } else {
+                                    "SELECT MAX(rowid) FROM qmv_compact_rows
+                                     WHERE owner = ?1 AND family = 'symbol_tab' AND entity = ?2
+                                     GROUP BY natural_key"
+                                };
+                                let mut rids: Vec<i64> = Vec::new();
+                                if let Ok(mut rs) = conn.prepare(rid_sql) {
+                                    if let Some(ref cut) = as_of_clean {
+                                        if let Ok(it) = rs.query_map(params![own, ev, cut], |r| {
+                                            r.get::<_, Option<i64>>(0)
+                                        }) {
+                                            rids.extend(it.flatten().flatten());
+                                        }
+                                    } else if let Ok(it) = rs
+                                        .query_map(params![own, ev], |r| r.get::<_, Option<i64>>(0))
+                                    {
+                                        rids.extend(it.flatten().flatten());
+                                    }
+                                }
+                                rids.sort_unstable();
+                                for chunk in rids.chunks(160) {
+                                    let ph = (1..=chunk.len())
+                                        .map(|i| format!("?{i}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let f_sql = format!(
+                                        "SELECT content_date, schema_ref, body FROM qmv_compact_rows WHERE rowid IN ({ph})"
+                                    );
+                                    let bvals: Vec<&dyn rusqlite::ToSql> =
+                                        chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                                    if let Ok(mut fs) = conn.prepare(&f_sql)
+                                        && let Ok(rows) = fs.query_map(bvals.as_slice(), |r| {
+                                            Ok((
+                                                r.get::<_, Option<String>>(0)?,
+                                                r.get::<_, String>(1)?,
+                                                r.get::<_, String>(2)?,
+                                            ))
+                                        })
+                                    {
+                                        tab_rows.extend(rows.flatten());
+                                    }
+                                }
+                                tab_rows.sort_by(|a, b| {
+                                    b.0.as_deref()
+                                        .unwrap_or("")
+                                        .cmp(a.0.as_deref().unwrap_or(""))
+                                });
+                            } else {
+                                let sql_single = if as_of_clean.is_some() {
+                                    "SELECT content_date, schema_ref, body
+                                     FROM qmv_compact_rows
+                                     WHERE owner = ?1 AND family = 'symbol_tab' AND entity = ?2
+                                       AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?3)
+                                     ORDER BY content_date DESC"
+                                } else {
+                                    "SELECT content_date, schema_ref, body
+                                     FROM qmv_compact_rows
+                                     WHERE owner = ?1 AND family = 'symbol_tab' AND entity = ?2
+                                     ORDER BY content_date DESC"
+                                };
+                                if let Ok(mut stmt) = conn.prepare(sql_single) {
+                                    let row_fn = |r: &rusqlite::Row<'_>| {
+                                        Ok((
+                                            r.get::<_, Option<String>>(0)?,
+                                            r.get::<_, String>(1)?,
+                                            r.get::<_, String>(2)?,
+                                        ))
+                                    };
+                                    if let Some(ref cut) = as_of_clean {
+                                        if let Ok(it) =
+                                            stmt.query_map(params![own, ev, cut], row_fn)
+                                        {
+                                            tab_rows.extend(it.flatten());
+                                        }
+                                    } else if let Ok(it) = stmt.query_map(params![own, ev], row_fn)
+                                    {
+                                        tab_rows.extend(it.flatten());
+                                    }
+                                }
                             }
                         }
-                        let Some(val) =
-                            pick_json_num(&kv, &["reported_value", "column_1", "display_value"])
-                        else {
-                            continue;
-                        };
-                        let key = (fy, period_end_sort_slot(fq), period.to_owned());
-                        let entry = by_period
-                            .entry(key)
-                            .or_insert_with(|| PeriodFinancialInput {
-                                period: period.to_owned(),
-                                fiscal_year: fy,
-                                fiscal_quarter: fq,
-                                ..PeriodFinancialInput::default()
-                            });
-                        apply_vas_compact_stmt_line(entry, &tab_id, label, val);
                     }
+                } else {
+                    let (owner_pfx, p0) =
+                        build_leading_owner_sql_prefix("owner", compact_owners_opt.as_deref());
+                    let sym_ph = format!(
+                        "?{}, ?{}, ?{}, ?{}, ?{}, ?{}",
+                        p0,
+                        p0 + 1,
+                        p0 + 2,
+                        p0 + 3,
+                        p0 + 4,
+                        p0 + 5
+                    );
+                    let cut_p = p0 + 6;
+                    let sql_tab = if as_of_clean.is_some() {
+                        format!(
+                            "SELECT content_date, schema_ref, body
+                             FROM qmv_compact_rows
+                             WHERE {owner_pfx}family = 'symbol_tab' AND entity IN ({sym_ph})
+                               AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?{cut_p})
+                               AND (body LIKE '%\"KQKD\"%' OR body LIKE '%\"CDKT\"%' OR body LIKE '%\"LCTT\"%' OR body LIKE '%\"CSTC\"%')
+                             ORDER BY COALESCE(content_date, '') DESC"
+                        )
+                    } else {
+                        format!(
+                            "SELECT content_date, schema_ref, body
+                             FROM qmv_compact_rows
+                             WHERE {owner_pfx}family = 'symbol_tab' AND entity IN ({sym_ph})
+                               AND (body LIKE '%\"KQKD\"%' OR body LIKE '%\"CDKT\"%' OR body LIKE '%\"LCTT\"%' OR body LIKE '%\"CSTC\"%')
+                             ORDER BY COALESCE(content_date, '') DESC"
+                        )
+                    };
+                    if let Ok(mut stmt) = conn.prepare(&sql_tab) {
+                        let row_fn = |r: &rusqlite::Row<'_>| {
+                            Ok((
+                                r.get::<_, Option<String>>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        };
+                        let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(16);
+                        for sv in &sym_vars {
+                            bind_vals.push(sv);
+                        }
+                        if let Some(ref cut) = as_of_clean {
+                            bind_vals.push(cut);
+                        }
+                        tab_rows.extend(stmt.query_map(bind_vals.as_slice(), row_fn)?.flatten());
+                    }
+                }
+                for (cdate_opt, sref, body_str) in tab_rows {
+                    let Some(fields) = schemas.get(&sref) else {
+                        continue;
+                    };
+                    let Ok(Value::Object(raw_obj)) = serde_json::from_str::<Value>(&body_str)
+                    else {
+                        continue;
+                    };
+                    let missing: BTreeSet<usize> = raw_obj
+                        .get("missing_fields")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_u64().map(|n| n as usize))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let Some(vals) = raw_obj.get("values").and_then(Value::as_array) else {
+                        continue;
+                    };
+                    let mut kv = serde_json::Map::new();
+                    for (idx, fname) in fields.iter().enumerate() {
+                        if !missing.contains(&idx)
+                            && let Some(v) = vals.get(idx)
+                        {
+                            kv.insert(fname.clone(), v.clone());
+                        }
+                    }
+                    let tab_id = raw_obj
+                        .get("dimensions")
+                        .and_then(Value::as_object)
+                        .and_then(|d| d.get("type").or_else(|| d.get("tab_id")))
+                        .or_else(|| kv.get("tab_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_uppercase();
+                    if !matches!(tab_id.as_str(), "KQKD" | "CDKT" | "LCTT" | "CSTC") {
+                        continue;
+                    }
+                    let Some(label) = kv
+                        .get("label")
+                        .or_else(|| kv.get("column_0"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let Some(period) = kv
+                        .get("reporting_period")
+                        .or_else(|| kv.get("Period"))
+                        .or_else(|| kv.get("column_2"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let (fy, fq) = parse_period_yq(period);
+                    if fy == 0 {
+                        continue;
+                    }
+                    if let Some(cut_dt) = as_of_date {
+                        if let Some(cd_raw) = cdate_opt
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| s.len() >= 10)
+                            && let Ok(cd) = NaiveDate::parse_from_str(&cd_raw[..10], "%Y-%m-%d")
+                            && cd > cut_dt
+                        {
+                            continue;
+                        }
+                        match min_statutory_publication_date_for_period(period) {
+                            Some(min_pub) if min_pub > cut_dt => continue,
+                            None => continue,
+                            _ => {}
+                        }
+                    }
+                    let Some(val) =
+                        pick_json_num(&kv, &["reported_value", "column_1", "display_value"])
+                    else {
+                        continue;
+                    };
+                    let key = (fy, period_end_sort_slot(fq), period.to_owned());
+                    let entry = by_period
+                        .entry(key)
+                        .or_insert_with(|| PeriodFinancialInput {
+                            period: period.to_owned(),
+                            fiscal_year: fy,
+                            fiscal_quarter: fq,
+                            ..PeriodFinancialInput::default()
+                        });
+                    apply_vas_compact_stmt_line(entry, &tab_id, label, val);
                 }
             }
         }
@@ -2480,23 +2832,39 @@ fn lookup_symbol_icb_ro(
         let Ok(true) = table_exists_ro(conn, "qmv_compact_schemas") else {
             continue;
         };
-        let Ok(row) = conn.query_row(
+        let owners_opt = match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner") {
+            OwnerScope::EmptyTable => continue,
+            OwnerScope::Bounded(v) => Some(v),
+            OwnerScope::Unconstrained => None,
+        };
+        let (owner_pfx, p0) = build_leading_owner_sql_prefix("r.owner", owners_opt.as_deref());
+        let sql = format!(
             "SELECT r.body, s.body
              FROM qmv_compact_rows r
              JOIN qmv_compact_schemas s ON s.id = r.schema_ref
-             WHERE r.family = 'division_current' AND r.entity IN (?1, ?2, ?3, ?4, ?5, ?6)
+             WHERE {owner_pfx}r.family = 'division_current'
+               AND r.entity IN (?{}, ?{}, ?{}, ?{}, ?{}, ?{})
              ORDER BY COALESCE(r.content_date, '') DESC, r.revision DESC
              LIMIT 1",
-            params![
-                &sym_vars[0],
-                &sym_vars[1],
-                &sym_vars[2],
-                &sym_vars[3],
-                &sym_vars[4],
-                &sym_vars[5]
-            ],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        ) else {
+            p0,
+            p0 + 1,
+            p0 + 2,
+            p0 + 3,
+            p0 + 4,
+            p0 + 5
+        );
+        let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(14);
+        if let Some(ref ows) = owners_opt {
+            for o in ows {
+                bind_vals.push(o);
+            }
+        }
+        for sv in &sym_vars {
+            bind_vals.push(sv);
+        }
+        let Ok(row) = conn.query_row(&sql, bind_vals.as_slice(), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) else {
             continue;
         };
         if let (Ok(Value::Object(b)), Ok(Value::Object(sc))) =
@@ -2580,14 +2948,33 @@ pub fn read_corporate_safety_map_ro(
                 }
             }
         }
-        if table_exists_ro(conn, "qmv_compact_rows")?
-            && let Ok(mut stmt) = conn.prepare(
-                "SELECT DISTINCT UPPER(entity) FROM qmv_compact_rows WHERE family = 'symbol_tab' AND entity IS NOT NULL",
-            )
-        {
-            for sym in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-                if !sym.trim().is_empty() {
-                    symbols.insert(sym);
+        if table_exists_ro(conn, "qmv_compact_rows")? {
+            let owners_opt = match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner")
+            {
+                OwnerScope::EmptyTable => Some(Vec::new()),
+                OwnerScope::Bounded(v) => Some(v),
+                OwnerScope::Unconstrained => None,
+            };
+            if owners_opt.as_ref().is_none_or(|v| !v.is_empty()) {
+                let (owner_pfx, _) = build_leading_owner_sql_prefix("owner", owners_opt.as_deref());
+                let sql = format!(
+                    "SELECT DISTINCT UPPER(entity) FROM qmv_compact_rows WHERE {owner_pfx}family = 'symbol_tab' AND entity IS NOT NULL"
+                );
+                let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                if let Some(ref ows) = owners_opt {
+                    for o in ows {
+                        bind_vals.push(o);
+                    }
+                }
+                if let Ok(mut stmt) = conn.prepare(&sql)
+                    && let Ok(rows) =
+                        stmt.query_map(bind_vals.as_slice(), |r| r.get::<_, String>(0))
+                {
+                    for sym in rows.flatten() {
+                        if !sym.trim().is_empty() {
+                            symbols.insert(sym);
+                        }
+                    }
                 }
             }
         }
@@ -2877,26 +3264,51 @@ pub fn read_corporate_safety_for_symbols_ro(
 pub const MAX_PIT_VALUATION_QUARTERS_HISTORY: usize = 72;
 const MAX_PIT_VALUATION_DAILY_BARS_HISTORY: usize = 6_000;
 
-/// Synthesizes causal Point-in-Time quarterly valuation snapshots (`P/E`, `P/B`, `EPS`, `BVPS`,
-/// `ROE`, `ROA`, `Debt/Equity`) for `sym` directly from `sumi_market.db` (`0` Yumeko DB access,
-/// `0` zero-day TradingView fundamental leak, up to `72` quarters = `18` years of PIT history).
-pub fn build_market_store_quarterly_valuations(
+/// Single-pass `sumi_market.db` hydrator returning `(dn01_valuations, dn01_safety_audit)` for `sym`
+/// at optional Point-in-Time `as_of`, querying `symbol_pit_quarterly_fundamentals` at most **once**
+/// and using `O(log N)` primary-key `get_symbol(sym)` taxonomy lookup (`[P0-PERF-02]`).
+pub fn hydrate_symbol_valuations_and_safety_from_market_store(
     store: &sumi_data::SqliteMarketStore,
     sym: &sumi_data::SymbolKey,
     as_of: Option<&str>,
-) -> BridgeResult<Vec<ValuationQuarterDto>> {
+) -> BridgeResult<(Vec<ValuationQuarterDto>, Option<CorporateSafetyAuditDto>)> {
+    hydrate_symbol_valuations_and_safety_from_market_store_capped(
+        store,
+        sym,
+        as_of,
+        MAX_PIT_VALUATION_QUARTERS_HISTORY,
+    )
+}
+
+/// Variant of [`hydrate_symbol_valuations_and_safety_from_market_store`] capping the returned
+/// valuation history to `max_quarters` (e.g. `8` quarters for `TopDownSymbolContextDto`) while
+/// evaluating Corporate Safety across the full PIT quarterly history (`[P0-PERF-02]`).
+pub fn hydrate_symbol_valuations_and_safety_from_market_store_capped(
+    store: &sumi_data::SqliteMarketStore,
+    sym: &sumi_data::SymbolKey,
+    as_of: Option<&str>,
+    max_quarters: usize,
+) -> BridgeResult<(Vec<ValuationQuarterDto>, Option<CorporateSafetyAuditDto>)> {
     let clean_as_of_ymd = as_of
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.get(..10).unwrap_or(s));
     let resolved_cutoff_opt = clean_as_of_ymd.and_then(vn_as_of_end_of_day_ms);
     let cutoff_ms = resolved_cutoff_opt.unwrap_or(i64::MAX / 4);
+
+    let (icb_code, icb_name) = store
+        .get_symbol(sym)
+        .ok()
+        .flatten()
+        .and_then(|(resolved, _)| {
+            (resolved.icb_code.is_some() || resolved.icb_name.is_some())
+                .then_some((resolved.icb_code, resolved.icb_name))
+        })
+        .unwrap_or_else(|| lookup_market_store_icb(store, &sym.symbol));
+
     let mut full_rows = store
-        .query_full_pit_quarterly_fundamentals_at(&sym.symbol, cutoff_ms)
+        .query_full_pit_quarterly_fundamentals_without_notes_at(&sym.symbol, cutoff_ms)
         .map_err(|e| crate::contract::BridgeError::Contract(e.to_string()))?;
-    // Enforce causal PIT cutoff (`effective_available_date <= as_of_ymd`) strictly BEFORE sorting
-    // and `.take(72)` truncation so historical Bar Replay (`2010–2023`) never leaks future quarters
-    // and never loses pre-2021 history behind later years (`[P0-02]`).
     full_rows.retain(|r| {
         r.base.public_visible_ts_ms <= cutoff_ms
             && clean_as_of_ymd.is_none_or(|ymd| {
@@ -2904,8 +3316,18 @@ pub fn build_market_store_quarterly_valuations(
                     || sumi_data::format_ymd_utc(r.base.public_visible_ts_ms).as_str() <= ymd
             })
     });
-    if full_rows.is_empty() {
-        return Ok(Vec::new());
+
+    let audit = evaluate_full_pit_rows_corporate_safety(
+        &sym.symbol,
+        as_of,
+        &full_rows,
+        icb_code.as_deref(),
+        icb_name.as_deref(),
+    );
+    let safety_opt = audit.data_available.then_some(audit);
+
+    if full_rows.is_empty() || max_quarters == 0 {
+        return Ok((Vec::new(), safety_opt));
     }
     full_rows.sort_by(|a, b| {
         b.base
@@ -2917,11 +3339,20 @@ pub fn build_market_store_quarterly_valuations(
         a.base.fiscal_year == b.base.fiscal_year && a.base.fiscal_quarter == b.base.fiscal_quarter
     });
 
+    let take_n = full_rows
+        .len()
+        .min(max_quarters.min(MAX_PIT_VALUATION_QUARTERS_HISTORY));
+    let daily_bar_cap = if take_n <= 12 {
+        (take_n.saturating_mul(85)).max(800)
+    } else {
+        MAX_PIT_VALUATION_DAILY_BARS_HISTORY
+    };
+
     let splits_bars = store
         .query_sourced_daily_valuation_bars(
             &sumi_data::SeriesKey::new(sym, sumi_data::Interval::D1, sumi_data::Adjustment::Splits),
             resolved_cutoff_opt,
-            MAX_PIT_VALUATION_DAILY_BARS_HISTORY,
+            daily_bar_cap,
         )
         .unwrap_or_default();
     let unadj_bars = store
@@ -2932,35 +3363,38 @@ pub fn build_market_store_quarterly_valuations(
                 sumi_data::Adjustment::Unadjusted,
             ),
             resolved_cutoff_opt,
-            MAX_PIT_VALUATION_DAILY_BARS_HISTORY,
+            daily_bar_cap,
         )
         .unwrap_or_default();
     let base_rows: Vec<sumi_data::EnrichedPitQuarterRow> =
         full_rows.iter().map(|r| r.base.clone()).collect();
 
-    let mut out = Vec::with_capacity(full_rows.len().min(MAX_PIT_VALUATION_QUARTERS_HISTORY));
-    for (idx, full) in full_rows
+    let eval_timestamps: Vec<i64> = full_rows[..take_n]
         .iter()
-        .take(MAX_PIT_VALUATION_QUARTERS_HISTORY)
         .enumerate()
-    {
+        .map(|(idx, full)| {
+            if idx == 0 {
+                splits_bars
+                    .last()
+                    .map(|b| b.timestamp_ms.max(full.base.public_visible_ts_ms))
+                    .unwrap_or(full.base.public_visible_ts_ms)
+                    .min(cutoff_ms)
+            } else {
+                full.base.public_visible_ts_ms
+            }
+        })
+        .collect();
+    let live_vals = sumi_data::compute_pit_split_adjusted_live_valuations_batch(
+        &base_rows,
+        &splits_bars,
+        &unadj_bars,
+        &eval_timestamps,
+    );
+
+    let mut out = Vec::with_capacity(take_n);
+    for (full, live_val) in full_rows[..take_n].iter().zip(live_vals) {
         let r = &full.base;
         let x = &full.extra;
-        let eval_ms = if idx == 0 {
-            splits_bars
-                .last()
-                .map(|b| b.timestamp_ms.max(r.public_visible_ts_ms))
-                .unwrap_or(r.public_visible_ts_ms)
-                .min(cutoff_ms)
-        } else {
-            r.public_visible_ts_ms
-        };
-        let live_val = sumi_data::compute_pit_split_adjusted_live_valuation(
-            &base_rows,
-            &splits_bars,
-            &unadj_bars,
-            eval_ms,
-        );
         let bvps = match (r.equity_vnd, r.charter_capital_vnd) {
             (Some(eq), Some(cap)) if cap > 1_000_000.0 => Some(eq / (cap / 10_000.0)),
             _ => None,
@@ -2999,7 +3433,18 @@ pub fn build_market_store_quarterly_valuations(
             debt_to_equity,
         });
     }
-    Ok(out)
+    Ok((out, safety_opt))
+}
+
+/// Synthesizes causal Point-in-Time quarterly valuation snapshots (`P/E`, `P/B`, `EPS`, `BVPS`,
+/// `ROE`, `ROA`, `Debt/Equity`) for `sym` directly from `sumi_market.db` (`0` Yumeko DB access,
+/// `0` zero-day TradingView fundamental leak, up to `72` quarters = `18` years of PIT history).
+pub fn build_market_store_quarterly_valuations(
+    store: &sumi_data::SqliteMarketStore,
+    sym: &sumi_data::SymbolKey,
+    as_of: Option<&str>,
+) -> BridgeResult<Vec<ValuationQuarterDto>> {
+    Ok(hydrate_symbol_valuations_and_safety_from_market_store(store, sym, as_of)?.0)
 }
 
 /// Parses short-term daily QMV industry flow rank (`1..=3`) from `industry_group_1_label` / `nhóm_1..3`.
@@ -3159,40 +3604,37 @@ pub fn read_division_daily_map_ro(
             continue;
         }
 
-        let mut schemas: HashMap<String, Vec<String>> = HashMap::new();
-        {
-            let mut s_stmt = conn.prepare("SELECT id, body FROM qmv_compact_schemas")?;
-            let s_rows =
-                s_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for (id, body) in s_rows.flatten() {
-                if let Ok(val) = serde_json::from_str::<Value>(&body)
-                    && let Some(arr) = val.get("fields").and_then(Value::as_array)
-                {
-                    let fields: Vec<String> = arr
-                        .iter()
-                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                        .collect();
-                    schemas.insert(id, fields);
-                }
-            }
-        }
+        let schemas = resolve_cached_compact_schema_fields(conn)?;
         if schemas.is_empty() {
             continue;
         }
 
         type RawCompactRow = (Option<String>, Option<String>, String, String);
+        let owners_opt = match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner") {
+            OwnerScope::EmptyTable => continue,
+            OwnerScope::Bounded(v) => Some(v),
+            OwnerScope::Unconstrained => None,
+        };
+        let (owner_pfx, p0) = build_leading_owner_sql_prefix("owner", owners_opt.as_deref());
         let mut raw_batches: Vec<RawCompactRow> = Vec::new();
 
         // 1. Load fallback/base rows where `content_date IS NULL` (restores all 1,799 symbols in `qmv-shared.sqlite`, including `HPG`!)
         {
-            let mut null_stmt = conn.prepare(
+            let null_sql = format!(
                 "SELECT entity, content_date, schema_ref, body
                  FROM qmv_compact_rows
-                 WHERE family = 'division_current'
+                 WHERE {owner_pfx}family = 'division_current'
                    AND (content_date IS NULL OR TRIM(content_date) = '')
-                 ORDER BY revision DESC",
-            )?;
-            let rows = null_stmt.query_map([], |r| {
+                 ORDER BY revision DESC"
+            );
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+            if let Some(ref ows) = owners_opt {
+                for o in ows {
+                    bind_vals.push(o);
+                }
+            }
+            let mut null_stmt = conn.prepare(&null_sql)?;
+            let rows = null_stmt.query_map(bind_vals.as_slice(), |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -3204,17 +3646,25 @@ pub fn read_division_daily_map_ro(
         }
 
         // 2. Load dated snapshot rows (`ORDER BY content_date DESC, revision DESC` with NO `ASC LIMIT 8000` cutoff!)
-        let dated_rows: Vec<RawCompactRow> = if let Some(cut) = as_of_clean {
-            let mut stmt = conn.prepare(
+        let dated_rows: Vec<RawCompactRow> = if let Some(ref cut) = as_of_clean {
+            let dated_sql = format!(
                 "SELECT entity, content_date, schema_ref, body
                  FROM qmv_compact_rows
-                 WHERE family = 'division_current'
+                 WHERE {owner_pfx}family = 'division_current'
                    AND content_date IS NOT NULL
                    AND TRIM(content_date) <> ''
-                   AND substr(TRIM(content_date), 1, 10) <= ?1
-                 ORDER BY content_date DESC, revision DESC",
-            )?;
-            let rows = stmt.query_map(params![cut], |r| {
+                   AND substr(TRIM(content_date), 1, 10) <= ?{p0}
+                 ORDER BY content_date DESC, revision DESC"
+            );
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+            if let Some(ref ows) = owners_opt {
+                for o in ows {
+                    bind_vals.push(o);
+                }
+            }
+            bind_vals.push(cut);
+            let mut stmt = conn.prepare(&dated_sql)?;
+            let rows = stmt.query_map(bind_vals.as_slice(), |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -3224,15 +3674,22 @@ pub fn read_division_daily_map_ro(
             })?;
             rows.flatten().collect()
         } else {
-            let mut stmt = conn.prepare(
+            let dated_sql = format!(
                 "SELECT entity, content_date, schema_ref, body
                  FROM qmv_compact_rows
-                 WHERE family = 'division_current'
+                 WHERE {owner_pfx}family = 'division_current'
                    AND content_date IS NOT NULL
                    AND TRIM(content_date) <> ''
-                 ORDER BY content_date DESC, revision DESC",
-            )?;
-            let rows = stmt.query_map([], |r| {
+                 ORDER BY content_date DESC, revision DESC"
+            );
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+            if let Some(ref ows) = owners_opt {
+                for o in ows {
+                    bind_vals.push(o);
+                }
+            }
+            let mut stmt = conn.prepare(&dated_sql)?;
+            let rows = stmt.query_map(bind_vals.as_slice(), |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
                     r.get::<_, Option<String>>(1)?,

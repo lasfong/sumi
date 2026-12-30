@@ -475,6 +475,157 @@ pub fn compute_pit_split_adjusted_live_valuation(
     })
 }
 
+/// Evaluates [`compute_pit_split_adjusted_live_valuation`] across multiple `eval_timestamps_ms`
+/// sharing a single `O(N)` `Splits × Unadjusted` pairing pass (`O(log N)` binary-search slice per
+/// evaluation timestamp, preserving 100% bit-exact parity with per-timestamp evaluation).
+#[must_use]
+pub fn compute_pit_split_adjusted_live_valuations_batch(
+    pit_quarters: &[EnrichedPitQuarterRow],
+    splits_bars: &[SourcedDailyBar],
+    unadj_bars: &[SourcedDailyBar],
+    eval_timestamps_ms: &[i64],
+) -> Vec<Option<PitLiveValuationSnapshot>> {
+    if eval_timestamps_ms.is_empty() {
+        return Vec::new();
+    }
+    if pit_quarters.is_empty() {
+        return vec![None; eval_timestamps_ms.len()];
+    }
+
+    let mut sorted_quarters: Vec<&EnrichedPitQuarterRow> = pit_quarters.iter().collect();
+    sorted_quarters.sort_by(|a, b| {
+        a.fiscal_year
+            .cmp(&b.fiscal_year)
+            .then_with(|| a.fiscal_quarter.cmp(&b.fiscal_quarter))
+            .then_with(|| a.public_visible_ts_ms.cmp(&b.public_visible_ts_ms))
+    });
+
+    let mut unadj_by_ts: HashMap<i64, &SourcedDailyBar> = HashMap::with_capacity(unadj_bars.len());
+    let mut valid_unadj: Vec<&SourcedDailyBar> = Vec::with_capacity(unadj_bars.len());
+    for ub in unadj_bars {
+        if ub.close.is_finite() && ub.close > 0.0 {
+            unadj_by_ts.insert(ub.timestamp_ms, ub);
+            valid_unadj.push(ub);
+        }
+    }
+    valid_unadj.sort_by_key(|b| b.timestamp_ms);
+
+    let mut valid_splits: Vec<&SourcedDailyBar> = splits_bars
+        .iter()
+        .filter(|sb| sb.close.is_finite() && sb.close > 0.0)
+        .collect();
+    valid_splits.sort_by_key(|b| b.timestamp_ms);
+
+    let mut all_pairs: Vec<PairedDay<'_>> = Vec::with_capacity(valid_splits.len());
+    for sb in &valid_splits {
+        if let Some(ub) = unadj_by_ts.get(&sb.timestamp_ms) {
+            all_pairs.push(PairedDay {
+                timestamp_ms: sb.timestamp_ms,
+                s_close: sb.close,
+                s_vol: sb.volume,
+                s_source: sb.source.as_str(),
+                u_close: ub.close,
+                u_vol: ub.volume,
+            });
+        }
+    }
+
+    let mut dedup_visible: Vec<&EnrichedPitQuarterRow> = Vec::with_capacity(sorted_quarters.len());
+    let mut out = Vec::with_capacity(eval_timestamps_ms.len());
+
+    for &t_ms in eval_timestamps_ms {
+        dedup_visible.clear();
+        for &row in &sorted_quarters {
+            if row.public_visible_ts_ms > t_ms {
+                continue;
+            }
+            if let Some(last) = dedup_visible.last_mut()
+                && last.fiscal_year == row.fiscal_year
+                && last.fiscal_quarter == row.fiscal_quarter
+            {
+                *last = row;
+            } else {
+                dedup_visible.push(row);
+            }
+        }
+        let Some(&q) = dedup_visible.last() else {
+            out.push(None);
+            continue;
+        };
+
+        let u_end = valid_unadj.partition_point(|b| b.timestamp_ms <= t_ms);
+        let latest_unadj = u_end.checked_sub(1).map(|i| valid_unadj[i]);
+        let s_end = valid_splits.partition_point(|b| b.timestamp_ms <= t_ms);
+        let latest_splits = s_end.checked_sub(1).map(|i| valid_splits[i]);
+        let p_end = all_pairs.partition_point(|p| p.timestamp_ms <= t_ms);
+        let pairs = &all_pairs[..p_end];
+
+        let post_split_factor = compute_post_quarter_split_factor(pairs, q.period_end_ms);
+        let raw_close_vnd = match (latest_unadj, latest_splits, pairs.last()) {
+            (Some(ut), Some(st), _) if ut.timestamp_ms >= st.timestamp_ms => ut.close,
+            (_, Some(st), Some(kt)) if kt.s_close > 0.0 => st.close * (kt.u_close / kt.s_close),
+            (Some(ut), None, _) => ut.close,
+            (None, Some(st), _) => st.close,
+            (Some(ut), Some(_), None) => ut.close,
+            _ => {
+                out.push(None);
+                continue;
+            }
+        };
+        if !raw_close_vnd.is_finite() || raw_close_vnd <= 0.0 {
+            out.push(None);
+            continue;
+        }
+
+        let shares_outstanding = q
+            .charter_capital_vnd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|cc| (cc / 10_000.0) * post_split_factor);
+        let market_cap_vnd = shares_outstanding.map(|sh| raw_close_vnd * sh);
+        let market_cap_bn = market_cap_vnd
+            .map(|mc| mc / 1.0e9)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let raw_pb = match (market_cap_vnd, q.equity_vnd) {
+            (Some(mc), Some(eq)) if eq.is_finite() && eq > 1.0e6 => Some(mc / eq),
+            _ => None,
+        };
+        let pb = raw_pb.filter(|v| v.is_finite() && *v > 0.0 && *v <= 100.0);
+        let raw_pe = q
+            .eps_ttm
+            .filter(|eps| eps.is_finite() && *eps > 1.0)
+            .map(|eps| (raw_close_vnd * post_split_factor) / eps);
+        let pe = raw_pe.filter(|v| v.is_finite() && *v > 0.0 && *v <= 500.0);
+        let (minority_leakage_pct, minority_leakage_tier) =
+            compute_clamped_ttm_minority_leakage_pct(&dedup_visible);
+        let equity_non_positive = q.equity_vnd.is_none_or(|eq| !eq.is_finite() || eq <= 0.0);
+        let eps_non_positive = q.eps_ttm.is_none_or(|eps| !eps.is_finite() || eps <= 0.0);
+        let pe_extreme = raw_pe.is_some_and(|v| !v.is_finite() || !(1.8..=120.0).contains(&v));
+        let pb_extreme = raw_pb.is_some_and(|v| !v.is_finite() || v < 0.20);
+        let valuation_anomaly_flag =
+            equity_non_positive || eps_non_positive || pe_extreme || pb_extreme;
+
+        out.push(Some(PitLiveValuationSnapshot {
+            quarter_label: format!("Q{}/{}", q.fiscal_quarter, q.fiscal_year),
+            fiscal_year: q.fiscal_year,
+            fiscal_quarter: q.fiscal_quarter,
+            period_end_ms: q.period_end_ms,
+            public_visible_ts_ms: q.public_visible_ts_ms,
+            raw_close_vnd,
+            post_split_factor,
+            shares_outstanding,
+            market_cap_bn,
+            pe,
+            pb,
+            roe_pct: q.roe_pct.filter(|v| v.is_finite()),
+            minority_leakage_pct,
+            minority_leakage_tier,
+            valuation_anomaly_flag,
+        }));
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

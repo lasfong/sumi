@@ -33,10 +33,11 @@ use crate::contract::{
     normalize_price_to_sumi_vnd, parse_provider_price_unit, sha256_str_hex, strip_exchange_prefix,
 };
 use crate::corporate_safety::{
-    BlackboxCalibrationReportDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto,
-    calibrate_blackbox_proxy_series, canonical_symbol_sql_variants, evaluate_corporate_safety_ro,
-    open_strict_readonly_sqlite, read_corporate_safety_for_symbols_ro,
-    read_corporate_safety_map_ro, read_division_daily_map_ro,
+    BlackboxCalibrationReportDto, CorporateSafetyAuditDto, DivisionSymbolEntryDto, OwnerScope,
+    build_leading_owner_sql_prefix, calibrate_blackbox_proxy_series, canonical_symbol_sql_variants,
+    evaluate_corporate_safety_ro, open_strict_readonly_sqlite,
+    read_corporate_safety_for_symbols_ro, read_corporate_safety_map_ro, read_division_daily_map_ro,
+    resolve_cached_compact_schema_fields, resolve_cached_distinct_owners,
 };
 
 // ============================================================================
@@ -579,6 +580,85 @@ struct DecodedRow {
     values: BTreeMap<String, Value>,
 }
 
+const MIN_POOLABLE_READONLY_DB_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_POOLED_READONLY_CONNS: usize = 6;
+
+type PooledRoEntry = (PathBuf, u64, u64, Connection);
+
+fn readonly_conn_pool() -> &'static Mutex<Vec<PooledRoEntry>> {
+    static POOL: OnceLock<Mutex<Vec<PooledRoEntry>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+struct PooledReadOnlyConn {
+    conn: Option<Connection>,
+    pool_meta: Option<(PathBuf, u64, u64)>,
+}
+
+impl std::ops::Deref for PooledReadOnlyConn {
+    type Target = Connection;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("PooledReadOnlyConn active")
+    }
+}
+
+impl Drop for PooledReadOnlyConn {
+    fn drop(&mut self) {
+        if let (Some(conn), Some((canon, db_len, wal_len))) =
+            (self.conn.take(), self.pool_meta.take())
+            && let Ok(mut guard) = readonly_conn_pool().lock()
+            && guard.len() < MAX_POOLED_READONLY_CONNS
+        {
+            guard.push((canon, db_len, wal_len, conn));
+        }
+    }
+}
+
+fn checkout_pooled_readonly_sqlite(path: &Path) -> BridgeResult<Option<PooledReadOnlyConn>> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let db_len = meta.len();
+    if db_len < MIN_POOLABLE_READONLY_DB_BYTES {
+        let Some(conn) = open_strict_readonly_sqlite(path)? else {
+            return Ok(None);
+        };
+        return Ok(Some(PooledReadOnlyConn {
+            conn: Some(conn),
+            pool_meta: None,
+        }));
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut wal_os = canon.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_len = fs::metadata(Path::new(&wal_os)).map_or(0, |m| m.len());
+    if let Ok(mut guard) = readonly_conn_pool().lock() {
+        if let Some(pos) = guard
+            .iter()
+            .rposition(|(p, dl, wl, _)| *p == canon && *dl == db_len && *wl == wal_len)
+        {
+            let (_, _, _, conn) = guard.swap_remove(pos);
+            return Ok(Some(PooledReadOnlyConn {
+                conn: Some(conn),
+                pool_meta: Some((canon, db_len, wal_len)),
+            }));
+        }
+        guard.retain(|(p, dl, wl, _)| *p != canon || (*dl == db_len && *wl == wal_len));
+    }
+    let Some(conn) = open_strict_readonly_sqlite(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(PooledReadOnlyConn {
+        conn: Some(conn),
+        pool_meta: Some((canon, db_len, wal_len)),
+    }))
+}
+
 /// Strictly Read-Only handle to Yumeko's local SQLite research warehouse.
 #[derive(Debug, Clone)]
 pub struct YumekoReadOnlyBridge {
@@ -669,8 +749,35 @@ impl YumekoReadOnlyBridge {
     }
 
     #[must_use]
+    pub fn qmv_shared_path(&self) -> Option<&Path> {
+        self.qmv_shared_path.as_deref()
+    }
+
+    #[must_use]
     pub fn is_available(&self) -> bool {
         self.sqlite_path.is_file() || self.qmv_shared_path.as_ref().is_some_and(|p| p.is_file())
+    }
+
+    fn checkout_readonly_conn(&self) -> BridgeResult<Option<PooledReadOnlyConn>> {
+        checkout_pooled_readonly_sqlite(&self.sqlite_path)
+    }
+
+    fn checkout_readonly_conn_pair(
+        &self,
+    ) -> BridgeResult<(Option<PooledReadOnlyConn>, Option<PooledReadOnlyConn>)> {
+        let primary = self.checkout_readonly_conn()?;
+        let shared = if primary
+            .as_deref()
+            .is_some_and(conn_has_legacy_qmv_signals_migrated)
+        {
+            None
+        } else {
+            match self.qmv_shared_path.as_deref() {
+                Some(p) => checkout_pooled_readonly_sqlite(p)?,
+                None => None,
+            }
+        };
+        Ok((primary, shared))
     }
 
     /// Opens `yumeko-app.sqlite` in **strict read-only mode** (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
@@ -820,17 +927,29 @@ impl YumekoReadOnlyBridge {
         yumeko_conn: Option<&Connection>,
         as_of: Option<&str>,
     ) -> BridgeResult<Option<UnifiedPortfolioHoldingsSnapshot>> {
+        self.read_unified_portfolio_holdings_filtered_with_conn_as_of(yumeko_conn, as_of, None)
+    }
+
+    fn read_unified_portfolio_holdings_filtered_with_conn_as_of(
+        &self,
+        yumeko_conn: Option<&Connection>,
+        as_of: Option<&str>,
+        filter_symbol_upper: Option<&str>,
+    ) -> BridgeResult<Option<UnifiedPortfolioHoldingsSnapshot>> {
         let as_of_clean = as_of
             .map(str::trim)
             .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
 
         let sumi_snap = self
             .resolve_sumi_agent_memory_ro_path()
-            .and_then(|p| load_pit_holdings_from_sumi_agent_memory_ro(&p, as_of_clean).ok())
+            .and_then(|p| {
+                load_pit_holdings_from_sumi_agent_memory_ro(&p, as_of_clean, filter_symbol_upper)
+                    .ok()
+            })
             .flatten();
 
         let yumeko_snap = yumeko_conn
-            .and_then(|c| load_dm01_all_holdings(c, as_of_clean).ok())
+            .and_then(|c| load_dm01_holdings_filtered(c, as_of_clean, filter_symbol_upper).ok())
             .flatten();
 
         let mut chosen = match (sumi_snap, yumeko_snap) {
@@ -846,6 +965,9 @@ impl YumekoReadOnlyBridge {
         if let (Some((eff_dt, list)), Some(yc)) = (&mut chosen, yumeko_conn) {
             let lookup_as_of = as_of_clean.unwrap_or(eff_dt.as_str());
             for (sym, dto) in list.iter_mut() {
+                if filter_symbol_upper.is_some_and(|want| !sym.eq_ignore_ascii_case(want)) {
+                    continue;
+                }
                 if dto.sleeve_style.is_none() || dto.bctc_game_basket.is_none() {
                     let (sl, bk) = load_symbol_sleeve_and_basket_ro(yc, sym, Some(lookup_as_of));
                     if dto.sleeve_style.is_none() {
@@ -881,9 +1003,12 @@ impl YumekoReadOnlyBridge {
         ticker_or_symbol: &str,
         as_of: Option<&str>,
     ) -> BridgeResult<Option<Dm01HoldingDto>> {
-        let sym = strip_exchange_prefix(ticker_or_symbol);
-        let Some((_, list)) =
-            self.read_unified_portfolio_holdings_with_conn_as_of(yumeko_conn, as_of)?
+        let sym = strip_exchange_prefix(ticker_or_symbol).to_ascii_uppercase();
+        let Some((_, list)) = self.read_unified_portfolio_holdings_filtered_with_conn_as_of(
+            yumeko_conn,
+            as_of,
+            Some(&sym),
+        )?
         else {
             return Ok(None);
         };
@@ -899,7 +1024,7 @@ impl YumekoReadOnlyBridge {
         &self,
         as_of: Option<&str>,
     ) -> BridgeResult<Option<YumekoPracticalBasketsDto>> {
-        let (primary_conn, shared_conn) = self.open_readonly_conn_pair()?;
+        let (primary_conn, shared_conn) = self.checkout_readonly_conn_pair()?;
         if primary_conn.is_none() && shared_conn.is_none() {
             return Ok(None);
         }
@@ -910,7 +1035,7 @@ impl YumekoReadOnlyBridge {
 
         // 1. `💼 Danh mục hiện tại` (`QMV_PORTFOLIO` <= as_of via Unified Read-Only Portfolio Resolver)
         let (portfolio_as_of, portfolio_symbols) = match self
-            .read_unified_portfolio_holdings_with_conn_as_of(primary_conn.as_ref(), as_of_clean)?
+            .read_unified_portfolio_holdings_with_conn_as_of(primary_conn.as_deref(), as_of_clean)?
         {
             Some((eff_dt, items)) => {
                 let mut syms: Vec<String> = items
@@ -928,7 +1053,7 @@ impl YumekoReadOnlyBridge {
         // 2. `⭐ Cơ hội Screener QMV` (`qmv_compact_rows(family='screener')` ∪ `yr_qmv_screener_runs` <= as_of)
         let mut screener_set = BTreeSet::new();
         let mut screener_as_of: Option<String> = None;
-        for conn in [primary_conn.as_ref(), shared_conn.as_ref()]
+        for conn in [primary_conn.as_deref(), shared_conn.as_deref()]
             .into_iter()
             .flatten()
         {
@@ -944,37 +1069,74 @@ impl YumekoReadOnlyBridge {
                 break;
             }
         }
-        if let Some(conn) = primary_conn.as_ref()
+        if let Some(conn) = primary_conn.as_deref()
             && table_exists(conn, "yr_qmv_screener_runs")?
         {
-            let run_dt: Option<String> = if let Some(cut) = as_of_clean {
-                conn.query_row(
-                    "SELECT MAX(as_of) FROM yr_qmv_screener_runs WHERE as_of <= ?1",
-                    params![cut],
-                    |r| r.get(0),
-                )
-                .ok()
-                .flatten()
-            } else {
-                conn.query_row("SELECT MAX(as_of) FROM yr_qmv_screener_runs", [], |r| {
-                    r.get(0)
-                })
-                .ok()
-                .flatten()
-            };
-            if let Some(ref target_dt) = run_dt {
-                if screener_as_of.as_ref().is_none_or(|cur| target_dt > cur) {
-                    screener_as_of = Some(target_dt.clone());
-                }
-                let mut stmt = conn.prepare(
-                    "SELECT rows_json, overlap_symbols_json FROM yr_qmv_screener_runs WHERE as_of = ?1",
-                )?;
-                let rows = stmt.query_map(params![target_dt], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                for (rows_json, overlap_json) in rows.flatten() {
-                    extract_symbols_from_screener_json(&rows_json, &mut screener_set);
-                    extract_symbols_from_screener_json(&overlap_json, &mut screener_set);
+            let run_owners =
+                match resolve_cached_distinct_owners(conn, "yr_qmv_screener_runs", "owner_id") {
+                    OwnerScope::EmptyTable => None,
+                    OwnerScope::Bounded(v) => Some(Some(v)),
+                    OwnerScope::Unconstrained => Some(None),
+                };
+            if let Some(run_owners_opt) = run_owners {
+                let (owner_pfx, p0) =
+                    build_leading_owner_sql_prefix("owner_id", run_owners_opt.as_deref());
+                let run_dt: Option<String> = if let Some(ref cut) = as_of_clean {
+                    let sql = format!(
+                        "SELECT MAX(as_of) FROM yr_qmv_screener_runs WHERE {owner_pfx}as_of <= ?{p0}"
+                    );
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                    if let Some(ref ows) = run_owners_opt {
+                        for o in ows {
+                            bind_vals.push(o);
+                        }
+                    }
+                    bind_vals.push(cut);
+                    conn.query_row(&sql, bind_vals.as_slice(), |r| r.get(0))
+                        .ok()
+                        .flatten()
+                } else if owner_pfx.is_empty() {
+                    conn.query_row("SELECT MAX(as_of) FROM yr_qmv_screener_runs", [], |r| {
+                        r.get(0)
+                    })
+                    .ok()
+                    .flatten()
+                } else {
+                    let where_only = owner_pfx.trim_end_matches("AND ").trim();
+                    let sql =
+                        format!("SELECT MAX(as_of) FROM yr_qmv_screener_runs WHERE {where_only}");
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                    if let Some(ref ows) = run_owners_opt {
+                        for o in ows {
+                            bind_vals.push(o);
+                        }
+                    }
+                    conn.query_row(&sql, bind_vals.as_slice(), |r| r.get(0))
+                        .ok()
+                        .flatten()
+                };
+                if let Some(ref target_dt) = run_dt {
+                    if screener_as_of.as_ref().is_none_or(|cur| target_dt > cur) {
+                        screener_as_of = Some(target_dt.clone());
+                    }
+                    let sql = format!(
+                        "SELECT rows_json, overlap_symbols_json FROM yr_qmv_screener_runs WHERE {owner_pfx}as_of = ?{p0}"
+                    );
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                    if let Some(ref ows) = run_owners_opt {
+                        for o in ows {
+                            bind_vals.push(o);
+                        }
+                    }
+                    bind_vals.push(target_dt);
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(bind_vals.as_slice(), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    for (rows_json, overlap_json) in rows.flatten() {
+                        extract_symbols_from_screener_json(&rows_json, &mut screener_set);
+                        extract_symbols_from_screener_json(&overlap_json, &mut screener_set);
+                    }
                 }
             }
         }
@@ -982,7 +1144,7 @@ impl YumekoReadOnlyBridge {
         // 3. `💡 Cơ hội Ideals QMV` (`qmv_compact_rows(family='trading_ideas')` <= as_of)
         let mut ideals_set = BTreeSet::new();
         let mut ideals_as_of: Option<String> = None;
-        for conn in [primary_conn.as_ref(), shared_conn.as_ref()]
+        for conn in [primary_conn.as_deref(), shared_conn.as_deref()]
             .into_iter()
             .flatten()
         {
@@ -1029,33 +1191,83 @@ impl YumekoReadOnlyBridge {
             if !table_exists(conn, "qmv_compact_rows")? {
                 continue;
             }
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT UPPER(TRIM(entity))
-                 FROM qmv_compact_rows
-                 WHERE family IN (
-                     'technical_metrics',
-                     'active_money',
-                     'foreign_flow',
-                     'symbol_foreign_flow_current'
-                 )
-                   AND entity IS NOT NULL
-                   AND TRIM(entity) <> ''",
-            )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for sym in rows.flatten() {
-                if !sym.is_empty() {
-                    syms.insert(sym);
+            const REAL_FAMILIES: [&str; 4] = [
+                "technical_metrics",
+                "active_money",
+                "foreign_flow",
+                "symbol_foreign_flow_current",
+            ];
+            match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner") {
+                OwnerScope::EmptyTable => continue,
+                OwnerScope::Bounded(owners) => {
+                    // O(S log N) B-Tree skip-scan over `idx_qmv_compact_rows_family_entity (owner, family, entity, content_date)`
+                    // jumping across 300+ dates per symbol in 1 leaf hop (`< 0.2 ms` vs scanning 241 MB).
+                    let mut hop_stmt = conn.prepare(
+                        "SELECT MIN(entity) FROM qmv_compact_rows
+                         WHERE owner = ?1 AND family = ?2 AND entity > ?3",
+                    )?;
+                    for own in &owners {
+                        for fam in REAL_FAMILIES {
+                            let mut cur = String::new();
+                            let mut hops = 0_usize;
+                            while hops < 2_500 {
+                                let next_ent: Option<String> = hop_stmt
+                                    .query_row(params![own, fam, &cur], |r| r.get(0))
+                                    .ok()
+                                    .flatten();
+                                let Some(ent) = next_ent else {
+                                    break;
+                                };
+                                let norm = ent.trim().to_ascii_uppercase();
+                                if !norm.is_empty() {
+                                    syms.insert(norm);
+                                }
+                                cur = ent;
+                                hops += 1;
+                            }
+                        }
+                        let has_mkt_idx: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE owner = ?1 AND family = 'market_index' LIMIT 1)",
+                                params![own],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false);
+                        if has_mkt_idx {
+                            syms.insert("VNINDEX".to_owned());
+                        }
+                    }
                 }
-            }
-            let has_mkt_idx: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE family = 'market_index' LIMIT 1)",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if has_mkt_idx {
-                syms.insert("VNINDEX".to_owned());
+                OwnerScope::Unconstrained => {
+                    let mut stmt = conn.prepare(
+                        "SELECT DISTINCT UPPER(TRIM(entity))
+                         FROM qmv_compact_rows
+                         WHERE family IN (
+                             'technical_metrics',
+                             'active_money',
+                             'foreign_flow',
+                             'symbol_foreign_flow_current'
+                         )
+                           AND entity IS NOT NULL
+                           AND TRIM(entity) <> ''",
+                    )?;
+                    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                    for sym in rows.flatten() {
+                        if !sym.is_empty() {
+                            syms.insert(sym);
+                        }
+                    }
+                    let has_mkt_idx: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE family = 'market_index' LIMIT 1)",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if has_mkt_idx {
+                        syms.insert("VNINDEX".to_owned());
+                    }
+                }
             }
         }
 
@@ -1087,14 +1299,51 @@ impl YumekoReadOnlyBridge {
 
         let mut dates = BTreeSet::new();
         if table_exists(&conn, "qmv_compact_rows")? {
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT content_date FROM qmv_compact_rows
-                 WHERE content_date IS NOT NULL AND length(content_date) = 10
-                 ORDER BY content_date DESC LIMIT 20",
-            )?;
-            let iter = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for d in iter.flatten() {
-                dates.insert(d);
+            let owners_opt =
+                match resolve_cached_distinct_owners(&conn, "qmv_compact_rows", "owner") {
+                    OwnerScope::EmptyTable => Some(Vec::new()),
+                    OwnerScope::Bounded(v) => Some(v),
+                    OwnerScope::Unconstrained => None,
+                };
+            if owners_opt.as_ref().is_none_or(|v| !v.is_empty()) {
+                let (owner_pfx, _) = build_leading_owner_sql_prefix("owner", owners_opt.as_deref());
+                let sql = format!(
+                    "SELECT DISTINCT content_date FROM qmv_compact_rows
+                     WHERE {owner_pfx}family IN (
+                         'technical_metrics',
+                         'market_index',
+                         'market_sentiment_current',
+                         'screener',
+                         'trading_ideas',
+                         'active_money'
+                     )
+                       AND content_date IS NOT NULL AND length(content_date) = 10
+                     ORDER BY content_date DESC LIMIT 20"
+                );
+                let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                if let Some(ref ows) = owners_opt {
+                    for o in ows {
+                        bind_vals.push(o);
+                    }
+                }
+                let mut stmt = conn.prepare(&sql)?;
+                let iter = stmt.query_map(bind_vals.as_slice(), |r| r.get::<_, String>(0))?;
+                for d in iter.flatten() {
+                    dates.insert(d);
+                }
+                if dates.is_empty() {
+                    let fallback_sql = format!(
+                        "SELECT DISTINCT content_date FROM qmv_compact_rows
+                         WHERE {owner_pfx}content_date IS NOT NULL AND length(content_date) = 10
+                         ORDER BY content_date DESC LIMIT 20"
+                    );
+                    let mut fb_stmt = conn.prepare(&fallback_sql)?;
+                    let fb_iter =
+                        fb_stmt.query_map(bind_vals.as_slice(), |r| r.get::<_, String>(0))?;
+                    for d in fb_iter.flatten() {
+                        dates.insert(d);
+                    }
+                }
             }
         }
         if table_exists(&conn, "personal_portfolio_snapshots")? {
@@ -1197,6 +1446,18 @@ impl YumekoReadOnlyBridge {
         ticker_or_symbol: &str,
         as_of: Option<&str>,
     ) -> BridgeResult<TopDownSymbolContextDto> {
+        self.load_topdown_context_with_options(ticker_or_symbol, as_of, false)
+    }
+
+    /// Variant of [`Self::load_topdown_context`] allowing callers that already hydrated authoritative
+    /// 59-column PIT BCTC `dn01_valuations` + `dn01_safety_audit` from `sumi_market.db` to skip redundant
+    /// Yumeko `symbol_tab` / `qmv_symbol_ratios` scans (`[P0-PERF-02]`).
+    pub fn load_topdown_context_with_options(
+        &self,
+        ticker_or_symbol: &str,
+        as_of: Option<&str>,
+        skip_dn01_financial_scan: bool,
+    ) -> BridgeResult<TopDownSymbolContextDto> {
         let sym = strip_exchange_prefix(ticker_or_symbol);
         let as_of_clean = as_of
             .map(str::trim)
@@ -1225,15 +1486,15 @@ impl YumekoReadOnlyBridge {
             return Ok(hit);
         }
 
-        let (primary_conn, shared_conn) = self.open_readonly_conn_pair()?;
+        let (primary_conn, shared_conn) = self.checkout_readonly_conn_pair()?;
         let standalone_holding = self.read_unified_symbol_holding_with_conn_as_of(
-            primary_conn.as_ref(),
+            primary_conn.as_deref(),
             &sym,
             as_of_clean.as_deref(),
         )?;
         let active_weekly_scenario_plan = self
             .read_active_weekly_scenario_plan_with_conn_as_of(
-                primary_conn.as_ref(),
+                primary_conn.as_deref(),
                 as_of_clean.as_deref(),
                 None,
             )
@@ -1278,11 +1539,11 @@ impl YumekoReadOnlyBridge {
             return Ok(clean_slate);
         }
 
-        let primary_schemas = match primary_conn.as_ref() {
+        let primary_schemas = match primary_conn.as_deref() {
             Some(c) => load_all_compact_schemas(c)?,
             None => HashMap::new(),
         };
-        let shared_schemas = match shared_conn.as_ref() {
+        let shared_schemas = match shared_conn.as_deref() {
             Some(c) => load_all_compact_schemas(c)?,
             None => HashMap::new(),
         };
@@ -1290,7 +1551,7 @@ impl YumekoReadOnlyBridge {
         let mut gaps = Vec::new();
 
         // 1. VM01 Macro & Market Context (with Read-Only fallback to `qmv-shared.sqlite` for pre-2026-09-20 dates!)
-        let mut vm01_market = match primary_conn.as_ref() {
+        let mut vm01_market = match primary_conn.as_deref() {
             Some(c) => load_vm01_market_context(c, &primary_schemas, as_of_ref)?,
             None => Vm01MarketContextDto {
                 effective_as_of: None,
@@ -1305,7 +1566,7 @@ impl YumekoReadOnlyBridge {
             },
         };
         if (vm01_market.market_bbm_20.is_none() || vm01_market.effective_as_of.is_none())
-            && let Some(sc) = shared_conn.as_ref()
+            && let Some(sc) = shared_conn.as_deref()
         {
             let shared_vm = load_vm01_market_context(sc, &shared_schemas, as_of_ref)?;
             if vm01_market.effective_as_of.is_none() {
@@ -1335,13 +1596,13 @@ impl YumekoReadOnlyBridge {
         }
 
         // 2. HP01 QMV Stock Blackbox (`qmv_real` across `yumeko-app.sqlite` with `qmv-shared.sqlite` historical fallback)
-        let hp01_blackbox = match primary_conn.as_ref() {
+        let hp01_blackbox = match primary_conn.as_deref() {
             Some(c) => load_hp01_stock_blackbox(c, &primary_schemas, &sym, as_of_ref)?,
             None => None,
         }
         .or_else(|| {
             shared_conn
-                .as_ref()
+                .as_deref()
                 .and_then(|sc| load_hp01_stock_blackbox(sc, &shared_schemas, &sym, as_of_ref).ok())
                 .flatten()
         });
@@ -1355,16 +1616,21 @@ impl YumekoReadOnlyBridge {
         };
 
         // 3. DN01 8-Quarter Valuation (`symbol_valuation_snapshots` + `qmv_symbol_ratios` fallback in `qmv-shared.sqlite`)
-        let mut dn01_valuations = match primary_conn.as_ref() {
-            Some(c) => load_dn01_valuations(c, &sym, as_of_ref)?,
-            None => Vec::new(),
+        let mut dn01_valuations = if skip_dn01_financial_scan {
+            Vec::new()
+        } else {
+            let mut v = match primary_conn.as_deref() {
+                Some(c) => load_dn01_valuations(c, &sym, as_of_ref)?,
+                None => Vec::new(),
+            };
+            if v.is_empty()
+                && let Some(sc) = shared_conn.as_deref()
+            {
+                v = load_dn01_valuations_from_shared(sc, &sym, as_of_ref)?;
+            }
+            v
         };
-        if dn01_valuations.is_empty()
-            && let Some(sc) = shared_conn.as_ref()
-        {
-            dn01_valuations = load_dn01_valuations_from_shared(sc, &sym, as_of_ref)?;
-        }
-        if dn01_valuations.is_empty() {
+        if !skip_dn01_financial_scan && dn01_valuations.is_empty() {
             gaps.push(format!(
                 "dn01_valuation_missing_for_{sym}: Chưa có ảnh chụp định giá CSTC 8 quý trong Yumeko."
             ));
@@ -1372,32 +1638,37 @@ impl YumekoReadOnlyBridge {
 
         // 4. DM01 Personal Portfolio Holding vs Watchlist (Strictly separated F01 via Unified Read-Only Portfolio Resolver!)
         let dm01_real_holding = standalone_holding;
-        let dm01_yumeko_watchlist = match primary_conn.as_ref() {
+        let dm01_yumeko_watchlist = match primary_conn.as_deref() {
             Some(c) => load_dm01_watchlist_entry(c, &sym, as_of_ref)?,
             None => None,
         };
 
         // 5. Episodic Theses (`yr_symbol_theses` / `yr_episodic_decisions`)
-        let episodic_theses = match primary_conn.as_ref() {
+        let episodic_theses = match primary_conn.as_deref() {
             Some(c) => load_episodic_theses(c, &sym, as_of_ref)?,
             None => Vec::new(),
         };
 
         // 6. Check if DNSE OHLCV PIT series is present
-        let dnse_pit_available = match primary_conn.as_ref().or(shared_conn.as_ref()) {
+        let dnse_pit_available = match primary_conn.as_deref().or(shared_conn.as_deref()) {
             Some(c) => has_dnse_price_history(c, &sym)?,
             None => false,
         };
 
         // 7. DN01 Corporate Safety Gate ("Không được chết" + Beneish M-Score)
-        let dn01_safety_audit = evaluate_corporate_safety_ro(
-            primary_conn.as_ref(),
-            shared_conn.as_ref(),
-            &sym,
-            as_of_ref,
-        )
-        .ok()
-        .filter(|a| a.data_available);
+        let dn01_safety_audit = if skip_dn01_financial_scan {
+            None
+        } else {
+            evaluate_corporate_safety_ro(
+                primary_conn.as_deref(),
+                shared_conn.as_deref(),
+                &sym,
+                as_of_ref,
+            )
+            .ok()
+            .filter(|a| a.data_available)
+        };
+        let _ = &mut dn01_valuations;
 
         let effective_as_of = hp01_blackbox
             .as_ref()
@@ -1422,7 +1693,7 @@ impl YumekoReadOnlyBridge {
             active_weekly_scenario_plan,
             gaps,
         };
-        if let Ok(mut guard) = topdown_context_lru().lock() {
+        if !skip_dn01_financial_scan && let Ok(mut guard) = topdown_context_lru().lock() {
             guard.insert(lru_key, built.clone());
         }
         Ok(built)
@@ -1512,7 +1783,7 @@ impl YumekoReadOnlyBridge {
         if target_symbols.is_empty() {
             return Ok(HashMap::new());
         }
-        let (primary_conn, shared_conn) = self.open_readonly_conn_pair()?;
+        let (primary_conn, shared_conn) = self.checkout_readonly_conn_pair()?;
         if primary_conn.is_none() && shared_conn.is_none() {
             return Ok(HashMap::new());
         }
@@ -1542,105 +1813,266 @@ impl YumekoReadOnlyBridge {
             HashMap::with_capacity(wanted_bare.len());
 
         // Read `qmv-shared.sqlite` first, then overlay `yumeko-app.sqlite` so primary wins on duplicate dates.
-        for conn in [shared_conn.as_ref(), primary_conn.as_ref()]
+        for conn in [shared_conn.as_deref(), primary_conn.as_deref()]
             .into_iter()
             .flatten()
         {
             if !table_exists(conn, "qmv_compact_rows")? {
                 continue;
             }
-            let schemas = load_all_compact_schemas(conn)?;
+            let owners_opt = match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner")
+            {
+                OwnerScope::EmptyTable => continue,
+                OwnerScope::Bounded(v) => Some(v),
+                OwnerScope::Unconstrained => None,
+            };
+            let schemas = resolve_cached_compact_schema_fields(conn)?;
             if schemas.is_empty() {
                 continue;
             }
-            let has_rev = table_has_column(conn, "qmv_compact_rows", "revision");
-            let order_rev = if has_rev { ", revision ASC" } else { "" };
 
-            for chunk in variants.chunks(180) {
-                let placeholders = (2..=chunk.len() + 1)
-                    .map(|idx| format!("?{idx}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = if as_of_clean.is_some() {
-                    let cut_idx = chunk.len() + 2;
-                    format!(
-                        "SELECT entity, content_date, schema_ref, body
-                         FROM qmv_compact_rows
-                         WHERE family = ?1
-                           AND entity IN ({placeholders})
-                           AND content_date IS NOT NULL
-                           AND content_date <= ?{cut_idx}
-                         ORDER BY content_date ASC{order_rev}"
-                    )
-                } else {
-                    format!(
-                        "SELECT entity, content_date, schema_ref, body
-                         FROM qmv_compact_rows
-                         WHERE family = ?1
-                           AND entity IN ({placeholders})
-                           AND content_date IS NOT NULL
-                         ORDER BY content_date ASC{order_rev}"
-                    )
-                };
-                let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 2);
-                let fam = "technical_metrics";
-                bind_vals.push(&fam);
-                for v in chunk {
-                    bind_vals.push(v);
-                }
-                if let Some(ref cut) = as_of_clean {
-                    bind_vals.push(cut);
-                }
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(bind_vals.as_slice(), |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?;
-                for (ent_opt, cdate_opt, sref, body_str) in rows.flatten() {
-                    let Some(raw_ent) = ent_opt else {
-                        continue;
-                    };
-                    let sym = strip_exchange_prefix(&raw_ent).trim().to_ascii_uppercase();
-                    if !wanted_bare.contains(&sym) {
-                        continue;
+            #[derive(Default)]
+            struct TechSchemaIdx {
+                tmc: Option<usize>,
+                tma20: Option<usize>,
+                tma50: Option<usize>,
+                dspi: Option<usize>,
+                mpicp_all: Option<usize>,
+                trading_score: Option<usize>,
+                money_in_today: Option<usize>,
+                reversal_up_t_plus: Option<usize>,
+            }
+            let mut tech_idx_map: HashMap<String, TechSchemaIdx> =
+                HashMap::with_capacity(schemas.len());
+            for (sid, fields) in schemas.iter() {
+                let mut ti = TechSchemaIdx::default();
+                for (i, fname) in fields.iter().enumerate() {
+                    match fname.as_str() {
+                        "TMC" => ti.tmc = Some(i),
+                        "TMA20" => ti.tma20 = Some(i),
+                        "TMA50" => ti.tma50 = Some(i),
+                        "DSPI" => ti.dspi = Some(i),
+                        "MPICPALL" => ti.mpicp_all = Some(i),
+                        "TradingScore" => ti.trading_score = Some(i),
+                        "TIENVAO_TODAY" => ti.money_in_today = Some(i),
+                        "TIEN_DAO_CHIEU_TANG_T_PLUS" => ti.reversal_up_t_plus = Some(i),
+                        _ => {}
                     }
-                    let Some(date_str) = cdate_opt.as_deref().and_then(normalize_iso_date) else {
-                        continue;
-                    };
-                    let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
-                        continue;
-                    };
-                    let Some(decoded) = decode_single_compact_row(
-                        &schemas,
-                        Some(raw_ent),
-                        Some(date_str.clone()),
-                        &sref,
-                        &body_str,
-                    ) else {
-                        continue;
-                    };
-                    by_sym_date.entry(sym).or_default().insert(
-                        date_str.clone(),
-                        QmvTechnicalMetricsPointDto {
-                            content_date: date_str,
-                            timestamp_ms: ts_ms,
-                            tmc: val_f64(&decoded.values, "TMC"),
-                            tma20: val_f64(&decoded.values, "TMA20"),
-                            tma50: val_f64(&decoded.values, "TMA50"),
-                            dspi: val_f64(&decoded.values, "DSPI"),
-                            mpicp_all: val_f64(&decoded.values, "MPICPALL"),
-                            trading_score: val_f64(&decoded.values, "TradingScore"),
-                            money_in_today: val_truthy(&decoded.values, "TIENVAO_TODAY"),
-                            reversal_up_t_plus: val_truthy(
-                                &decoded.values,
-                                "TIEN_DAO_CHIEU_TANG_T_PLUS",
-                            ),
-                        },
+                }
+                tech_idx_map.insert(sid.clone(), ti);
+            }
+
+            let parse_arr_f64 =
+                |vals: &[Value], missing: &[bool], idx: Option<usize>| -> Option<f64> {
+                    let i = idx?;
+                    if missing.get(i).copied().unwrap_or(false) {
+                        return None;
+                    }
+                    let v = vals.get(i)?;
+                    if let Some(n) = v.as_f64() {
+                        return n.is_finite().then_some(n);
+                    }
+                    if let Some(s) = v.as_str() {
+                        let clean = s.trim().replace([',', '%'], "");
+                        if let Ok(n) = clean.parse::<f64>()
+                            && n.is_finite()
+                        {
+                            return Some(n);
+                        }
+                    }
+                    None
+                };
+            let parse_arr_bool = |vals: &[Value], missing: &[bool], idx: Option<usize>| -> bool {
+                let Some(i) = idx else {
+                    return false;
+                };
+                if missing.get(i).copied().unwrap_or(false) {
+                    return false;
+                }
+                match vals.get(i) {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+                    Some(Value::String(s)) => {
+                        let t = s.trim();
+                        t.eq_ignore_ascii_case("true") || t == "1" || t.eq_ignore_ascii_case("yes")
+                    }
+                    _ => false,
+                }
+            };
+
+            let mut ingest_raw_row = |raw_ent: String,
+                                      cdate_str: String,
+                                      sref: String,
+                                      body_str: String| {
+                let sym = strip_exchange_prefix(&raw_ent).trim().to_ascii_uppercase();
+                if !wanted_bare.contains(&sym) {
+                    return;
+                }
+                let Some(date_str) = normalize_iso_date(&cdate_str) else {
+                    return;
+                };
+                let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
+                    return;
+                };
+                let Some(ti) = tech_idx_map.get(&sref) else {
+                    return;
+                };
+                let Ok(raw_val) = serde_json::from_str::<Value>(&body_str) else {
+                    return;
+                };
+                let Some(vals) = raw_val.get("values").and_then(Value::as_array) else {
+                    return;
+                };
+                let mut missing = vec![false; vals.len()];
+                if let Some(m_arr) = raw_val.get("missing_fields").and_then(Value::as_array) {
+                    for mv in m_arr {
+                        if let Some(mi) = mv.as_u64().map(|x| x as usize)
+                            && mi < missing.len()
+                        {
+                            missing[mi] = true;
+                        }
+                    }
+                }
+                by_sym_date.entry(sym).or_default().insert(
+                    date_str.clone(),
+                    QmvTechnicalMetricsPointDto {
+                        content_date: date_str,
+                        timestamp_ms: ts_ms,
+                        tmc: parse_arr_f64(vals, &missing, ti.tmc),
+                        tma20: parse_arr_f64(vals, &missing, ti.tma20),
+                        tma50: parse_arr_f64(vals, &missing, ti.tma50),
+                        dspi: parse_arr_f64(vals, &missing, ti.dspi),
+                        mpicp_all: parse_arr_f64(vals, &missing, ti.mpicp_all),
+                        trading_score: parse_arr_f64(vals, &missing, ti.trading_score),
+                        money_in_today: parse_arr_bool(vals, &missing, ti.money_in_today),
+                        reversal_up_t_plus: parse_arr_bool(vals, &missing, ti.reversal_up_t_plus),
+                    },
+                );
+            };
+
+            if let Some(ref ows) = owners_opt {
+                // Covering-index deduplication (`MAX(rowid) ... GROUP BY content_date`) skips all superseded
+                // rolling-window copies without touching table pages (`[P1-PERF-04]`).
+                let mut exists_stmt = conn.prepare(
+                    "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE owner = ?1 AND family = 'technical_metrics' AND entity = ?2 LIMIT 1)",
+                )?;
+                let rid_sql = if as_of_clean.is_some() {
+                    "SELECT MAX(rowid) FROM qmv_compact_rows
+                     WHERE owner = ?1 AND family = 'technical_metrics' AND entity = ?2
+                       AND content_date IS NOT NULL AND content_date <= ?3
+                     GROUP BY content_date"
+                } else {
+                    "SELECT MAX(rowid) FROM qmv_compact_rows
+                     WHERE owner = ?1 AND family = 'technical_metrics' AND entity = ?2
+                       AND content_date IS NOT NULL
+                     GROUP BY content_date"
+                };
+                let mut rid_stmt = conn.prepare(rid_sql)?;
+                let mut winning_rids: Vec<i64> = Vec::with_capacity(wanted_bare.len() * 64);
+                for own in ows {
+                    for v in &variants {
+                        let present: bool = exists_stmt
+                            .query_row(params![own, v], |r| r.get(0))
+                            .unwrap_or(false);
+                        if !present {
+                            continue;
+                        }
+                        if let Some(ref cut) = as_of_clean {
+                            if let Ok(it) = rid_stmt
+                                .query_map(params![own, v, cut], |r| r.get::<_, Option<i64>>(0))
+                            {
+                                winning_rids.extend(it.flatten().flatten());
+                            }
+                        } else if let Ok(it) =
+                            rid_stmt.query_map(params![own, v], |r| r.get::<_, Option<i64>>(0))
+                        {
+                            winning_rids.extend(it.flatten().flatten());
+                        }
+                    }
+                }
+                winning_rids.sort_unstable();
+                winning_rids.dedup();
+                for chunk in winning_rids.chunks(180) {
+                    let ph = (1..=chunk.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let f_sql = format!(
+                        "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows WHERE rowid IN ({ph}) ORDER BY rowid ASC"
                     );
+                    let bvals: Vec<&dyn rusqlite::ToSql> =
+                        chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                    let mut f_stmt = conn.prepare(&f_sql)?;
+                    let rows = f_stmt.query_map(bvals.as_slice(), |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?;
+                    for (ent_opt, cdate_opt, sref, body_str) in rows.flatten() {
+                        if let (Some(raw_ent), Some(cdate_str)) = (ent_opt, cdate_opt) {
+                            ingest_raw_row(raw_ent, cdate_str, sref, body_str);
+                        }
+                    }
+                }
+            } else {
+                let has_rev = table_has_column(conn, "qmv_compact_rows", "revision");
+                let order_rev = if has_rev { ", revision ASC" } else { "" };
+                let (owner_pfx, p_fam) =
+                    build_leading_owner_sql_prefix("owner", owners_opt.as_deref());
+                for chunk in variants.chunks(180) {
+                    let p_ent_start = p_fam + 1;
+                    let placeholders = (p_ent_start..p_ent_start + chunk.len())
+                        .map(|idx| format!("?{idx}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = if as_of_clean.is_some() {
+                        let cut_idx = p_ent_start + chunk.len();
+                        format!(
+                            "SELECT entity, content_date, schema_ref, body
+                             FROM qmv_compact_rows
+                             WHERE {owner_pfx}family = ?{p_fam}
+                               AND entity IN ({placeholders})
+                               AND content_date IS NOT NULL
+                               AND content_date <= ?{cut_idx}
+                             ORDER BY content_date ASC{order_rev}"
+                        )
+                    } else {
+                        format!(
+                            "SELECT entity, content_date, schema_ref, body
+                             FROM qmv_compact_rows
+                             WHERE {owner_pfx}family = ?{p_fam}
+                               AND entity IN ({placeholders})
+                               AND content_date IS NOT NULL
+                             ORDER BY content_date ASC{order_rev}"
+                        )
+                    };
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> =
+                        Vec::with_capacity(chunk.len() + 10);
+                    let fam = "technical_metrics";
+                    bind_vals.push(&fam);
+                    for v in chunk {
+                        bind_vals.push(v);
+                    }
+                    if let Some(ref cut) = as_of_clean {
+                        bind_vals.push(cut);
+                    }
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(bind_vals.as_slice(), |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?;
+                    for (ent_opt, cdate_opt, sref, body_str) in rows.flatten() {
+                        if let (Some(raw_ent), Some(cdate_str)) = (ent_opt, cdate_opt) {
+                            ingest_raw_row(raw_ent, cdate_str, sref, body_str);
+                        }
+                    }
                 }
             }
         }
@@ -1681,7 +2113,7 @@ impl YumekoReadOnlyBridge {
             return Ok(hit);
         }
 
-        let (primary_conn, shared_conn) = self.open_readonly_conn_pair()?;
+        let (primary_conn, shared_conn) = self.checkout_readonly_conn_pair()?;
         if primary_conn.is_none() && shared_conn.is_none() {
             let empty_dto = QmvRealChartSeriesDto {
                 symbol: sym,
@@ -1714,10 +2146,260 @@ impl YumekoReadOnlyBridge {
 
         // Read `qmv-shared.sqlite` FIRST (`2025-12-10 .. 2026-10-09` historical series, including `market_index`
         // `entity IS NULL, ICB_2 = 'VNINDEX'` for VNINDEX and `foreign_flow` family), then overlay `yumeko-app.sqlite`!
-        for conn in [shared_conn.as_ref(), primary_conn.as_ref()]
+        for conn in [shared_conn.as_deref(), primary_conn.as_deref()]
             .into_iter()
             .flatten()
         {
+            // Fast single-pass sorted-rowid loader for indexed `owner`-partitioned `yumeko-app.sqlite`
+            // equities (`sym != "VNINDEX"`): fetches all winning `(technical_metrics, active_money,
+            // foreign_flow, symbol_foreign_flow_current)` rowids in ONE `ORDER BY rowid ASC` B-Tree pass
+            // (`[P0-PERF-03]`, `0` `BTreeMap<String, Value>` allocations).
+            if sym != "VNINDEX"
+                && table_exists(conn, "qmv_compact_rows")?
+                && let OwnerScope::Bounded(owners) =
+                    resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner")
+            {
+                let cached_schemas = resolve_cached_compact_schema_fields(conn)?;
+                if cached_schemas.is_empty() {
+                    continue;
+                }
+                let ent_vars = canonical_symbol_sql_variants(&sym);
+                let mut uniq_vars: Vec<&str> = Vec::with_capacity(6);
+                for ev in &ent_vars {
+                    if !ev.is_empty() && !uniq_vars.contains(&ev.as_str()) {
+                        uniq_vars.push(ev.as_str());
+                    }
+                }
+                let rid_sql = if as_of_ref.is_some() {
+                    "SELECT MAX(rowid) FROM qmv_compact_rows
+                     WHERE owner = ?1 AND family = ?2 AND entity = ?3
+                       AND (content_date IS NULL OR content_date <= ?4)
+                     GROUP BY content_date ORDER BY content_date DESC LIMIT 260"
+                } else {
+                    "SELECT MAX(rowid) FROM qmv_compact_rows
+                     WHERE owner = ?1 AND family = ?2 AND entity = ?3
+                     GROUP BY content_date ORDER BY content_date DESC LIMIT 260"
+                };
+                let mut exists_stmt = conn.prepare(
+                    "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE owner = ?1 AND family = ?2 AND entity = ?3 LIMIT 1)",
+                )?;
+                let mut rid_stmt = conn.prepare(rid_sql)?;
+                let mut all_rids: Vec<i64> = Vec::with_capacity(512);
+                for fam in [
+                    "technical_metrics",
+                    "active_money",
+                    "foreign_flow",
+                    "symbol_foreign_flow_current",
+                ] {
+                    for own in &owners {
+                        for &ev in &uniq_vars {
+                            if !exists_stmt
+                                .query_row(params![own, fam, ev], |r| r.get::<_, bool>(0))
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            if let Some(cut) = as_of_ref {
+                                if let Ok(it) = rid_stmt
+                                    .query_map(params![own, fam, ev, cut], |r| {
+                                        r.get::<_, Option<i64>>(0)
+                                    })
+                                {
+                                    all_rids.extend(it.flatten().flatten());
+                                }
+                            } else if let Ok(it) = rid_stmt
+                                .query_map(params![own, fam, ev], |r| r.get::<_, Option<i64>>(0))
+                            {
+                                all_rids.extend(it.flatten().flatten());
+                            }
+                        }
+                    }
+                }
+                if all_rids.is_empty() {
+                    continue;
+                }
+                all_rids.sort_unstable();
+                all_rids.dedup();
+
+                let field_f64 = |vals: &[Value],
+                                 missing: &[bool],
+                                 fields: &[String],
+                                 want: &str|
+                 -> Option<f64> {
+                    let i = fields.iter().position(|f| f == want)?;
+                    if missing.get(i).copied().unwrap_or(false) {
+                        return None;
+                    }
+                    let v = vals.get(i)?;
+                    if let Some(n) = v.as_f64() {
+                        return n.is_finite().then_some(n);
+                    }
+                    if let Some(s) = v.as_str() {
+                        let clean = s.trim().replace([',', '%'], "");
+                        if let Ok(n) = clean.parse::<f64>()
+                            && n.is_finite()
+                        {
+                            return Some(n);
+                        }
+                    }
+                    None
+                };
+
+                for chunk in all_rids.chunks(180) {
+                    let ph = (1..=chunk.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let f_sql = format!(
+                        "SELECT family, content_date, schema_ref, body FROM qmv_compact_rows WHERE rowid IN ({ph}) ORDER BY rowid ASC"
+                    );
+                    let bvals: Vec<&dyn rusqlite::ToSql> =
+                        chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                    let mut f_stmt = conn.prepare(&f_sql)?;
+                    let rows = f_stmt.query_map(bvals.as_slice(), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?;
+                    for (fam, cdate_opt, sref, body_str) in rows.flatten() {
+                        let Some(fields) = cached_schemas.get(&sref) else {
+                            continue;
+                        };
+                        let Ok(raw_val) = serde_json::from_str::<Value>(&body_str) else {
+                            continue;
+                        };
+                        let date_raw = cdate_opt
+                            .as_deref()
+                            .or_else(|| raw_val.get("content_date").and_then(Value::as_str));
+                        let Some(date_str) = date_raw.and_then(normalize_iso_date) else {
+                            continue;
+                        };
+                        let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
+                            continue;
+                        };
+                        let Some(vals) = raw_val.get("values").and_then(Value::as_array) else {
+                            continue;
+                        };
+                        let mut missing = vec![false; vals.len()];
+                        if let Some(m_arr) = raw_val.get("missing_fields").and_then(Value::as_array)
+                        {
+                            for mv in m_arr {
+                                if let Some(mi) = mv.as_u64().map(|x| x as usize)
+                                    && mi < missing.len()
+                                {
+                                    missing[mi] = true;
+                                }
+                            }
+                        }
+                        match fam.as_str() {
+                            "technical_metrics" => {
+                                let close_kvnd = field_f64(vals, &missing, fields, "Close");
+                                let sl_kvnd = field_f64(vals, &missing, fields, "StopLoss");
+                                let tp1_kvnd = field_f64(vals, &missing, fields, "TargetPrice1");
+                                let tp2_kvnd = field_f64(vals, &missing, fields, "TargetPrice2");
+                                stock_bb_by_date.insert(
+                                    date_str.clone(),
+                                    QmvStockBbPointDto {
+                                        date: date_str,
+                                        timestamp_ms: ts_ms,
+                                        close_vnd: close_kvnd
+                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                                        tmc: field_f64(vals, &missing, fields, "TMC"),
+                                        tma20: field_f64(vals, &missing, fields, "TMA20"),
+                                        tma50: field_f64(vals, &missing, fields, "TMA50"),
+                                        dspi: field_f64(vals, &missing, fields, "DSPI"),
+                                        dspi_ma5: field_f64(vals, &missing, fields, "DSPIMA5"),
+                                        dspi_ma20: field_f64(vals, &missing, fields, "DSPIMA20"),
+                                        mpicp_all: field_f64(vals, &missing, fields, "MPICPALL"),
+                                        mpicp_z: field_f64(vals, &missing, fields, "MPICPZ"),
+                                        dm: field_f64(vals, &missing, fields, "DM"),
+                                        ds: field_f64(vals, &missing, fields, "DS"),
+                                        stop_loss_vnd: sl_kvnd
+                                            .filter(|v| *v > 0.0)
+                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                                        tp1_vnd: tp1_kvnd
+                                            .filter(|v| *v > 0.0)
+                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                                        tp2_vnd: tp2_kvnd
+                                            .filter(|v| *v > 0.0)
+                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                                    },
+                                );
+                            }
+                            "active_money" => {
+                                let price_kvnd = field_f64(vals, &missing, fields, "Price");
+                                active_by_date.insert(
+                                    date_str.clone(),
+                                    QmvActiveMoneyPointDto {
+                                        date: date_str,
+                                        timestamp_ms: ts_ms,
+                                        price_vnd: price_kvnd
+                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                                        shark: field_f64(vals, &missing, fields, "Shark"),
+                                        wolf: field_f64(vals, &missing, fields, "Wolf"),
+                                        sheep: field_f64(vals, &missing, fields, "Sheep"),
+                                        trend_shark: field_f64(
+                                            vals,
+                                            &missing,
+                                            fields,
+                                            "TrendShark",
+                                        ),
+                                        trend_wolf: field_f64(vals, &missing, fields, "TrendWolf"),
+                                        trend_sheep: field_f64(
+                                            vals,
+                                            &missing,
+                                            fields,
+                                            "TrendSheep",
+                                        ),
+                                        volume: field_f64(vals, &missing, fields, "Volumn")
+                                            .or_else(|| {
+                                                field_f64(vals, &missing, fields, "Volume")
+                                            }),
+                                    },
+                                );
+                            }
+                            "foreign_flow" | "symbol_foreign_flow_current" => {
+                                let buy_val = field_f64(vals, &missing, fields, "BuyValue");
+                                let sell_val = field_f64(vals, &missing, fields, "SellValue");
+                                let net_val = match (buy_val, sell_val) {
+                                    (Some(b), Some(s)) => Some(b - s),
+                                    _ => field_f64(vals, &missing, fields, "TotalValue"),
+                                };
+                                let buy_vol = field_f64(vals, &missing, fields, "BuyVolumn")
+                                    .or_else(|| field_f64(vals, &missing, fields, "BuyVolume"));
+                                let sell_vol = field_f64(vals, &missing, fields, "SellVolumn")
+                                    .or_else(|| field_f64(vals, &missing, fields, "SellVolume"));
+                                let net_vol = match (buy_vol, sell_vol) {
+                                    (Some(b), Some(s)) => Some(b - s),
+                                    _ => field_f64(vals, &missing, fields, "TotalVolumn"),
+                                };
+                                let price_kvnd = field_f64(vals, &missing, fields, "Price");
+                                ff_by_date.insert(
+                                    date_str.clone(),
+                                    QmvForeignFlowPointDto {
+                                        date: date_str,
+                                        timestamp_ms: ts_ms,
+                                        price_vnd: price_kvnd
+                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
+                                        buy_value: buy_val,
+                                        sell_value: sell_val,
+                                        net_value: net_val,
+                                        buy_volume: buy_vol,
+                                        sell_volume: sell_vol,
+                                        net_volume: net_vol,
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
+
             let schemas = load_all_compact_schemas(conn)?;
 
             // 1A. For VNINDEX, recover the 205 historical sessions stored under `family = 'market_index'` with `entity IS NULL, ICB_2 = 'VNINDEX'`
@@ -1956,7 +2638,7 @@ impl YumekoReadOnlyBridge {
         &self,
         as_of: Option<&str>,
     ) -> BridgeResult<HashMap<String, ValuationQuarterDto>> {
-        let (primary_conn, shared_conn) = self.open_readonly_conn_pair()?;
+        let (primary_conn, shared_conn) = self.checkout_readonly_conn_pair()?;
         if primary_conn.is_none() && shared_conn.is_none() {
             return Ok(HashMap::new());
         }
@@ -1965,116 +2647,163 @@ impl YumekoReadOnlyBridge {
             .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
 
         let mut candidates: Vec<(String, i32, i32, String, ValuationQuarterDto)> = Vec::new();
-        if let Some(conn) = primary_conn.as_ref()
+        if let Some(conn) = primary_conn.as_deref()
             && table_exists(conn, "symbol_valuation_snapshots")?
         {
-            let has_pit_cols =
-                table_has_column(conn, "symbol_valuation_snapshots", "observed_as_of")
-                    && table_has_column(conn, "symbol_valuation_snapshots", "fiscal_year")
-                    && table_has_column(conn, "symbol_valuation_snapshots", "fiscal_quarter");
-            if has_pit_cols {
-                let sql = if as_of_clean.is_some() {
-                    "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
-                            fiscal_year, fiscal_quarter, observed_as_of
-                     FROM symbol_valuation_snapshots
-                     WHERE observed_as_of IS NOT NULL AND TRIM(observed_as_of) <> '' AND substr(TRIM(observed_as_of), 1, 10) <= ?1
-                     ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
-                } else {
-                    "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
-                            fiscal_year, fiscal_quarter, observed_as_of
-                     FROM symbol_valuation_snapshots
-                     ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
-                };
-                let mut stmt = conn.prepare(sql)?;
-                let map_pit = |r: &rusqlite::Row<'_>| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        ValuationQuarterDto {
-                            period: r.get(1)?,
-                            content_date: r.get(2)?,
-                            source_family: r.get(3)?,
-                            pe: r.get(4)?,
-                            pb: r.get(5)?,
-                            ps: r.get(6)?,
-                            ev_ebitda: r.get(7)?,
-                            eps: r.get(8)?,
-                            bvps: r.get(9)?,
-                            roe: r.get(10)?,
-                            roa: r.get(11)?,
-                            debt_to_equity: r.get(12)?,
-                        },
-                        r.get::<_, Option<i32>>(13)?,
-                        r.get::<_, Option<i32>>(14)?,
-                        r.get::<_, Option<String>>(15)?,
-                    ))
-                };
-                let collected: Vec<_> = if let Some(cut) = as_of_clean {
-                    stmt.query_map(params![cut], map_pit)?.flatten().collect()
-                } else {
-                    stmt.query_map([], map_pit)?.flatten().collect()
-                };
-                for (sym, dto, fy_col, fq_col, obs_col) in collected {
-                    if let Some(cut) = as_of_clean
-                        && !valuation_row_visible_as_of(
-                            &dto.period,
-                            dto.content_date.as_deref(),
-                            fy_col,
-                            fq_col,
-                            obs_col.as_deref(),
-                            cut,
+            let val_owners = match resolve_cached_distinct_owners(
+                conn,
+                "symbol_valuation_snapshots",
+                "owner_id",
+            ) {
+                OwnerScope::EmptyTable => None,
+                OwnerScope::Bounded(v) => Some(Some(v)),
+                OwnerScope::Unconstrained => Some(None),
+            };
+            if let Some(val_owners_opt) = val_owners {
+                let (owner_pfx, p0) =
+                    build_leading_owner_sql_prefix("owner_id", val_owners_opt.as_deref());
+                let has_pit_cols =
+                    table_has_column(conn, "symbol_valuation_snapshots", "observed_as_of")
+                        && table_has_column(conn, "symbol_valuation_snapshots", "fiscal_year")
+                        && table_has_column(conn, "symbol_valuation_snapshots", "fiscal_quarter");
+                if has_pit_cols {
+                    let sql = if as_of_clean.is_some() {
+                        format!(
+                            "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                                    fiscal_year, fiscal_quarter, observed_as_of
+                             FROM symbol_valuation_snapshots
+                             WHERE {owner_pfx}observed_as_of IS NOT NULL AND TRIM(observed_as_of) <> '' AND substr(TRIM(observed_as_of), 1, 10) <= ?{p0}
+                             ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
                         )
-                    {
-                        continue;
-                    }
-                    let (fy, fq) = fy_col
-                        .zip(fq_col)
-                        .or_else(|| parse_fiscal_period_year_quarter(&dto.period))
-                        .unwrap_or((0, 0));
-                    let obs_tie = obs_col
-                        .or_else(|| dto.content_date.clone())
-                        .unwrap_or_default();
-                    candidates.push((sym, fy, period_end_sort_slot(fq), obs_tie, dto));
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
-                     FROM symbol_valuation_snapshots",
-                )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        ValuationQuarterDto {
-                            period: r.get(1)?,
-                            content_date: r.get(2)?,
-                            source_family: r.get(3)?,
-                            pe: r.get(4)?,
-                            pb: r.get(5)?,
-                            ps: r.get(6)?,
-                            ev_ebitda: r.get(7)?,
-                            eps: r.get(8)?,
-                            bvps: r.get(9)?,
-                            roe: r.get(10)?,
-                            roa: r.get(11)?,
-                            debt_to_equity: r.get(12)?,
-                        },
-                    ))
-                })?;
-                for (sym, dto) in rows.flatten() {
-                    if let Some(cut) = as_of_clean
-                        && !valuation_row_visible_as_of(
-                            &dto.period,
-                            dto.content_date.as_deref(),
-                            None,
-                            None,
-                            None,
-                            cut,
+                    } else if owner_pfx.is_empty() {
+                        "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                                fiscal_year, fiscal_quarter, observed_as_of
+                         FROM symbol_valuation_snapshots
+                         ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC".to_owned()
+                    } else {
+                        let where_only = owner_pfx.trim_end_matches("AND ").trim();
+                        format!(
+                            "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                                    fiscal_year, fiscal_quarter, observed_as_of
+                             FROM symbol_valuation_snapshots
+                             WHERE {where_only}
+                             ORDER BY UPPER(symbol) ASC, COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
                         )
-                    {
-                        continue;
+                    };
+                    let mut stmt = conn.prepare(&sql)?;
+                    let map_pit = |r: &rusqlite::Row<'_>| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            ValuationQuarterDto {
+                                period: r.get(1)?,
+                                content_date: r.get(2)?,
+                                source_family: r.get(3)?,
+                                pe: r.get(4)?,
+                                pb: r.get(5)?,
+                                ps: r.get(6)?,
+                                ev_ebitda: r.get(7)?,
+                                eps: r.get(8)?,
+                                bvps: r.get(9)?,
+                                roe: r.get(10)?,
+                                roa: r.get(11)?,
+                                debt_to_equity: r.get(12)?,
+                            },
+                            r.get::<_, Option<i32>>(13)?,
+                            r.get::<_, Option<i32>>(14)?,
+                            r.get::<_, Option<String>>(15)?,
+                        ))
+                    };
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                    if let Some(ref ows) = val_owners_opt {
+                        for o in ows {
+                            bind_vals.push(o);
+                        }
                     }
-                    let (fy, fq) = parse_fiscal_period_year_quarter(&dto.period).unwrap_or((0, 0));
-                    let obs_tie = dto.content_date.clone().unwrap_or_default();
-                    candidates.push((sym, fy, period_end_sort_slot(fq), obs_tie, dto));
+                    if let Some(ref cut) = as_of_clean {
+                        bind_vals.push(cut);
+                    }
+                    let collected: Vec<_> = stmt
+                        .query_map(bind_vals.as_slice(), map_pit)?
+                        .flatten()
+                        .collect();
+                    for (sym, dto, fy_col, fq_col, obs_col) in collected {
+                        if let Some(cut) = as_of_clean
+                            && !valuation_row_visible_as_of(
+                                &dto.period,
+                                dto.content_date.as_deref(),
+                                fy_col,
+                                fq_col,
+                                obs_col.as_deref(),
+                                cut,
+                            )
+                        {
+                            continue;
+                        }
+                        let (fy, fq) = fy_col
+                            .zip(fq_col)
+                            .or_else(|| parse_fiscal_period_year_quarter(&dto.period))
+                            .unwrap_or((0, 0));
+                        let obs_tie = obs_col
+                            .or_else(|| dto.content_date.clone())
+                            .unwrap_or_default();
+                        candidates.push((sym, fy, period_end_sort_slot(fq), obs_tie, dto));
+                    }
+                } else {
+                    let sql = if owner_pfx.is_empty() {
+                        "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
+                         FROM symbol_valuation_snapshots"
+                            .to_owned()
+                    } else {
+                        let where_only = owner_pfx.trim_end_matches("AND ").trim();
+                        format!(
+                            "SELECT UPPER(symbol), period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
+                             FROM symbol_valuation_snapshots WHERE {where_only}"
+                        )
+                    };
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                    if let Some(ref ows) = val_owners_opt {
+                        for o in ows {
+                            bind_vals.push(o);
+                        }
+                    }
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(bind_vals.as_slice(), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            ValuationQuarterDto {
+                                period: r.get(1)?,
+                                content_date: r.get(2)?,
+                                source_family: r.get(3)?,
+                                pe: r.get(4)?,
+                                pb: r.get(5)?,
+                                ps: r.get(6)?,
+                                ev_ebitda: r.get(7)?,
+                                eps: r.get(8)?,
+                                bvps: r.get(9)?,
+                                roe: r.get(10)?,
+                                roa: r.get(11)?,
+                                debt_to_equity: r.get(12)?,
+                            },
+                        ))
+                    })?;
+                    for (sym, dto) in rows.flatten() {
+                        if let Some(cut) = as_of_clean
+                            && !valuation_row_visible_as_of(
+                                &dto.period,
+                                dto.content_date.as_deref(),
+                                None,
+                                None,
+                                None,
+                                cut,
+                            )
+                        {
+                            continue;
+                        }
+                        let (fy, fq) =
+                            parse_fiscal_period_year_quarter(&dto.period).unwrap_or((0, 0));
+                        let obs_tie = dto.content_date.clone().unwrap_or_default();
+                        candidates.push((sym, fy, period_end_sort_slot(fq), obs_tie, dto));
+                    }
                 }
             }
         }
@@ -2090,7 +2819,7 @@ impl YumekoReadOnlyBridge {
             map.entry(sym).or_insert(dto);
         }
 
-        if let Some(sc) = shared_conn.as_ref()
+        if let Some(sc) = shared_conn.as_deref()
             && table_exists(sc, "qmv_symbol_ratios")?
         {
             let mut stmt = sc.prepare("SELECT DISTINCT symbol FROM qmv_symbol_ratios")?;
@@ -2135,13 +2864,25 @@ impl YumekoReadOnlyBridge {
                 if !table_exists(conn, "qmv_compact_rows")? {
                     continue;
                 }
+                let owners_opt =
+                    match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner") {
+                        OwnerScope::EmptyTable => continue,
+                        OwnerScope::Bounded(v) => Some(v),
+                        OwnerScope::Unconstrained => None,
+                    };
+                let (owner_pfx, _) = build_leading_owner_sql_prefix("owner", owners_opt.as_deref());
+                let sql = format!(
+                    "SELECT MAX(content_date) FROM qmv_compact_rows
+                     WHERE {owner_pfx}family IN ('technical_metrics', 'market_index') AND content_date IS NOT NULL"
+                );
+                let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                if let Some(ref ows) = owners_opt {
+                    for o in ows {
+                        bind_vals.push(o);
+                    }
+                }
                 let max_dt: Option<String> = conn
-                    .query_row(
-                        "SELECT MAX(content_date) FROM qmv_compact_rows
-                         WHERE family IN ('technical_metrics', 'market_index') AND content_date IS NOT NULL",
-                        [],
-                        |r| r.get(0),
-                    )
+                    .query_row(&sql, bind_vals.as_slice(), |r| r.get(0))
                     .ok()
                     .flatten();
                 if let Some(dt) = max_dt
@@ -2163,6 +2904,12 @@ impl YumekoReadOnlyBridge {
             if !table_exists(conn, "qmv_compact_rows")? {
                 continue;
             }
+            let owners_opt = match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner")
+            {
+                OwnerScope::EmptyTable => continue,
+                OwnerScope::Bounded(v) => Some(v),
+                OwnerScope::Unconstrained => None,
+            };
             let schemas = load_all_compact_schemas(conn)?;
             if schemas.is_empty() {
                 continue;
@@ -2173,19 +2920,26 @@ impl YumekoReadOnlyBridge {
             } else {
                 ""
             };
+            let (inner_owner_pfx, p0) =
+                build_leading_owner_sql_prefix("owner", owners_opt.as_deref());
+            let (outer_owner_join, inner_owner_sel, inner_owner_grp) = if owners_opt.is_some() {
+                ("r.owner = latest.own AND ", "owner AS own, ", "owner, ")
+            } else {
+                ("", "", "")
+            };
             let sql = if as_of_clean.is_some() {
                 format!(
                     "SELECT r.entity, r.content_date, r.schema_ref, r.body
                      FROM qmv_compact_rows r
                      JOIN (
-                         SELECT entity AS ent, MAX(content_date) AS max_dt
+                         SELECT {inner_owner_sel}entity AS ent, MAX(content_date) AS max_dt
                          FROM qmv_compact_rows
-                         WHERE family = 'technical_metrics'
+                         WHERE {inner_owner_pfx}family = 'technical_metrics'
                            AND entity IS NOT NULL AND TRIM(entity) <> ''
-                           AND content_date IS NOT NULL AND content_date <= ?1
-                         GROUP BY entity
+                           AND content_date IS NOT NULL AND content_date <= ?{p0}
+                         GROUP BY {inner_owner_grp}entity
                      ) latest
-                       ON r.family = 'technical_metrics'
+                       ON {outer_owner_join}r.family = 'technical_metrics'
                       AND r.entity = latest.ent
                       AND r.content_date = latest.max_dt
                      ORDER BY r.content_date DESC{order_rev}"
@@ -2195,32 +2949,36 @@ impl YumekoReadOnlyBridge {
                     "SELECT r.entity, r.content_date, r.schema_ref, r.body
                      FROM qmv_compact_rows r
                      JOIN (
-                         SELECT entity AS ent, MAX(content_date) AS max_dt
+                         SELECT {inner_owner_sel}entity AS ent, MAX(content_date) AS max_dt
                          FROM qmv_compact_rows
-                         WHERE family = 'technical_metrics'
+                         WHERE {inner_owner_pfx}family = 'technical_metrics'
                            AND entity IS NOT NULL AND TRIM(entity) <> ''
                            AND content_date IS NOT NULL
-                         GROUP BY entity
+                         GROUP BY {inner_owner_grp}entity
                      ) latest
-                       ON r.family = 'technical_metrics'
+                       ON {outer_owner_join}r.family = 'technical_metrics'
                       AND r.entity = latest.ent
                       AND r.content_date = latest.max_dt
                      ORDER BY r.content_date DESC{order_rev}"
                 )
             };
 
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+            if let Some(ref ows) = owners_opt {
+                for o in ows {
+                    bind_vals.push(o);
+                }
+            }
+            if let Some(ref cut) = as_of_clean {
+                bind_vals.push(cut);
+            }
             let mut stmt = conn.prepare(&sql)?;
-            let raw_rows: Vec<(String, String, String, String)> = if let Some(cut) = as_of_clean {
-                stmt.query_map(params![cut], |r| {
+            let raw_rows: Vec<(String, String, String, String)> = stmt
+                .query_map(bind_vals.as_slice(), |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?
                 .flatten()
-                .collect()
-            } else {
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                    .flatten()
-                    .collect()
-            };
+                .collect();
 
             for (ent_raw, row_dt, schema_ref, body_str) in raw_rows {
                 let sym = ent_raw.trim().to_ascii_uppercase();
@@ -2265,6 +3023,44 @@ impl YumekoReadOnlyBridge {
         Ok(map)
     }
 
+    /// Covering-index check (`idx_dnse_mcp_observations_lookup (tool_name, symbol, as_of)`) returning
+    /// `true` only when `dnse_mcp_observations` holds a `price_get_history` observation with `as_of`
+    /// strictly newer than `min_exclusive_ymd` (or missing/empty `as_of`), avoiding reading/parsing
+    /// multi-hundred-KB `response_json` blobs when `sumi_market.db` is already up to date (`[P0-PERF-03]`).
+    pub fn has_dnse_ohlcv_newer_than(
+        &self,
+        ticker_or_symbol: &str,
+        min_exclusive_ymd: &str,
+    ) -> bool {
+        let Ok(Some(conn)) = self.checkout_readonly_conn() else {
+            return false;
+        };
+        if !table_exists(&conn, "dnse_mcp_observations").unwrap_or(false) {
+            return false;
+        }
+        let sym = strip_exchange_prefix(ticker_or_symbol);
+        let sym_vars = canonical_symbol_sql_variants(&sym);
+        let Ok(mut max_stmt) = conn.prepare(
+            "SELECT MAX(COALESCE(as_of, '9999-99-99'))
+             FROM dnse_mcp_observations
+             WHERE tool_name = 'price_get_history' AND symbol = ?1",
+        ) else {
+            return true;
+        };
+        for sv in &sym_vars {
+            if sv.is_empty() {
+                continue;
+            }
+            if let Ok(Some(max_dt)) =
+                max_stmt.query_row(params![sv], |r| r.get::<_, Option<String>>(0))
+                && max_dt.trim() > min_exclusive_ymd
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Loads DNSE `price_get_history` OHLCV bars from Yumeko's `dnse_mcp_observations` with
     /// F02 SHA-256 verification, PIT `as_of` clipping, and `kVND -> VND` Scale Guard normalization.
     pub fn load_dnse_ohlcv_series(
@@ -2277,7 +3073,7 @@ impl YumekoReadOnlyBridge {
             .map(str::trim)
             .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
 
-        let Some(conn) = self.open_readonly_conn()? else {
+        let Some(conn) = self.checkout_readonly_conn()? else {
             return Ok(None);
         };
         if !table_exists(&conn, "dnse_mcp_observations")? {
@@ -2285,22 +3081,33 @@ impl YumekoReadOnlyBridge {
         }
 
         let sym_vars = canonical_symbol_sql_variants(&sym);
-        let mut stmt = conn.prepare(
+        let mut present_syms: Vec<&str> = Vec::with_capacity(2);
+        if let Ok(mut ex_stmt) = conn.prepare(
+            "SELECT EXISTS(SELECT 1 FROM dnse_mcp_observations WHERE tool_name = 'price_get_history' AND symbol = ?1 LIMIT 1)",
+        ) {
+            for sv in &sym_vars {
+                if !sv.is_empty()
+                    && !present_syms.contains(&sv.as_str())
+                    && ex_stmt
+                        .query_row(params![sv], |r| r.get::<_, bool>(0))
+                        .unwrap_or(false)
+                {
+                    present_syms.push(sv.as_str());
+                }
+            }
+        }
+        if present_syms.is_empty() {
+            return Ok(None);
+        }
+        let mut collected_obs: Vec<(String, Option<String>, String, String, String)> = Vec::new();
+        let mut single_stmt = conn.prepare(
             "SELECT observation_id, as_of, response_json, raw_sha256, stored_at
              FROM dnse_mcp_observations
-             WHERE tool_name = 'price_get_history' AND symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
+             WHERE tool_name = 'price_get_history' AND symbol = ?1
              ORDER BY stored_at DESC LIMIT 5",
         )?;
-        let rows = stmt.query_map(
-            params![
-                &sym_vars[0],
-                &sym_vars[1],
-                &sym_vars[2],
-                &sym_vars[3],
-                &sym_vars[4],
-                &sym_vars[5]
-            ],
-            |r| {
+        for ps in present_syms {
+            let rows = single_stmt.query_map(params![ps], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
@@ -2308,18 +3115,22 @@ impl YumekoReadOnlyBridge {
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                 ))
-            },
-        )?;
+            })?;
+            for item in rows {
+                collected_obs.push(item?);
+            }
+        }
+        collected_obs.sort_by(|a, b| b.4.cmp(&a.4));
+        collected_obs.truncate(5);
 
-        for row_res in rows {
-            let (_obs_id, obs_as_of, resp_json, expected_sha, stored_at) = row_res?;
+        for (_obs_id, obs_as_of, resp_json, expected_sha, stored_at) in collected_obs {
+            let raw_sha = sha256_str_hex(&resp_json);
+            let raw_ok = expected_sha.eq_ignore_ascii_case(&raw_sha);
             let Ok(parsed) = serde_json::from_str::<Value>(&resp_json) else {
                 continue;
             };
-            let canonical_sha = canonical_sha256_value(&parsed);
-            let raw_sha = sha256_str_hex(&resp_json);
-            let sha_ok = expected_sha.eq_ignore_ascii_case(&canonical_sha)
-                || expected_sha.eq_ignore_ascii_case(&raw_sha);
+            let sha_ok =
+                raw_ok || expected_sha.eq_ignore_ascii_case(&canonical_sha256_value(&parsed));
             if !sha_ok {
                 continue;
             }
@@ -2527,7 +3338,48 @@ impl YumekoReadOnlyBridge {
 // Private SQLite Read-Only Helpers
 // ============================================================================
 
+type DbMetaStamp = SqliteFileWalStamp;
+
+#[derive(Default)]
+struct CachedDbSchemaCatalog {
+    tables: Option<HashSet<String>>,
+    columns_by_table: HashMap<String, HashSet<String>>,
+}
+
+fn db_schema_catalog_cache() -> &'static Mutex<HashMap<DbMetaStamp, CachedDbSchemaCatalog>> {
+    static CACHE: OnceLock<Mutex<HashMap<DbMetaStamp, CachedDbSchemaCatalog>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn conn_meta_stamp(conn: &Connection) -> Option<DbMetaStamp> {
+    let raw_path = conn.path()?;
+    if raw_path.is_empty() || raw_path.starts_with(':') {
+        return None;
+    }
+    compute_sqlite_file_wal_stamp(Path::new(raw_path))
+}
+
 fn table_exists(conn: &Connection, table_name: &str) -> BridgeResult<bool> {
+    if let Some(stamp) = conn_meta_stamp(conn) {
+        if let Ok(guard) = db_schema_catalog_cache().lock()
+            && let Some(tables) = guard.get(&stamp).and_then(|cat| cat.tables.as_ref())
+        {
+            return Ok(tables.contains(table_name));
+        }
+        let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+        let names: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .flatten()
+            .collect();
+        let hit = names.contains(table_name);
+        if let Ok(mut guard) = db_schema_catalog_cache().lock() {
+            if !guard.contains_key(&stamp) && guard.len() >= 24 {
+                guard.clear();
+            }
+            guard.entry(stamp).or_default().tables = Some(names);
+        }
+        return Ok(hit);
+    }
     let exists: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         params![table_name],
@@ -2548,28 +3400,94 @@ fn count_distinct_qmv_entities(conn: &Connection, family: &str) -> BridgeResult<
     if !table_exists(conn, "qmv_compact_rows")? {
         return Ok(0);
     }
-    let cnt: i64 = conn.query_row(
+    let owners_opt = match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner") {
+        OwnerScope::EmptyTable => return Ok(0),
+        OwnerScope::Bounded(v) => Some(v),
+        OwnerScope::Unconstrained => None,
+    };
+    let (owner_pfx, p0) = build_leading_owner_sql_prefix("owner", owners_opt.as_deref());
+    let sql = format!(
         "SELECT COUNT(DISTINCT UPPER(entity)) FROM qmv_compact_rows
-         WHERE family = ?1 AND entity IS NOT NULL AND TRIM(entity) <> ''",
-        params![family],
-        |r| r.get(0),
-    )?;
+         WHERE {owner_pfx}family = ?{p0} AND entity IS NOT NULL AND TRIM(entity) <> ''"
+    );
+    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    if let Some(ref ows) = owners_opt {
+        for o in ows {
+            bind_vals.push(o);
+        }
+    }
+    bind_vals.push(&family);
+    let cnt: i64 = conn.query_row(&sql, bind_vals.as_slice(), |r| r.get(0))?;
     Ok(cnt.max(0) as usize)
 }
 
 fn load_all_compact_schemas(conn: &Connection) -> BridgeResult<HashMap<String, CompactSchemaWire>> {
-    let mut map = HashMap::new();
-    if !table_exists(conn, "qmv_compact_schemas")? {
-        return Ok(map);
-    }
-    let mut stmt = conn.prepare("SELECT id, body FROM qmv_compact_schemas")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    for row in rows.flatten() {
-        if let Ok(parsed) = serde_json::from_str::<CompactSchemaWire>(&row.1) {
-            map.insert(row.0, parsed);
-        }
+    let cached = resolve_cached_compact_schema_fields(conn)?;
+    let mut map = HashMap::with_capacity(cached.len());
+    for (id, fields) in cached.iter() {
+        map.insert(
+            id.clone(),
+            CompactSchemaWire {
+                fields: fields.clone(),
+            },
+        );
     }
     Ok(map)
+}
+
+type RawCompactRowTuple = (Option<String>, Option<String>, String, String);
+
+fn fetch_compact_rows_by_ordered_rowids(
+    conn: &Connection,
+    ordered_rowids: &[i64],
+) -> BridgeResult<Vec<RawCompactRowTuple>> {
+    if ordered_rowids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ordered_rowids.len() == 1 {
+        let mut stmt = conn.prepare(
+            "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows WHERE rowid = ?1",
+        )?;
+        let out = stmt
+            .query_map(params![ordered_rowids[0]], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .flatten()
+            .collect();
+        return Ok(out);
+    }
+    let mut sorted_rids: Vec<i64> = ordered_rowids.to_vec();
+    sorted_rids.sort_unstable();
+    sorted_rids.dedup();
+    let mut by_rid: HashMap<i64, RawCompactRowTuple> = HashMap::with_capacity(sorted_rids.len());
+    for chunk in sorted_rids.chunks(160) {
+        let ph = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT rowid, entity, content_date, schema_ref, body FROM qmv_compact_rows WHERE rowid IN ({ph}) ORDER BY rowid ASC"
+        );
+        let bvals: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(bvals.as_slice(), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+            ))
+        })?;
+        for (rid, tup) in rows.flatten() {
+            by_rid.insert(rid, tup);
+        }
+    }
+    let mut out = Vec::with_capacity(ordered_rowids.len());
+    for rid in ordered_rowids {
+        if let Some(tup) = by_rid.remove(rid) {
+            out.push(tup);
+        }
+    }
+    Ok(out)
 }
 
 fn query_decoded_qmv_rows(
@@ -2583,94 +3501,301 @@ fn query_decoded_qmv_rows(
     if !table_exists(conn, "qmv_compact_rows")? {
         return Ok(Vec::new());
     }
-    let lim = limit.clamp(1, 2_000) as i64;
-    let raw_rows: Vec<(Option<String>, Option<String>, String, String)> = match (entity, as_of) {
-        (Some(ent), Some(cut)) => {
-            let ent_vars = canonical_symbol_sql_variants(ent);
-            let mut stmt = conn.prepare(
-                "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows
-                 WHERE family = ?1 AND entity IN (?2, ?3, ?4, ?5, ?6, ?7)
-                   AND (content_date IS NULL OR content_date <= ?8)
-                 ORDER BY content_date DESC, revision DESC LIMIT ?9",
-            )?;
-            let mut out = Vec::new();
-            let iter = stmt.query_map(
-                params![
-                    family,
-                    &ent_vars[0],
-                    &ent_vars[1],
-                    &ent_vars[2],
-                    &ent_vars[3],
-                    &ent_vars[4],
-                    &ent_vars[5],
-                    cut,
-                    lim
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-            for item in iter.flatten() {
-                out.push(item);
-            }
-            out
-        }
-        (Some(ent), None) => {
-            let ent_vars = canonical_symbol_sql_variants(ent);
-            let mut stmt = conn.prepare(
-                "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows
-                 WHERE family = ?1 AND entity IN (?2, ?3, ?4, ?5, ?6, ?7)
-                 ORDER BY content_date DESC, revision DESC LIMIT ?8",
-            )?;
-            let mut out = Vec::new();
-            let iter = stmt.query_map(
-                params![
-                    family,
-                    &ent_vars[0],
-                    &ent_vars[1],
-                    &ent_vars[2],
-                    &ent_vars[3],
-                    &ent_vars[4],
-                    &ent_vars[5],
-                    lim
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-            for item in iter.flatten() {
-                out.push(item);
-            }
-            out
-        }
-        (None, Some(cut)) => {
-            let mut stmt = conn.prepare(
-                "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows
-                 WHERE family = ?1
-                   AND (content_date IS NULL OR content_date <= ?2)
-                 ORDER BY content_date DESC, revision DESC LIMIT ?3",
-            )?;
-            let mut out = Vec::new();
-            let iter = stmt.query_map(params![family, cut, lim], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
-            for item in iter.flatten() {
-                out.push(item);
-            }
-            out
-        }
-        (None, None) => {
-            let mut stmt = conn.prepare(
-                "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows
-                 WHERE family = ?1
-                 ORDER BY content_date DESC, revision DESC LIMIT ?2",
-            )?;
-            let mut out = Vec::new();
-            let iter = stmt.query_map(params![family, lim], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
-            for item in iter.flatten() {
-                out.push(item);
-            }
-            out
-        }
+    let owners_opt = match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner") {
+        OwnerScope::EmptyTable => return Ok(Vec::new()),
+        OwnerScope::Bounded(v) => Some(v),
+        OwnerScope::Unconstrained => None,
     };
+    let lim_usize = limit.clamp(1, 2_000);
+    let lim = lim_usize as i64;
+
+    // Fast path for indexed `owner`-partitioned `yumeko-app.sqlite` (`[P0-PERF-02]` / `[P0-PERF-03]`):
+    // Resolves `(content_date, MAX(rowid))` strictly inside `idx_qmv_compact_rows_family_entity (owner, family, entity, content_date)`
+    // (`USING COVERING INDEX`, `0` TEMP B-TREE, `0` heap reads for superseded rolling-window copies).
+    let fast_raw_rows: Option<Vec<RawCompactRowTuple>> = if let Some(ref ows) = owners_opt {
+        match entity {
+            Some(ent) => {
+                let ent_vars = canonical_symbol_sql_variants(ent);
+                let mut uniq_vars: Vec<&str> = Vec::with_capacity(6);
+                for ev in &ent_vars {
+                    if !ev.is_empty() && !uniq_vars.contains(&ev.as_str()) {
+                        uniq_vars.push(ev.as_str());
+                    }
+                }
+                let mut exists_stmt = conn.prepare(
+                        "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE owner = ?1 AND family = ?2 AND entity = ?3 LIMIT 1)",
+                    )?;
+                let rid_sql = if as_of.is_some() {
+                    "SELECT content_date, MAX(rowid) FROM qmv_compact_rows
+                         WHERE owner = ?1 AND family = ?2 AND entity = ?3
+                           AND (content_date IS NULL OR content_date <= ?4)
+                         GROUP BY content_date ORDER BY content_date DESC LIMIT ?5"
+                } else {
+                    "SELECT content_date, MAX(rowid) FROM qmv_compact_rows
+                         WHERE owner = ?1 AND family = ?2 AND entity = ?3
+                         GROUP BY content_date ORDER BY content_date DESC LIMIT ?4"
+                };
+                let mut rid_stmt = conn.prepare(rid_sql)?;
+                let mut date_rids: Vec<(Option<String>, i64)> = Vec::new();
+                for own in ows {
+                    for &ev in &uniq_vars {
+                        let present: bool = exists_stmt
+                            .query_row(params![own, &family, ev], |r| r.get(0))
+                            .unwrap_or(false);
+                        if !present {
+                            continue;
+                        }
+                        let map_dr = |r: &rusqlite::Row<'_>| {
+                            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+                        };
+                        if let Some(cut) = as_of {
+                            let rows = rid_stmt
+                                .query_map(params![own, &family, ev, &cut, &lim], map_dr)?;
+                            date_rids.extend(rows.flatten());
+                        } else {
+                            let rows =
+                                rid_stmt.query_map(params![own, &family, ev, &lim], map_dr)?;
+                            date_rids.extend(rows.flatten());
+                        }
+                    }
+                }
+                date_rids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                date_rids.truncate(lim_usize);
+                let ordered_rids: Vec<i64> = date_rids.into_iter().map(|(_, id)| id).collect();
+                Some(fetch_compact_rows_by_ordered_rowids(conn, &ordered_rids)?)
+            }
+            None if lim_usize <= 64 => {
+                let mut null_ex_stmt = conn.prepare(
+                        "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE owner = ?1 AND family = ?2 AND entity IS NULL LIMIT 1)",
+                    )?;
+                let mut hop_stmt = conn.prepare(
+                        "SELECT MIN(entity) FROM qmv_compact_rows WHERE owner = ?1 AND family = ?2 AND entity > ?3",
+                    )?;
+                let mut pairs: Vec<(&str, Option<String>)> = Vec::new();
+                let mut overflow = false;
+                for own in ows {
+                    if null_ex_stmt
+                        .query_row(params![own, &family], |r| r.get::<_, bool>(0))
+                        .unwrap_or(false)
+                    {
+                        pairs.push((own.as_str(), None));
+                    }
+                    let mut cur = String::new();
+                    while pairs.len() <= 64 {
+                        let nxt: Option<String> = hop_stmt
+                            .query_row(params![own, &family, &cur], |r| r.get(0))
+                            .ok()
+                            .flatten();
+                        match nxt {
+                            Some(e) => {
+                                cur = e.clone();
+                                pairs.push((own.as_str(), Some(e)));
+                            }
+                            None => break,
+                        }
+                    }
+                    if pairs.len() > 64 {
+                        overflow = true;
+                        break;
+                    }
+                }
+                if overflow {
+                    None
+                } else {
+                    let nonnull_sql = if as_of.is_some() {
+                        "SELECT content_date, MAX(rowid) FROM qmv_compact_rows
+                             WHERE owner = ?1 AND family = ?2 AND entity = ?3
+                               AND (content_date IS NULL OR content_date <= ?4)
+                             GROUP BY content_date ORDER BY content_date DESC LIMIT ?5"
+                    } else {
+                        "SELECT content_date, MAX(rowid) FROM qmv_compact_rows
+                             WHERE owner = ?1 AND family = ?2 AND entity = ?3
+                             GROUP BY content_date ORDER BY content_date DESC LIMIT ?4"
+                    };
+                    let null_sql = if as_of.is_some() {
+                        "SELECT content_date, MAX(rowid) FROM qmv_compact_rows
+                             WHERE owner = ?1 AND family = ?2 AND entity IS NULL
+                               AND (content_date IS NULL OR content_date <= ?3)
+                             GROUP BY content_date ORDER BY content_date DESC LIMIT ?4"
+                    } else {
+                        "SELECT content_date, MAX(rowid) FROM qmv_compact_rows
+                             WHERE owner = ?1 AND family = ?2 AND entity IS NULL
+                             GROUP BY content_date ORDER BY content_date DESC LIMIT ?3"
+                    };
+                    let mut nn_stmt = conn.prepare(nonnull_sql)?;
+                    let mut nl_stmt = conn.prepare(null_sql)?;
+                    let mut date_rids: Vec<(Option<String>, i64)> = Vec::new();
+                    for (own, ent_opt) in pairs {
+                        match (ent_opt, as_of) {
+                            (Some(ev), Some(cut)) => {
+                                let rows = nn_stmt
+                                    .query_map(params![own, &family, &ev, &cut, &lim], |r| {
+                                        Ok((r.get(0)?, r.get(1)?))
+                                    })?;
+                                date_rids.extend(rows.flatten());
+                            }
+                            (Some(ev), None) => {
+                                let rows = nn_stmt
+                                    .query_map(params![own, &family, &ev, &lim], |r| {
+                                        Ok((r.get(0)?, r.get(1)?))
+                                    })?;
+                                date_rids.extend(rows.flatten());
+                            }
+                            (None, Some(cut)) => {
+                                let rows = nl_stmt
+                                    .query_map(params![own, &family, &cut, &lim], |r| {
+                                        Ok((r.get(0)?, r.get(1)?))
+                                    })?;
+                                date_rids.extend(rows.flatten());
+                            }
+                            (None, None) => {
+                                let rows = nl_stmt.query_map(params![own, &family, &lim], |r| {
+                                    Ok((r.get(0)?, r.get(1)?))
+                                })?;
+                                date_rids.extend(rows.flatten());
+                            }
+                        }
+                    }
+                    date_rids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                    date_rids.truncate(lim_usize);
+                    let ordered_rids: Vec<i64> = date_rids.into_iter().map(|(_, id)| id).collect();
+                    Some(fetch_compact_rows_by_ordered_rowids(conn, &ordered_rids)?)
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let raw_rows: Vec<(Option<String>, Option<String>, String, String)> =
+        if let Some(fast) = fast_raw_rows {
+            fast
+        } else {
+            let (owner_pfx, p0) = build_leading_owner_sql_prefix("owner", owners_opt.as_deref());
+            let has_revision = table_has_column(conn, "qmv_compact_rows", "revision");
+            let order_rev = if has_revision { ", revision DESC" } else { "" };
+            match (entity, as_of) {
+                (Some(ent), Some(cut)) => {
+                    let ent_vars = canonical_symbol_sql_variants(ent);
+                    let p_ent = p0 + 1;
+                    let p_cut = p_ent + 6;
+                    let p_lim = p_cut + 1;
+                    let sql = format!(
+                        "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows
+                         WHERE {owner_pfx}family = ?{p0}
+                           AND entity IN (?{}, ?{}, ?{}, ?{}, ?{}, ?{})
+                           AND (content_date IS NULL OR content_date <= ?{p_cut})
+                         ORDER BY content_date DESC{order_rev} LIMIT ?{p_lim}",
+                        p_ent,
+                        p_ent + 1,
+                        p_ent + 2,
+                        p_ent + 3,
+                        p_ent + 4,
+                        p_ent + 5
+                    );
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(18);
+                    if let Some(ref ows) = owners_opt {
+                        for o in ows {
+                            bind_vals.push(o);
+                        }
+                    }
+                    bind_vals.push(&family);
+                    for ev in &ent_vars {
+                        bind_vals.push(ev);
+                    }
+                    bind_vals.push(&cut);
+                    bind_vals.push(&lim);
+                    let mut stmt = conn.prepare(&sql)?;
+                    stmt.query_map(bind_vals.as_slice(), |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .flatten()
+                    .collect()
+                }
+                (Some(ent), None) => {
+                    let ent_vars = canonical_symbol_sql_variants(ent);
+                    let p_ent = p0 + 1;
+                    let p_lim = p_ent + 6;
+                    let sql = format!(
+                        "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows
+                         WHERE {owner_pfx}family = ?{p0}
+                           AND entity IN (?{}, ?{}, ?{}, ?{}, ?{}, ?{})
+                         ORDER BY content_date DESC{order_rev} LIMIT ?{p_lim}",
+                        p_ent,
+                        p_ent + 1,
+                        p_ent + 2,
+                        p_ent + 3,
+                        p_ent + 4,
+                        p_ent + 5
+                    );
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(16);
+                    if let Some(ref ows) = owners_opt {
+                        for o in ows {
+                            bind_vals.push(o);
+                        }
+                    }
+                    bind_vals.push(&family);
+                    for ev in &ent_vars {
+                        bind_vals.push(ev);
+                    }
+                    bind_vals.push(&lim);
+                    let mut stmt = conn.prepare(&sql)?;
+                    stmt.query_map(bind_vals.as_slice(), |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .flatten()
+                    .collect()
+                }
+                (None, Some(cut)) => {
+                    let p_cut = p0 + 1;
+                    let p_lim = p0 + 2;
+                    let sql = format!(
+                        "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows
+                         WHERE {owner_pfx}family = ?{p0}
+                           AND (content_date IS NULL OR content_date <= ?{p_cut})
+                         ORDER BY content_date DESC{order_rev} LIMIT ?{p_lim}"
+                    );
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(12);
+                    if let Some(ref ows) = owners_opt {
+                        for o in ows {
+                            bind_vals.push(o);
+                        }
+                    }
+                    bind_vals.push(&family);
+                    bind_vals.push(&cut);
+                    bind_vals.push(&lim);
+                    let mut stmt = conn.prepare(&sql)?;
+                    stmt.query_map(bind_vals.as_slice(), |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .flatten()
+                    .collect()
+                }
+                (None, None) => {
+                    let p_lim = p0 + 1;
+                    let sql = format!(
+                        "SELECT entity, content_date, schema_ref, body FROM qmv_compact_rows
+                         WHERE {owner_pfx}family = ?{p0}
+                         ORDER BY content_date DESC{order_rev} LIMIT ?{p_lim}"
+                    );
+                    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(12);
+                    if let Some(ref ows) = owners_opt {
+                        for o in ows {
+                            bind_vals.push(o);
+                        }
+                    }
+                    bind_vals.push(&family);
+                    bind_vals.push(&lim);
+                    let mut stmt = conn.prepare(&sql)?;
+                    stmt.query_map(bind_vals.as_slice(), |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .flatten()
+                    .collect()
+                }
+            }
+        };
 
     let mut decoded = Vec::with_capacity(raw_rows.len());
     for (ent, cdate, schema_ref, body_str) in raw_rows {
@@ -2830,32 +3955,96 @@ fn load_vm01_market_context(
     // Macro highlights (`yr_macro_observations` strictly `release_date <= as_of`)
     let mut macro_highlights = Vec::new();
     if table_exists(conn, "yr_macro_observations")? {
-        let mut seen_codes = BTreeSet::new();
-        let sql = if as_of.is_some() {
-            "SELECT indicator_code, period_date, release_date, value, value_text, unit, source_name
-             FROM yr_macro_observations
-             WHERE release_date <= ?1
-             ORDER BY release_date DESC, period_date DESC LIMIT 120"
-        } else {
-            "SELECT indicator_code, period_date, release_date, value, value_text, unit, source_name
-             FROM yr_macro_observations
-             ORDER BY release_date DESC, period_date DESC LIMIT 120"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let mut push_row = |row: MacroObservationDto| {
-            if seen_codes.insert(row.indicator_code.clone()) && macro_highlights.len() < 8 {
-                macro_highlights.push(row);
-            }
-        };
-        if let Some(cut) = as_of {
-            let iter = stmt.query_map(params![cut], map_macro_row)?;
-            for item in iter.flatten() {
-                push_row(item);
-            }
-        } else {
-            let iter = stmt.query_map([], map_macro_row)?;
-            for item in iter.flatten() {
-                push_row(item);
+        let macro_owners =
+            match resolve_cached_distinct_owners(conn, "yr_macro_observations", "owner_id") {
+                OwnerScope::EmptyTable => None,
+                OwnerScope::Bounded(v) => Some(Some(v)),
+                OwnerScope::Unconstrained => Some(None),
+            };
+        if let Some(macro_owners_opt) = macro_owners {
+            if let Some(ref ows) = macro_owners_opt {
+                // Fast B-Tree skip-hop across `idx_yr_macro_observations_owner_release (owner_id, indicator_code, release_date)`
+                // (`~12` indicator codes × 1 leaf seek = `0.08 ms` vs scanning 2,913 rows).
+                let mut hop_stmt = conn.prepare(
+                    "SELECT MIN(indicator_code) FROM yr_macro_observations WHERE owner_id = ?1 AND indicator_code > ?2",
+                )?;
+                let latest_sql = if as_of.is_some() {
+                    "SELECT indicator_code, period_date, release_date, value, value_text, unit, source_name
+                     FROM yr_macro_observations
+                     WHERE owner_id = ?1 AND indicator_code = ?2 AND release_date <= ?3
+                     ORDER BY release_date DESC, period_date DESC LIMIT 1"
+                } else {
+                    "SELECT indicator_code, period_date, release_date, value, value_text, unit, source_name
+                     FROM yr_macro_observations
+                     WHERE owner_id = ?1 AND indicator_code = ?2
+                     ORDER BY release_date DESC, period_date DESC LIMIT 1"
+                };
+                let mut latest_stmt = conn.prepare(latest_sql)?;
+                let mut by_code: BTreeMap<String, MacroObservationDto> = BTreeMap::new();
+                for own in ows {
+                    let mut cur = String::new();
+                    let mut hops = 0_usize;
+                    while hops < 128 {
+                        let nxt: Option<String> = hop_stmt
+                            .query_row(params![own, &cur], |r| r.get(0))
+                            .ok()
+                            .flatten();
+                        let Some(code) = nxt else {
+                            break;
+                        };
+                        cur = code.clone();
+                        hops += 1;
+                        let picked = if let Some(ref cut) = as_of {
+                            latest_stmt
+                                .query_row(params![own, &code, cut], map_macro_row)
+                                .ok()
+                        } else {
+                            latest_stmt
+                                .query_row(params![own, &code], map_macro_row)
+                                .ok()
+                        };
+                        if let Some(row) = picked {
+                            let replace = by_code.get(&code).is_none_or(|prev| {
+                                (&row.release_date, &row.period_date)
+                                    > (&prev.release_date, &prev.period_date)
+                            });
+                            if replace {
+                                by_code.insert(code, row);
+                            }
+                        }
+                    }
+                }
+                let mut candidates: Vec<MacroObservationDto> = by_code.into_values().collect();
+                candidates.sort_by(|a, b| {
+                    b.release_date
+                        .cmp(&a.release_date)
+                        .then_with(|| b.period_date.cmp(&a.period_date))
+                });
+                candidates.truncate(8);
+                macro_highlights = candidates;
+            } else {
+                let mut seen_codes = BTreeSet::new();
+                let sql = if as_of.is_some() {
+                    "SELECT indicator_code, period_date, release_date, value, value_text, unit, source_name
+                     FROM yr_macro_observations
+                     WHERE release_date <= ?1
+                     ORDER BY release_date DESC, period_date DESC LIMIT 120"
+                } else {
+                    "SELECT indicator_code, period_date, release_date, value, value_text, unit, source_name
+                     FROM yr_macro_observations
+                     ORDER BY release_date DESC, period_date DESC LIMIT 120"
+                };
+                let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+                if let Some(ref cut) = as_of {
+                    bind_vals.push(cut);
+                }
+                let mut stmt = conn.prepare(sql)?;
+                let iter = stmt.query_map(bind_vals.as_slice(), map_macro_row)?;
+                for row in iter.flatten() {
+                    if seen_codes.insert(row.indicator_code.clone()) && macro_highlights.len() < 8 {
+                        macro_highlights.push(row);
+                    }
+                }
             }
         }
     }
@@ -3220,6 +4409,23 @@ fn load_dn01_valuations(
     if !table_exists(conn, "symbol_valuation_snapshots")? {
         return Ok(Vec::new());
     }
+    let owners_opt =
+        match resolve_cached_distinct_owners(conn, "symbol_valuation_snapshots", "owner_id") {
+            OwnerScope::EmptyTable => return Ok(Vec::new()),
+            OwnerScope::Bounded(v) => Some(v),
+            OwnerScope::Unconstrained => None,
+        };
+    let (owner_pfx, p0) = build_leading_owner_sql_prefix("owner_id", owners_opt.as_deref());
+    let sym_ph = format!(
+        "?{}, ?{}, ?{}, ?{}, ?{}, ?{}",
+        p0,
+        p0 + 1,
+        p0 + 2,
+        p0 + 3,
+        p0 + 4,
+        p0 + 5
+    );
+    let cut_p = p0 + 6;
     let as_of_clean = as_of
         .map(str::trim)
         .filter(|s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
@@ -3231,20 +4437,24 @@ fn load_dn01_valuations(
     let mut candidates: Vec<(i32, i32, String, ValuationQuarterDto)> = Vec::new();
     if has_pit_cols {
         let sql = if as_of_clean.is_some() {
-            "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
-                    fiscal_year, fiscal_quarter, observed_as_of
-             FROM symbol_valuation_snapshots
-             WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-               AND observed_as_of IS NOT NULL AND TRIM(observed_as_of) <> '' AND substr(TRIM(observed_as_of), 1, 10) <= ?7
-             ORDER BY COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+            format!(
+                "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                        fiscal_year, fiscal_quarter, observed_as_of
+                 FROM symbol_valuation_snapshots
+                 WHERE {owner_pfx}symbol IN ({sym_ph})
+                   AND observed_as_of IS NOT NULL AND TRIM(observed_as_of) <> '' AND substr(TRIM(observed_as_of), 1, 10) <= ?{cut_p}
+                 ORDER BY COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+            )
         } else {
-            "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
-                    fiscal_year, fiscal_quarter, observed_as_of
-             FROM symbol_valuation_snapshots
-             WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-             ORDER BY COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+            format!(
+                "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity,
+                        fiscal_year, fiscal_quarter, observed_as_of
+                 FROM symbol_valuation_snapshots
+                 WHERE {owner_pfx}symbol IN ({sym_ph})
+                 ORDER BY COALESCE(fiscal_year, 0) DESC, COALESCE(fiscal_quarter, 0) DESC, COALESCE(observed_as_of, '') DESC"
+            )
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare(&sql)?;
         let map_val = |r: &rusqlite::Row<'_>| {
             Ok((
                 ValuationQuarterDto {
@@ -3266,36 +4476,22 @@ fn load_dn01_valuations(
                 r.get::<_, Option<String>>(14)?,
             ))
         };
-        let collected: Vec<_> = if let Some(cut) = as_of_clean {
-            stmt.query_map(
-                params![
-                    &sym_vars[0],
-                    &sym_vars[1],
-                    &sym_vars[2],
-                    &sym_vars[3],
-                    &sym_vars[4],
-                    &sym_vars[5],
-                    cut
-                ],
-                map_val,
-            )?
+        let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(16);
+        if let Some(ref ows) = owners_opt {
+            for o in ows {
+                bind_vals.push(o);
+            }
+        }
+        for sv in &sym_vars {
+            bind_vals.push(sv);
+        }
+        if let Some(ref cut) = as_of_clean {
+            bind_vals.push(cut);
+        }
+        let collected: Vec<_> = stmt
+            .query_map(bind_vals.as_slice(), map_val)?
             .flatten()
-            .collect()
-        } else {
-            stmt.query_map(
-                params![
-                    &sym_vars[0],
-                    &sym_vars[1],
-                    &sym_vars[2],
-                    &sym_vars[3],
-                    &sym_vars[4],
-                    &sym_vars[5]
-                ],
-                map_val,
-            )?
-            .flatten()
-            .collect()
-        };
+            .collect();
         for (dto, fy_col, fq_col, obs_col) in collected {
             if let Some(cut) = as_of_clean
                 && !valuation_row_visible_as_of(
@@ -3319,37 +4515,37 @@ fn load_dn01_valuations(
             candidates.push((fy, period_end_sort_slot(fq), obs_tie, dto));
         }
     } else {
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT period, content_date, source_family, pe, pb, ps, ev_ebitda, eps, bvps, roe, roa, debt_to_equity
              FROM symbol_valuation_snapshots
-             WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                &sym_vars[0],
-                &sym_vars[1],
-                &sym_vars[2],
-                &sym_vars[3],
-                &sym_vars[4],
-                &sym_vars[5]
-            ],
-            |r| {
-                Ok(ValuationQuarterDto {
-                    period: r.get(0)?,
-                    content_date: r.get(1)?,
-                    source_family: r.get(2)?,
-                    pe: r.get(3)?,
-                    pb: r.get(4)?,
-                    ps: r.get(5)?,
-                    ev_ebitda: r.get(6)?,
-                    eps: r.get(7)?,
-                    bvps: r.get(8)?,
-                    roe: r.get(9)?,
-                    roa: r.get(10)?,
-                    debt_to_equity: r.get(11)?,
-                })
-            },
-        )?;
+             WHERE {owner_pfx}symbol IN ({sym_ph})"
+        );
+        let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(16);
+        if let Some(ref ows) = owners_opt {
+            for o in ows {
+                bind_vals.push(o);
+            }
+        }
+        for sv in &sym_vars {
+            bind_vals.push(sv);
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(bind_vals.as_slice(), |r| {
+            Ok(ValuationQuarterDto {
+                period: r.get(0)?,
+                content_date: r.get(1)?,
+                source_family: r.get(2)?,
+                pe: r.get(3)?,
+                pb: r.get(4)?,
+                ps: r.get(5)?,
+                ev_ebitda: r.get(6)?,
+                eps: r.get(7)?,
+                bvps: r.get(8)?,
+                roe: r.get(9)?,
+                roa: r.get(10)?,
+                debt_to_equity: r.get(11)?,
+            })
+        })?;
         for dto in rows.flatten() {
             if let Some(cut) = as_of_clean
                 && !valuation_row_visible_as_of(
@@ -3465,37 +4661,67 @@ fn collect_latest_family_entities_ro(
     if !table_exists(conn, "qmv_compact_rows")? {
         return Ok(None);
     }
-    let latest_dt: Option<String> = if let Some(cut) = as_of {
-        conn.query_row(
+    let owners_opt = match resolve_cached_distinct_owners(conn, "qmv_compact_rows", "owner") {
+        OwnerScope::EmptyTable => return Ok(None),
+        OwnerScope::Bounded(v) => Some(v),
+        OwnerScope::Unconstrained => None,
+    };
+    let (owner_pfx, p0) = build_leading_owner_sql_prefix("owner", owners_opt.as_deref());
+    let latest_dt: Option<String> = if let Some(ref cut) = as_of {
+        let p_cut = p0 + 1;
+        let sql = format!(
             "SELECT MAX(content_date) FROM qmv_compact_rows
-             WHERE family = ?1 AND content_date IS NOT NULL AND content_date <= ?2",
-            params![family, cut],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten()
+             WHERE {owner_pfx}family = ?{p0} AND content_date IS NOT NULL AND content_date <= ?{p_cut}"
+        );
+        let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        if let Some(ref ows) = owners_opt {
+            for o in ows {
+                bind_vals.push(o);
+            }
+        }
+        bind_vals.push(&family);
+        bind_vals.push(cut);
+        conn.query_row(&sql, bind_vals.as_slice(), |r| r.get(0))
+            .ok()
+            .flatten()
     } else {
-        conn.query_row(
+        let sql = format!(
             "SELECT MAX(content_date) FROM qmv_compact_rows
-             WHERE family = ?1 AND content_date IS NOT NULL",
-            params![family],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten()
+             WHERE {owner_pfx}family = ?{p0} AND content_date IS NOT NULL"
+        );
+        let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        if let Some(ref ows) = owners_opt {
+            for o in ows {
+                bind_vals.push(o);
+            }
+        }
+        bind_vals.push(&family);
+        conn.query_row(&sql, bind_vals.as_slice(), |r| r.get(0))
+            .ok()
+            .flatten()
     };
     let Some(dt) = latest_dt else {
         return Ok(None);
     };
-    let mut stmt = conn.prepare(
+    let p_dt = p0 + 1;
+    let sql = format!(
         "SELECT DISTINCT UPPER(TRIM(entity))
          FROM qmv_compact_rows
-         WHERE family = ?1 AND content_date = ?2
+         WHERE {owner_pfx}family = ?{p0} AND content_date = ?{p_dt}
            AND entity IS NOT NULL AND TRIM(entity) <> ''
-         ORDER BY UPPER(TRIM(entity)) ASC",
-    )?;
+         ORDER BY UPPER(TRIM(entity)) ASC"
+    );
+    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    if let Some(ref ows) = owners_opt {
+        for o in ows {
+            bind_vals.push(o);
+        }
+    }
+    bind_vals.push(&family);
+    bind_vals.push(&dt);
+    let mut stmt = conn.prepare(&sql)?;
     let syms: Vec<String> = stmt
-        .query_map(params![family, &dt], |r| r.get::<_, String>(0))?
+        .query_map(bind_vals.as_slice(), |r| r.get::<_, String>(0))?
         .flatten()
         .filter(|s| !s.is_empty())
         .collect();
@@ -3538,6 +4764,7 @@ fn extract_symbols_from_screener_json(raw_json: &str, out: &mut BTreeSet<String>
 fn load_pit_holdings_from_sumi_agent_memory_ro(
     mem_path: &Path,
     as_of: Option<&str>,
+    filter_symbol_upper: Option<&str>,
 ) -> BridgeResult<Option<UnifiedPortfolioHoldingsSnapshot>> {
     let Some(conn) = open_strict_readonly_sqlite(mem_path)? else {
         return Ok(None);
@@ -3656,7 +4883,10 @@ fn load_pit_holdings_from_sumi_agent_memory_ro(
         .then_some(ws.cash_vnd);
     let mapped: Vec<(String, Dm01HoldingDto)> = items
         .into_iter()
-        .filter(|h| h.quantity > 1e-6)
+        .filter(|h| {
+            h.quantity > 1e-6
+                && filter_symbol_upper.is_none_or(|want| h.symbol.trim().eq_ignore_ascii_case(want))
+        })
         .map(|h| {
             let sym = h.symbol.trim().to_ascii_uppercase();
             let (sleeve_style, bctc_game_basket) =
@@ -3687,15 +4917,77 @@ fn load_pit_holdings_from_sumi_agent_memory_ro(
     Ok(Some((eff_as_of, mapped)))
 }
 
-fn load_dm01_all_holdings(
+fn load_dm01_holdings_filtered(
     conn: &Connection,
     as_of: Option<&str>,
+    filter_symbol_upper: Option<&str>,
 ) -> BridgeResult<Option<UnifiedPortfolioHoldingsSnapshot>> {
     if !table_exists(conn, "personal_portfolio_snapshots")? {
         return Ok(None);
     }
     let has_envelope_cols = table_has_column(conn, "personal_portfolio_snapshots", "owner_id")
         && table_has_column(conn, "personal_portfolio_snapshots", "endpoints_json");
+
+    // Fast 1-page reverse-rowid probe (`0.03 ms` vs `18.26 ms` cold scan of 47 overflow snapshots):
+    // `personal_portfolio_snapshots` is append-only chronological; checking the last 8 `rowid`s
+    // identifies the winning snapshot whenever `best_eff > tail[last].effective_as_of` or `len < 8`.
+    let mut fast_rowid: Option<i64> = None;
+    let mut fast_resolved = false;
+    if let Ok(mut tail_stmt) = conn.prepare(
+        "SELECT rowid, effective_as_of, stored_at
+         FROM personal_portfolio_snapshots
+         ORDER BY rowid DESC LIMIT 8",
+    ) && let Ok(rows) = tail_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }) {
+        let tail: Vec<(i64, String, String)> = rows.flatten().collect();
+        if tail.is_empty() {
+            return Ok(None);
+        }
+        let non_increasing = tail.windows(2).all(|w| w[0].1 >= w[1].1);
+        let best_in_tail = tail
+            .iter()
+            .filter(|(_, eff, _)| as_of.is_none_or(|cut| eff.as_str() <= cut))
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        if tail.len() < 8 {
+            fast_rowid = best_in_tail.map(|t| t.0);
+            fast_resolved = true;
+        } else if non_increasing
+            && let Some(best) = best_in_tail
+            && best.1 > tail.last().unwrap().1
+        {
+            fast_rowid = Some(best.0);
+            fast_resolved = true;
+        }
+    }
+
+    let target_rowid: Option<i64> = if fast_resolved {
+        fast_rowid
+    } else if let Some(cut) = as_of {
+        conn.query_row(
+            "SELECT rowid FROM personal_portfolio_snapshots
+             WHERE effective_as_of <= ?1
+             ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
+            params![cut],
+            |r| r.get(0),
+        )
+        .ok()
+    } else {
+        conn.query_row(
+            "SELECT rowid FROM personal_portfolio_snapshots
+             ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+    };
+    let Some(rid) = target_rowid else {
+        return Ok(None);
+    };
 
     type Dm01SnapshotRow = (
         Option<String>,
@@ -3706,60 +4998,29 @@ fn load_dm01_all_holdings(
         String,
     );
     let row: Option<Dm01SnapshotRow> = if has_envelope_cols {
-        if let Some(cut) = as_of {
-            conn.query_row(
-                "SELECT owner_id, requested_as_of, effective_as_of, endpoints_json, portfolio_json, snapshot_sha256
-                 FROM personal_portfolio_snapshots
-                 WHERE effective_as_of <= ?1
-                 ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
-                params![cut],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
-            .ok()
-        } else {
-            conn.query_row(
-                "SELECT owner_id, requested_as_of, effective_as_of, endpoints_json, portfolio_json, snapshot_sha256
-                 FROM personal_portfolio_snapshots
-                 ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
-                [],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
-            .ok()
-        }
-    } else if let Some(cut) = as_of {
         conn.query_row(
-            "SELECT requested_as_of, effective_as_of, portfolio_json, snapshot_sha256
+            "SELECT owner_id, requested_as_of, effective_as_of, endpoints_json, portfolio_json, snapshot_sha256
              FROM personal_portfolio_snapshots
-             WHERE effective_as_of <= ?1
-             ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
-            params![cut],
-            |r| Ok((None, r.get(0)?, r.get(1)?, None, r.get(2)?, r.get(3)?)),
+             WHERE rowid = ?1",
+            params![rid],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .ok()
     } else {
         conn.query_row(
             "SELECT requested_as_of, effective_as_of, portfolio_json, snapshot_sha256
              FROM personal_portfolio_snapshots
-             ORDER BY effective_as_of DESC, stored_at DESC LIMIT 1",
-            [],
+             WHERE rowid = ?1",
+            params![rid],
             |r| Ok((None, r.get(0)?, r.get(1)?, None, r.get(2)?, r.get(3)?)),
         )
         .ok()
@@ -3773,23 +5034,24 @@ fn load_dm01_all_holdings(
     let Ok(parsed) = serde_json::from_str::<Value>(&port_json) else {
         return Ok(None);
     };
-    let envelope_sha_ok = if let (Some(owner_id), Some(ep_raw)) =
-        (owner_id_opt.as_deref(), endpoints_json_opt.as_deref())
-        && let Ok(endpoints_val) = serde_json::from_str::<Value>(ep_raw)
-    {
-        let envelope = serde_json::json!({
-            "owner_id": owner_id,
-            "requested_as_of": req_as_of,
-            "endpoint_responses": endpoints_val,
-            "portfolio": parsed,
-        });
-        expected_sha.eq_ignore_ascii_case(&canonical_sha256_value(&envelope))
-    } else {
-        false
-    };
-    let sha_ok = envelope_sha_ok
+    let sha_ok = expected_sha.eq_ignore_ascii_case(&sha256_str_hex(&port_json))
         || expected_sha.eq_ignore_ascii_case(&canonical_sha256_value(&parsed))
-        || expected_sha.eq_ignore_ascii_case(&sha256_str_hex(&port_json));
+        || {
+            if let (Some(owner_id), Some(ep_raw)) =
+                (owner_id_opt.as_deref(), endpoints_json_opt.as_deref())
+                && let Ok(endpoints_val) = serde_json::from_str::<Value>(ep_raw)
+            {
+                let envelope = serde_json::json!({
+                    "owner_id": owner_id,
+                    "requested_as_of": req_as_of,
+                    "endpoint_responses": endpoints_val,
+                    "portfolio": parsed,
+                });
+                expected_sha.eq_ignore_ascii_case(&canonical_sha256_value(&envelope))
+            } else {
+                false
+            }
+        };
 
     let root = parsed.get("data").unwrap_or(&parsed);
     let summary_obj = root.get("summary").or_else(|| parsed.get("summary"));
@@ -3849,7 +5111,8 @@ fn load_dm01_all_holdings(
             continue;
         };
         let sym = strip_exchange_prefix(h_sym);
-        if sym.is_empty() {
+        if sym.is_empty() || filter_symbol_upper.is_some_and(|want| !sym.eq_ignore_ascii_case(want))
+        {
             continue;
         }
         let qty = parse_json_f64_or_decimal_str(h.get("quantity")).unwrap_or(0.0);
@@ -3927,6 +5190,35 @@ fn load_dm01_all_holdings(
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    if let Some(stamp) = conn_meta_stamp(conn) {
+        if let Ok(guard) = db_schema_catalog_cache().lock()
+            && let Some(cols) = guard
+                .get(&stamp)
+                .and_then(|cat| cat.columns_by_table.get(table))
+        {
+            return cols.contains(column);
+        }
+        let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) else {
+            return false;
+        };
+        let cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        let hit = cols.contains(column);
+        if let Ok(mut guard) = db_schema_catalog_cache().lock() {
+            if !guard.contains_key(&stamp) && guard.len() >= 24 {
+                guard.clear();
+            }
+            guard
+                .entry(stamp)
+                .or_default()
+                .columns_by_table
+                .insert(table.to_owned(), cols);
+        }
+        return hit;
+    }
     let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) else {
         return false;
     };
@@ -4001,44 +5293,57 @@ fn load_symbol_sleeve_and_basket_ro(
     let mut basket: Option<String> = None;
     let sym_vars = canonical_symbol_sql_variants(sym);
     if table_exists(conn, "yr_symbol_theses").unwrap_or(false) {
+        let th_owners = match resolve_cached_distinct_owners(conn, "yr_symbol_theses", "owner_id") {
+            OwnerScope::EmptyTable => None,
+            OwnerScope::Bounded(v) => Some(Some(v)),
+            OwnerScope::Unconstrained => Some(None),
+        };
         let mut cat_rows: Vec<String> = Vec::new();
-        if let Some(cut) = as_of {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT catalysts_json FROM yr_symbol_theses
-                 WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6) AND as_of <= ?7 AND status <> 'superseded'
-                 ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
-                 LIMIT 24",
-            ) && let Ok(rows) = stmt.query_map(
-                params![
-                    &sym_vars[0],
-                    &sym_vars[1],
-                    &sym_vars[2],
-                    &sym_vars[3],
-                    &sym_vars[4],
-                    &sym_vars[5],
-                    cut
-                ],
-                |r| r.get::<_, String>(0),
-            ) {
+        if let Some(th_owners_opt) = th_owners {
+            let (owner_pfx, p0) =
+                build_leading_owner_sql_prefix("owner_id", th_owners_opt.as_deref());
+            let sym_ph = format!(
+                "?{}, ?{}, ?{}, ?{}, ?{}, ?{}",
+                p0,
+                p0 + 1,
+                p0 + 2,
+                p0 + 3,
+                p0 + 4,
+                p0 + 5
+            );
+            let cut_p = p0 + 6;
+            let sql = if as_of.is_some() {
+                format!(
+                    "SELECT catalysts_json FROM yr_symbol_theses
+                     WHERE {owner_pfx}symbol IN ({sym_ph}) AND as_of <= ?{cut_p} AND status <> 'superseded'
+                     ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
+                     LIMIT 24"
+                )
+            } else {
+                format!(
+                    "SELECT catalysts_json FROM yr_symbol_theses
+                     WHERE {owner_pfx}symbol IN ({sym_ph}) AND status <> 'superseded'
+                     ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
+                     LIMIT 24"
+                )
+            };
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(16);
+            if let Some(ref ows) = th_owners_opt {
+                for o in ows {
+                    bind_vals.push(o);
+                }
+            }
+            for sv in &sym_vars {
+                bind_vals.push(sv);
+            }
+            if let Some(ref cut) = as_of {
+                bind_vals.push(cut);
+            }
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(rows) = stmt.query_map(bind_vals.as_slice(), |r| r.get::<_, String>(0))
+            {
                 cat_rows.extend(rows.flatten());
             }
-        } else if let Ok(mut stmt) = conn.prepare(
-            "SELECT catalysts_json FROM yr_symbol_theses
-             WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6) AND status <> 'superseded'
-             ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
-             LIMIT 24",
-        ) && let Ok(rows) = stmt.query_map(
-            params![
-                &sym_vars[0],
-                &sym_vars[1],
-                &sym_vars[2],
-                &sym_vars[3],
-                &sym_vars[4],
-                &sym_vars[5]
-            ],
-            |r| r.get::<_, String>(0),
-        ) {
-            cat_rows.extend(rows.flatten());
         }
         for cat_str in cat_rows {
             let trimmed = cat_str.trim();
@@ -4084,6 +5389,23 @@ fn load_dm01_watchlist_entry(
     if !table_exists(conn, "yr_personal_watchlist")? {
         return Ok(None);
     }
+    let owners_opt = match resolve_cached_distinct_owners(conn, "yr_personal_watchlist", "owner_id")
+    {
+        OwnerScope::EmptyTable => return Ok(None),
+        OwnerScope::Bounded(v) => Some(v),
+        OwnerScope::Unconstrained => None,
+    };
+    let (owner_pfx, p0) = build_leading_owner_sql_prefix("owner_id", owners_opt.as_deref());
+    let sym_ph = format!(
+        "?{}, ?{}, ?{}, ?{}, ?{}, ?{}",
+        p0,
+        p0 + 1,
+        p0 + 2,
+        p0 + 3,
+        p0 + 4,
+        p0 + 5
+    );
+    let cut_p = p0 + 6;
     let has_deleted = table_has_column(conn, "yr_personal_watchlist", "deleted_at");
     let map_wl = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Dm01WatchlistEntryDto> {
         let target_buy: Option<f64> = r.get(3)?;
@@ -4098,82 +5420,40 @@ fn load_dm01_watchlist_entry(
         })
     };
     let sym_vars = canonical_symbol_sql_variants(sym);
-    let row = match (has_deleted, as_of) {
-        (true, Some(cut)) => conn
-            .query_row(
-                "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
-                 FROM yr_personal_watchlist
-                 WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-                   AND deleted_at IS NULL
-                   AND (TRIM(COALESCE(updated_at, '')) = '' OR substr(TRIM(updated_at), 1, 10) <= ?7)
-                 ORDER BY updated_at DESC LIMIT 1",
-                params![
-                    &sym_vars[0],
-                    &sym_vars[1],
-                    &sym_vars[2],
-                    &sym_vars[3],
-                    &sym_vars[4],
-                    &sym_vars[5],
-                    cut
-                ],
-                map_wl,
-            )
-            .ok(),
-        (true, None) => conn
-            .query_row(
-                "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
-                 FROM yr_personal_watchlist
-                 WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6) AND deleted_at IS NULL
-                 ORDER BY updated_at DESC LIMIT 1",
-                params![
-                    &sym_vars[0],
-                    &sym_vars[1],
-                    &sym_vars[2],
-                    &sym_vars[3],
-                    &sym_vars[4],
-                    &sym_vars[5]
-                ],
-                map_wl,
-            )
-            .ok(),
-        (false, Some(cut)) => conn
-            .query_row(
-                "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
-                 FROM yr_personal_watchlist
-                 WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-                   AND (TRIM(COALESCE(updated_at, '')) = '' OR substr(TRIM(updated_at), 1, 10) <= ?7)
-                 ORDER BY updated_at DESC LIMIT 1",
-                params![
-                    &sym_vars[0],
-                    &sym_vars[1],
-                    &sym_vars[2],
-                    &sym_vars[3],
-                    &sym_vars[4],
-                    &sym_vars[5],
-                    cut
-                ],
-                map_wl,
-            )
-            .ok(),
-        (false, None) => conn
-            .query_row(
-                "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
-                 FROM yr_personal_watchlist
-                 WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-                 ORDER BY updated_at DESC LIMIT 1",
-                params![
-                    &sym_vars[0],
-                    &sym_vars[1],
-                    &sym_vars[2],
-                    &sym_vars[3],
-                    &sym_vars[4],
-                    &sym_vars[5]
-                ],
-                map_wl,
-            )
-            .ok(),
+    let del_pred = if has_deleted {
+        " AND deleted_at IS NULL"
+    } else {
+        ""
     };
-    Ok(row)
+    let sql = if as_of.is_some() {
+        format!(
+            "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
+             FROM yr_personal_watchlist
+             WHERE {owner_pfx}symbol IN ({sym_ph}){del_pred}
+               AND (TRIM(COALESCE(updated_at, '')) = '' OR substr(TRIM(updated_at), 1, 10) <= ?{cut_p})
+             ORDER BY updated_at DESC LIMIT 1"
+        )
+    } else {
+        format!(
+            "SELECT symbol, strategy_tag, note, target_buy, invalidation_level, updated_at
+             FROM yr_personal_watchlist
+             WHERE {owner_pfx}symbol IN ({sym_ph}){del_pred}
+             ORDER BY updated_at DESC LIMIT 1"
+        )
+    };
+    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(16);
+    if let Some(ref ows) = owners_opt {
+        for o in ows {
+            bind_vals.push(o);
+        }
+    }
+    for sv in &sym_vars {
+        bind_vals.push(sv);
+    }
+    if let Some(ref cut) = as_of {
+        bind_vals.push(cut);
+    }
+    Ok(conn.query_row(&sql, bind_vals.as_slice(), map_wl).ok())
 }
 
 fn load_episodic_theses(
@@ -4186,72 +5466,74 @@ fn load_episodic_theses(
 
     // Primary canonical thesis ledger: Yumeko Layer 3 Bi-Temporal `yr_symbol_theses` (`ISS-34`)
     if table_exists(conn, "yr_symbol_theses")? {
-        let sql = if as_of.is_some() {
-            "SELECT thesis_id, as_of, role, gate_step, stance, confidence, thesis_summary
-             FROM yr_symbol_theses
-             WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-               AND as_of <= ?7
-               AND (status = 'open' OR (valid_to IS NOT NULL AND valid_to > ?7))
-             ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
-             LIMIT 5"
-        } else {
-            "SELECT thesis_id, as_of, role, gate_step, stance, confidence, thesis_summary
-             FROM yr_symbol_theses
-             WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-               AND status <> 'superseded'
-             ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
-             LIMIT 5"
+        let th_owners = match resolve_cached_distinct_owners(conn, "yr_symbol_theses", "owner_id") {
+            OwnerScope::EmptyTable => None,
+            OwnerScope::Bounded(v) => Some(Some(v)),
+            OwnerScope::Unconstrained => Some(None),
         };
-        let mut stmt = conn.prepare(sql)?;
-        let map_th = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EpisodicThesisDto> {
-            Ok(EpisodicThesisDto {
-                decision_id: r.get(0)?,
-                as_of: r.get(1)?,
-                function_name: r.get(2)?,
-                gate_step: r.get(3)?,
-                stance: r.get(4)?,
-                confidence: r.get(5)?,
-                thesis_summary: r.get(6)?,
-            })
-        };
-        if let Some(cut) = as_of {
-            for item in stmt
-                .query_map(
-                    params![
-                        &sym_vars[0],
-                        &sym_vars[1],
-                        &sym_vars[2],
-                        &sym_vars[3],
-                        &sym_vars[4],
-                        &sym_vars[5],
-                        cut
-                    ],
-                    map_th,
-                )?
-                .flatten()
-            {
+        if let Some(th_owners_opt) = th_owners {
+            let (owner_pfx, p0) =
+                build_leading_owner_sql_prefix("owner_id", th_owners_opt.as_deref());
+            let sym_ph = format!(
+                "?{}, ?{}, ?{}, ?{}, ?{}, ?{}",
+                p0,
+                p0 + 1,
+                p0 + 2,
+                p0 + 3,
+                p0 + 4,
+                p0 + 5
+            );
+            let cut_p = p0 + 6;
+            let sql = if as_of.is_some() {
+                format!(
+                    "SELECT thesis_id, as_of, role, gate_step, stance, confidence, thesis_summary
+                     FROM yr_symbol_theses
+                     WHERE {owner_pfx}symbol IN ({sym_ph})
+                       AND as_of <= ?{cut_p}
+                       AND (status = 'open' OR (valid_to IS NOT NULL AND valid_to > ?{cut_p}))
+                     ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
+                     LIMIT 5"
+                )
+            } else {
+                format!(
+                    "SELECT thesis_id, as_of, role, gate_step, stance, confidence, thesis_summary
+                     FROM yr_symbol_theses
+                     WHERE {owner_pfx}symbol IN ({sym_ph})
+                       AND status <> 'superseded'
+                     ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, as_of DESC, created_at DESC
+                     LIMIT 5"
+                )
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let map_th = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EpisodicThesisDto> {
+                Ok(EpisodicThesisDto {
+                    decision_id: r.get(0)?,
+                    as_of: r.get(1)?,
+                    function_name: r.get(2)?,
+                    gate_step: r.get(3)?,
+                    stance: r.get(4)?,
+                    confidence: r.get(5)?,
+                    thesis_summary: r.get(6)?,
+                })
+            };
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(16);
+            if let Some(ref ows) = th_owners_opt {
+                for o in ows {
+                    bind_vals.push(o);
+                }
+            }
+            for sv in &sym_vars {
+                bind_vals.push(sv);
+            }
+            if let Some(ref cut) = as_of {
+                bind_vals.push(cut);
+            }
+            for item in stmt.query_map(bind_vals.as_slice(), map_th)?.flatten() {
                 out.push(item);
             }
-        } else {
-            for item in stmt
-                .query_map(
-                    params![
-                        &sym_vars[0],
-                        &sym_vars[1],
-                        &sym_vars[2],
-                        &sym_vars[3],
-                        &sym_vars[4],
-                        &sym_vars[5]
-                    ],
-                    map_th,
-                )?
-                .flatten()
-            {
-                out.push(item);
+            if !out.is_empty() {
+                return Ok(out);
             }
-        }
-        if !out.is_empty() {
-            return Ok(out);
         }
     }
 
@@ -4259,18 +5541,39 @@ fn load_episodic_theses(
     if !table_exists(conn, "yr_episodic_decisions")? {
         return Ok(Vec::new());
     }
+    let ep_owners_opt =
+        match resolve_cached_distinct_owners(conn, "yr_episodic_decisions", "owner_id") {
+            OwnerScope::EmptyTable => return Ok(Vec::new()),
+            OwnerScope::Bounded(v) => Some(v),
+            OwnerScope::Unconstrained => None,
+        };
+    let (owner_pfx, p0) = build_leading_owner_sql_prefix("owner_id", ep_owners_opt.as_deref());
+    let sym_ph = format!(
+        "?{}, ?{}, ?{}, ?{}, ?{}, ?{}",
+        p0,
+        p0 + 1,
+        p0 + 2,
+        p0 + 3,
+        p0 + 4,
+        p0 + 5
+    );
+    let cut_p = p0 + 6;
     let sql = if as_of.is_some() {
-        "SELECT decision_id, as_of, function_name, gate_step, stance, confidence, thesis_summary
-         FROM yr_episodic_decisions
-         WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6) AND as_of <= ?7
-         ORDER BY as_of DESC, recorded_at DESC LIMIT 5"
+        format!(
+            "SELECT decision_id, as_of, function_name, gate_step, stance, confidence, thesis_summary
+             FROM yr_episodic_decisions
+             WHERE {owner_pfx}symbol IN ({sym_ph}) AND as_of <= ?{cut_p}
+             ORDER BY as_of DESC, recorded_at DESC LIMIT 5"
+        )
     } else {
-        "SELECT decision_id, as_of, function_name, gate_step, stance, confidence, thesis_summary
-         FROM yr_episodic_decisions
-         WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
-         ORDER BY as_of DESC, recorded_at DESC LIMIT 5"
+        format!(
+            "SELECT decision_id, as_of, function_name, gate_step, stance, confidence, thesis_summary
+             FROM yr_episodic_decisions
+             WHERE {owner_pfx}symbol IN ({sym_ph})
+             ORDER BY as_of DESC, recorded_at DESC LIMIT 5"
+        )
     };
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let map_ep = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EpisodicThesisDto> {
         Ok(EpisodicThesisDto {
             decision_id: r.get(0)?,
@@ -4282,41 +5585,20 @@ fn load_episodic_theses(
             thesis_summary: r.get(6)?,
         })
     };
-    if let Some(cut) = as_of {
-        for item in stmt
-            .query_map(
-                params![
-                    &sym_vars[0],
-                    &sym_vars[1],
-                    &sym_vars[2],
-                    &sym_vars[3],
-                    &sym_vars[4],
-                    &sym_vars[5],
-                    cut
-                ],
-                map_ep,
-            )?
-            .flatten()
-        {
-            out.push(item);
+    let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(16);
+    if let Some(ref ows) = ep_owners_opt {
+        for o in ows {
+            bind_vals.push(o);
         }
-    } else {
-        for item in stmt
-            .query_map(
-                params![
-                    &sym_vars[0],
-                    &sym_vars[1],
-                    &sym_vars[2],
-                    &sym_vars[3],
-                    &sym_vars[4],
-                    &sym_vars[5]
-                ],
-                map_ep,
-            )?
-            .flatten()
-        {
-            out.push(item);
-        }
+    }
+    for sv in &sym_vars {
+        bind_vals.push(sv);
+    }
+    if let Some(ref cut) = as_of {
+        bind_vals.push(cut);
+    }
+    for item in stmt.query_map(bind_vals.as_slice(), map_ep)?.flatten() {
+        out.push(item);
     }
     Ok(out)
 }
@@ -4326,20 +5608,16 @@ fn has_dnse_price_history(conn: &Connection, sym: &str) -> BridgeResult<bool> {
         return Ok(false);
     }
     let sym_vars = canonical_symbol_sql_variants(sym);
-    let cnt: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM dnse_mcp_observations
-         WHERE tool_name = 'price_get_history' AND symbol IN (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            &sym_vars[0],
-            &sym_vars[1],
-            &sym_vars[2],
-            &sym_vars[3],
-            &sym_vars[4],
-            &sym_vars[5]
-        ],
-        |r| r.get(0),
+    let mut stmt = conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM dnse_mcp_observations
+         WHERE tool_name = 'price_get_history' AND symbol = ?1 LIMIT 1)",
     )?;
-    Ok(cnt > 0)
+    for sv in &sym_vars {
+        if !sv.is_empty() && stmt.query_row(params![sv], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn val_f64(map: &BTreeMap<String, Value>, key: &str) -> Option<f64> {

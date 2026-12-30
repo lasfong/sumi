@@ -473,6 +473,23 @@ impl OhlcvBar {
         }
     }
 
+    /// Zero-allocation conversion to [`Candle`] (`date_label = String::new()`, `0` heap bytes)
+    /// for quantitative hot paths (`Screener`, `PitUniverseTierCache`, `ForwardScorecard`,
+    /// `AutonomousTraderSim`) that operate strictly on `timestamp` and never read `date_label`.
+    #[inline]
+    #[must_use]
+    pub fn to_core_candle_unlabeled(&self) -> Candle {
+        Candle {
+            timestamp: self.timestamp.div_euclid(1_000),
+            date_label: String::new(),
+            open: self.open,
+            high: self.high,
+            low: self.low,
+            close: self.close,
+            volume: self.volume,
+        }
+    }
+
     /// Converts from a `sumi-core` [`Candle`] (seconds -> milliseconds + computed `turnover`).
     #[must_use]
     pub fn from_core_candle(candle: &Candle) -> Self {

@@ -2903,11 +2903,24 @@ fn apply_weekly_scenario_plan_fomo_guard(
     }
 
     // 2. Trim-only / slot ceiling guard in active scenario (`M01`)
+    let humanize_weekly_role_tag_vi = |role_tag: &str| -> &'static str {
+        match role_tag.trim() {
+            "trim_or_exit" | "trim" | "exit" | "reduce" => "Canh hạ / Thoát",
+            "buy_on_pullback" | "second_touch_buy" | "rebalance_t0_buy" | "accumulate" => {
+                "Canh mua nhịp rũ"
+            }
+            "hold" | "core_hold" => "Nắm giữ",
+            "watch" | "observe" => "Quan sát",
+            "avoid" | "stand_aside" => "Đứng ngoài",
+            _ => "Theo dõi theo kế hoạch",
+        }
+    };
     if let Some(fs) = in_focus
         && fs.role_tag == "trim_or_exit"
     {
+        let role_vi = humanize_weekly_role_tag_vi(&fs.role_tag);
         let msg = format!(
-            "[Kế hoạch Tuần {} · {}] @{} đang gắn vai trò Ưu tiên Tỉa / Hạ tỷ trọng (`trim_or_exit`) — không mở vị thế mua mới ngược kịch bản!",
+            "[Kế hoạch Tuần {} · {}] @{} đang gắn vai trò {role_vi} — không mở vị thế mua mới ngược kịch bản!",
             plan.week_id, branch.badge_vi, cand.symbol
         );
         verdict.triggered_warnings.push(DejaVuWarningItemDto {

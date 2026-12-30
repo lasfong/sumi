@@ -22,6 +22,7 @@
   --tv-cyan-text-dark: #00BCD4;
   --tv-accent-text-dark: #60A5FA;
   --tv-up-text-dark: #34D399;
+  --tv-up-badge-text-dark: #34D399;
   --tv-down-text-dark: #F87171;
   --tv-purple-text-dark: #D8B4FE;
   --tv-muted-badge-text-dark: #CBD5E1;
@@ -44,7 +45,8 @@
   --tv-amber-text-light: #B45309;
   --tv-cyan-text-light: #0E7490;
   --tv-accent-text-light: #1D4ED8;
-  --tv-up-text-light: #047857;
+  --tv-up-text-light: #065F46;
+  --tv-up-badge-text-light: #065F46;
   --tv-down-text-light: #B91C1C;
   --tv-purple-text-light: #6B21A8;
   --tv-muted-badge-text-light: #334155;
@@ -79,6 +81,7 @@
   --tv-cyan-text: var(--tv-cyan-text-dark);
   --tv-accent-text: var(--tv-accent-text-dark);
   --tv-up-text: var(--tv-up-text-dark);
+  --tv-up-badge-text: var(--tv-up-badge-text-dark);
   --tv-down-text: var(--tv-down-text-dark);
   --tv-purple-text: var(--tv-purple-text-dark);
   --tv-muted-badge-text: var(--tv-muted-badge-text-dark);
@@ -114,6 +117,7 @@ svg.lucide {
   --tv-cyan-text: var(--tv-cyan-text-dark);
   --tv-accent-text: var(--tv-accent-text-dark);
   --tv-up-text: var(--tv-up-text-dark);
+  --tv-up-badge-text: var(--tv-up-badge-text-dark);
   --tv-down-text: var(--tv-down-text-dark);
   --tv-purple-text: var(--tv-purple-text-dark);
   --tv-muted-badge-text: var(--tv-muted-badge-text-dark);
@@ -143,6 +147,7 @@ svg.lucide {
   --tv-cyan-text: var(--tv-cyan-text-light);
   --tv-accent-text: var(--tv-accent-text-light);
   --tv-up-text: var(--tv-up-text-light);
+  --tv-up-badge-text: var(--tv-up-badge-text-light);
   --tv-down-text: var(--tv-down-text-light);
   --tv-purple-text: var(--tv-purple-text-light);
   --tv-muted-badge-text: var(--tv-muted-badge-text-light);
@@ -171,6 +176,7 @@ svg.lucide {
     --tv-cyan-text: light-dark(var(--tv-cyan-text-light), var(--tv-cyan-text-dark));
     --tv-accent-text: light-dark(var(--tv-accent-text-light), var(--tv-accent-text-dark));
     --tv-up-text: light-dark(var(--tv-up-text-light), var(--tv-up-text-dark));
+    --tv-up-badge-text: light-dark(var(--tv-up-badge-text-light), var(--tv-up-badge-text-dark));
     --tv-down-text: light-dark(var(--tv-down-text-light), var(--tv-down-text-dark));
     --tv-purple-text: light-dark(var(--tv-purple-text-light), var(--tv-purple-text-dark));
     --tv-muted-badge-text: light-dark(var(--tv-muted-badge-text-light), var(--tv-muted-badge-text-dark));
@@ -389,10 +395,11 @@ dialog.tv-dialog::backdrop {
     flex: none;
   }
 
-  /* Sortable Table Header Buttons (layered so Tailwind v4 .text-right / .text-center utilities win cleanly) */
+  /* Sortable Table Header Buttons (border-collapse: separate so sticky column borders never detach on horizontal scroll) */
   table.tv-table {
     width: 100%;
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0;
     font-size: 11.5px;
   }
 
@@ -463,33 +470,34 @@ dialog.tv-dialog::backdrop {
 
   table.tv-table th.tv-sticky-col-right,
   table.tv-table td.tv-sticky-col-right {
-    padding-left: 14px;
-    border-left: 2px solid var(--tv-border);
+    padding-left: 12px;
+    border-left: 1px solid var(--tv-border);
+    box-shadow: -6px 0 8px -4px rgba(0, 0, 0, 0.28);
   }
 
   table.tv-table th.tv-sticky-col-left {
-    z-index: 4;
+    z-index: 30;
     background-color: var(--tv-bg-panel);
   }
 
   table.tv-table th.tv-sticky-col-right {
-    z-index: 4;
-    background-color: var(--tv-bg-elevated);
+    z-index: 30;
+    background-color: var(--tv-bg-panel);
   }
 
   table.tv-table td.tv-sticky-col-left {
-    z-index: 1;
+    z-index: 20;
     background-color: var(--tv-bg-panel);
   }
 
   table.tv-table td.tv-sticky-col-right {
-    z-index: 2;
-    background-color: var(--tv-bg-elevated);
+    z-index: 20;
+    background-color: var(--tv-bg-panel);
   }
 
   table.tv-table tbody tr:hover td.tv-sticky-col-left,
   table.tv-table tbody tr:hover td.tv-sticky-col-right {
-    background-color: var(--tv-hover);
+    background-color: var(--tv-bg-toolbar);
   }
 }
 

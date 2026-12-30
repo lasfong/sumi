@@ -358,7 +358,7 @@ impl PitUniverseTierCache {
             }
             let candles: Vec<Candle> = splits_slice
                 .iter()
-                .map(|b| b.to_core_candle(Interval::D1))
+                .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
                 .collect();
             staged_splits.push((key, ticker, symbol, candles));
         }
@@ -401,7 +401,7 @@ impl PitUniverseTierCache {
             };
             let mut raw_candles: Vec<Candle> = unadj_slice
                 .iter()
-                .map(|b| b.to_core_candle(Interval::D1))
+                .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
                 .collect();
             let sym_up = symbol.to_ascii_uppercase();
             if raw_candles.is_empty()
@@ -534,6 +534,8 @@ impl PitUniverseTierCache {
         }
         // Explicitly release all `1,500 × 280 × 2` intermediate Candle vectors BEFORE caching DTOs (`[P0-08]`)!
         drop(series);
+        store.shrink_sqlite_memory();
+        crate::release_unused_allocator_pages();
         initial_day_map.shrink_to_fit();
 
         let built = Arc::new(QuarterBucketEntry {

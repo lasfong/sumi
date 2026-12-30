@@ -1051,7 +1051,7 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
     };
     let qmv_target_set: std::collections::BTreeSet<String> =
         qmv_real_syms.iter().cloned().collect();
-    let mut preloaded_qmv = if bridge_ok && !qmv_target_set.is_empty() {
+    let preloaded_qmv = if bridge_ok && !qmv_target_set.is_empty() {
         bridge
             .preload_qmv_technical_metrics_series(&qmv_target_set, None)
             .unwrap_or_default()
@@ -1066,7 +1066,7 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
         .search_local_symbols("", None, 2_500)
         .map_err(|e| e.to_string())?;
 
-    let mut inputs = Vec::with_capacity(hits.len());
+    let mut candidate_hits = Vec::with_capacity(hits.len());
     for h in hits {
         if h.market_type == "index"
             || h.market_type == "futures"
@@ -1080,125 +1080,147 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
         let Ok(sym_key) = SymbolKey::parse(&h.ticker) else {
             continue;
         };
-        let Ok(adj_res) = store.query_bars(
-            &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Splits),
-            BarQueryMode::Init,
-            8_000,
-        ) else {
-            continue;
-        };
-        if adj_res.bars.len() < 40 {
-            continue;
-        };
-        let mut adj_candles: Vec<Candle> = adj_res
-            .bars
-            .iter()
-            .map(|b| b.to_core_candle(Interval::D1))
-            .collect();
-        drop(adj_res);
-        adj_candles.shrink_to_fit();
-
-        let raw_bars = store
-            .query_bars(
-                &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted),
-                BarQueryMode::Init,
-                8_000,
-            )
-            .map(|r| r.bars)
-            .unwrap_or_default();
-        let mut raw_candles: Vec<Candle> = raw_bars
-            .iter()
-            .map(|b| b.to_core_candle(Interval::D1))
-            .collect();
-        drop(raw_bars);
-        raw_candles.shrink_to_fit();
-
-        let venue_limit_pct = match h.exchange.as_str() {
-            "UPCOM" => 0.15,
-            "HNX" => 0.10,
-            _ => 0.07,
-        };
-
-        let sym_upper = sym_key.symbol.to_ascii_uppercase();
-        let mut qmv_real_by_ts = std::collections::HashMap::new();
-        if let Some(pts) = preloaded_qmv.remove(&sym_upper) {
-            qmv_real_by_ts.reserve(pts.len());
-            for pt in pts {
-                let ts_sec = pt.timestamp_ms.div_euclid(1_000);
-                let stars_est = match (pt.tmc, pt.tma20, pt.tma50, pt.dspi) {
-                    (Some(tmc), Some(t20), Some(t50), dspi_opt) => {
-                        let mut sc = 0.0_f64;
-                        if tmc > t20 {
-                            sc += 2.0;
-                        }
-                        if tmc > t50 {
-                            sc += 1.5;
-                        }
-                        if t20 >= t50 {
-                            sc += 1.0;
-                        }
-                        if dspi_opt.unwrap_or(0.0) > 0.0 {
-                            sc += 0.5;
-                        }
-                        Some(sc.clamp(0.0, 5.0))
-                    }
-                    _ => None,
-                };
-                let money_in = pt.tmc.zip(pt.tma20).is_some_and(|(tmc, t20)| tmc > t20);
-                qmv_real_by_ts.insert(
-                    ts_sec,
-                    sumi_core::backtest::QmvRealDailyObs {
-                        tmc: pt.tmc,
-                        tma20: pt.tma20,
-                        tma50: pt.tma50,
-                        dspi: pt.dspi,
-                        mpicp_all: pt.mpicp_all,
-                        trading_score: stars_est,
-                        money_in_today: money_in,
-                        reversal_up_t_plus: pt.dspi.is_some_and(|d| d > 0.0),
-                    },
-                );
-            }
-            qmv_real_by_ts.shrink_to_fit();
-        }
-
-        let mut pit_fundamentals: Vec<sumi_core::backtest::PitFundamentalObs> = pit_funda_by_sym
-            .remove(&sym_key.symbol)
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|r| sumi_core::backtest::PitFundamentalObs {
-                        fiscal_year: r.fiscal_year,
-                        fiscal_quarter: r.fiscal_quarter,
-                        public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
-                        eps_ttm: r.eps_ttm,
-                        eps_yoy_pct: r.eps_yoy_pct,
-                        roe_pct: r.roe_pct,
-                        net_profit_yoy_pct: r.net_profit_yoy_pct,
-                        dilution_pct: r.dilution_pct,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        pit_fundamentals.shrink_to_fit();
-
-        inputs.push(sumi_core::backtest::AutonomousSymbolInput {
-            ticker: h.ticker,
-            symbol: sym_key.symbol,
-            exchange: h.exchange,
-            venue_limit_pct,
-            adjusted_candles: adj_candles,
-            raw_unadjusted_candles: raw_candles,
-            qmv_real_by_ts,
-            pit_fundamentals,
-        });
+        candidate_hits.push((h.ticker, h.exchange, sym_key));
     }
+
+    let universe_has_pit_bctc = candidate_hits
+        .iter()
+        .filter(|(_, _, sym_key)| {
+            pit_funda_by_sym
+                .get(&sym_key.symbol)
+                .is_some_and(|rows| !rows.is_empty())
+        })
+        .count()
+        >= 50;
+
+    let expected_symbols = candidate_hits.len();
+    let mut hit_chunks = candidate_hits.chunks(64);
+    let sim = sumi_core::backtest::AutonomousTraderSim::build_from_symbol_batches(
+        &vni_candles,
+        pit_cfg,
+        universe_has_pit_bctc,
+        expected_symbols,
+        || {
+            let Some(chunk) = hit_chunks.next() else {
+                store.shrink_sqlite_memory();
+                return Ok(None);
+            };
+            let chunk_keys: Vec<SymbolKey> = chunk.iter().map(|(_, _, k)| k.clone()).collect();
+            let mut adj_map = store
+                .load_d1_bars_for_keys_chunk(&chunk_keys, Adjustment::Splits, None, 8_000)
+                .map_err(|e| e.to_string())?;
+            let mut raw_map = store
+                .load_d1_bars_for_keys_chunk(&chunk_keys, Adjustment::Unadjusted, None, 8_000)
+                .unwrap_or_default();
+
+            let mut batch_inputs = Vec::with_capacity(chunk.len());
+            for (ticker, exchange, sym_key) in chunk {
+                let tk_key = sym_key.ticker();
+                let Some(adj_bars) = adj_map.remove(&tk_key) else {
+                    continue;
+                };
+                if adj_bars.len() < 40 {
+                    continue;
+                }
+                let adj_candles: Vec<Candle> = adj_bars
+                    .into_iter()
+                    .map(|b| b.to_core_candle_unlabeled())
+                    .collect();
+                let raw_candles: Vec<Candle> = raw_map
+                    .remove(&tk_key)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| b.to_core_candle_unlabeled())
+                    .collect();
+
+                let venue_limit_pct = match exchange.as_str() {
+                    "UPCOM" => 0.15,
+                    "HNX" => 0.10,
+                    _ => 0.07,
+                };
+
+                let sym_upper = sym_key.symbol.to_ascii_uppercase();
+                let mut qmv_real_by_ts = std::collections::HashMap::new();
+                if let Some(pts) = preloaded_qmv.get(&sym_upper) {
+                    qmv_real_by_ts.reserve(pts.len());
+                    for pt in pts {
+                        let ts_sec = pt.timestamp_ms.div_euclid(1_000);
+                        let stars_est = match (pt.tmc, pt.tma20, pt.tma50, pt.dspi) {
+                            (Some(tmc), Some(t20), Some(t50), dspi_opt) => {
+                                let mut sc = 0.0_f64;
+                                if tmc > t20 {
+                                    sc += 2.0;
+                                }
+                                if tmc > t50 {
+                                    sc += 1.5;
+                                }
+                                if t20 >= t50 {
+                                    sc += 1.0;
+                                }
+                                if dspi_opt.unwrap_or(0.0) > 0.0 {
+                                    sc += 0.5;
+                                }
+                                Some(sc.clamp(0.0, 5.0))
+                            }
+                            _ => None,
+                        };
+                        let money_in = pt.tmc.zip(pt.tma20).is_some_and(|(tmc, t20)| tmc > t20);
+                        qmv_real_by_ts.insert(
+                            ts_sec,
+                            sumi_core::backtest::QmvRealDailyObs {
+                                tmc: pt.tmc,
+                                tma20: pt.tma20,
+                                tma50: pt.tma50,
+                                dspi: pt.dspi,
+                                mpicp_all: pt.mpicp_all,
+                                trading_score: stars_est,
+                                money_in_today: money_in,
+                                reversal_up_t_plus: pt.dspi.is_some_and(|d| d > 0.0),
+                            },
+                        );
+                    }
+                }
+
+                let pit_fundamentals: Vec<sumi_core::backtest::PitFundamentalObs> =
+                    pit_funda_by_sym
+                        .remove(&sym_key.symbol)
+                        .map(|rows| {
+                            rows.into_iter()
+                                .map(|r| sumi_core::backtest::PitFundamentalObs {
+                                    fiscal_year: r.fiscal_year,
+                                    fiscal_quarter: r.fiscal_quarter,
+                                    public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
+                                    eps_ttm: r.eps_ttm,
+                                    eps_yoy_pct: r.eps_yoy_pct,
+                                    roe_pct: r.roe_pct,
+                                    net_profit_yoy_pct: r.net_profit_yoy_pct,
+                                    dilution_pct: r.dilution_pct,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                batch_inputs.push(sumi_core::backtest::AutonomousSymbolInput {
+                    ticker: ticker.clone(),
+                    symbol: sym_key.symbol.clone(),
+                    exchange: exchange.clone(),
+                    venue_limit_pct,
+                    adjusted_candles: adj_candles,
+                    raw_unadjusted_candles: raw_candles,
+                    qmv_real_by_ts,
+                    pit_fundamentals,
+                });
+            }
+            Ok(Some(batch_inputs))
+        },
+    )?;
+
+    store.shrink_sqlite_memory();
     drop(store);
     drop(pit_funda_by_sym);
     drop(preloaded_qmv);
-    inputs.shrink_to_fit();
-
-    let sim = sumi_core::backtest::AutonomousTraderSim::new(&vni_candles, &inputs, pit_cfg);
-    drop(inputs);
+    drop(candidate_hits);
     drop(vni_candles);
+    sumi_data::release_unused_allocator_pages();
     Ok(sim)
 }

@@ -11634,12 +11634,26 @@ pub fn resolve_live_pit_dt1_dt2_tiers(
     feeds: &[PitUniverseFeedInput<'_>],
     cutoff_timestamp: Option<i64>,
 ) -> std::collections::HashMap<String, (QmvMoneyTier, bool)> {
+    if feeds.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let pit_table = PitQuarterlyUniverseTable::build(feeds, PitQuarterConfig::default());
+    resolve_live_pit_dt1_dt2_tiers_with_table(&pit_table, feeds, cutoff_timestamp)
+}
+
+/// Evaluates [`resolve_live_pit_dt1_dt2_tiers`] reusing a prebuilt [`PitQuarterlyUniverseTable`]
+/// across multi-checkpoint walk-forward loops (`[P1-PERF-04]`).
+#[must_use]
+pub fn resolve_live_pit_dt1_dt2_tiers_with_table(
+    pit_table: &PitQuarterlyUniverseTable,
+    feeds: &[PitUniverseFeedInput<'_>],
+    cutoff_timestamp: Option<i64>,
+) -> std::collections::HashMap<String, (QmvMoneyTier, bool)> {
     let mut out = std::collections::HashMap::with_capacity(feeds.len());
     if feeds.is_empty() {
         return out;
     }
 
-    let pit_table = PitQuarterlyUniverseTable::build(feeds, PitQuarterConfig::default());
     let mut max_ts = 0_i64;
     for f in feeds {
         let sl = match cutoff_timestamp {

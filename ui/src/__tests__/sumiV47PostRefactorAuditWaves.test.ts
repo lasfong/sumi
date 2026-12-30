@@ -28,6 +28,11 @@ import {
   wrapIndicatorPresentationAdapter,
 } from '../chart/indicators/registerAll'
 import {
+  qmvActiveMoneyIndicator,
+  qmvForeignFlowIndicator,
+  qmvStockBbIndicator,
+} from '../chart/indicators/qmvRealIndicators'
+import {
   sumiV4FlowPulseIndicator,
   sumiV4PaStructureIndicator,
 } from '../chart/indicators/sumiV4SignatureIndicators'
@@ -47,6 +52,7 @@ import { highlighter } from '../chart/overlays/proOverlays'
 import { CompanionHomePanel } from '../components/CompanionHomePanel'
 import { LAB_DOJO_THEME_OPTIONS, LabWorkspacePanel } from '../components/LabWorkspacePanel'
 import { LeftDrawingRail } from '../components/LeftDrawingRail'
+import { ReplayControlBar } from '../components/ReplayControlBar'
 import { RightWidgetBar } from '../components/RightWidgetBar'
 import { TopDownContextStrip } from '../components/TopDownContextStrip'
 import { TopHeader, resolveCloudSyncIndicatorMeta } from '../components/TopHeader'
@@ -2031,5 +2037,257 @@ describe('Sumi v4.7 Post-Refactor Audit — Wave D (0-Click Doraemi Cloud Sync L
     expect(headerOfflineHtml).toContain('data-cloud-status="offline"')
     expect(headerOfflineHtml).toContain('Ngoại tuyến')
     vi.useRealTimers()
+  })
+})
+
+describe('Sumi v4.7 Post-Refactor Audit — Wave E ([P1-VISION-05..07] & [P1-WCAG-09]: 32px Non-Overlapping Replay Strip, Sub-Pane Window Bar Clearance, Screener Sticky Column & WCAG AA Contrast)', () => {
+  it('[P1-WCAG-09] KLineViewport [ADJ] uses var(--tv-accent-text) (>= 5.3:1 Dark & Light) and TopDownContextStrip Yumeko RO uses var(--tv-up-badge-text) (>= 5.8:1 Light)', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+
+    const parseHexRgb = (hex: string): [number, number, number] => {
+      const clean = hex.replace('#', '')
+      return [
+        Number.parseInt(clean.slice(0, 2), 16),
+        Number.parseInt(clean.slice(2, 4), 16),
+        Number.parseInt(clean.slice(4, 6), 16),
+      ]
+    }
+    const relLum = ([r, g, b]: [number, number, number]): number => {
+      const lin = (c: number) => {
+        const s = c / 255
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+      }
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+    const blendRgbaOnRgb = (
+      fg: [number, number, number],
+      alpha: number,
+      bg: [number, number, number],
+    ): [number, number, number] => [
+      fg[0] * alpha + bg[0] * (1 - alpha),
+      fg[1] * alpha + bg[1] * (1 - alpha),
+      fg[2] * alpha + bg[2] * (1 - alpha),
+    ]
+    const contrastRatio = (a: [number, number, number], b: [number, number, number]): number => {
+      const l1 = relLum(a)
+      const l2 = relLum(b)
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+    }
+
+    // 1. Verify WCAG 2.1 contrast ratios for `[ADJ]` (`--tv-accent-text`) and `Yumeko RO` (`--tv-up-badge-text`)
+    const adjDarkBg = blendRgbaOnRgb(parseHexRgb('#2962FF'), 0.12, parseHexRgb('#1E222D'))
+    const adjLightBg = blendRgbaOnRgb(parseHexRgb('#2962FF'), 0.12, parseHexRgb('#F8F9FD'))
+    expect(contrastRatio(parseHexRgb('#60A5FA'), adjDarkBg)).toBeGreaterThanOrEqual(5.3)
+    expect(contrastRatio(parseHexRgb('#1D4ED8'), adjLightBg)).toBeGreaterThanOrEqual(5.3)
+
+    const yumekoLightBg = blendRgbaOnRgb([8, 153, 129], 0.16, parseHexRgb('#F8F9FD'))
+    const yumekoDarkBg = blendRgbaOnRgb([8, 153, 129], 0.16, parseHexRgb('#1E222D'))
+    expect(contrastRatio(parseHexRgb('#065F46'), yumekoLightBg)).toBeGreaterThanOrEqual(5.8)
+    expect(contrastRatio(parseHexRgb('#34D399'), yumekoDarkBg)).toBeGreaterThanOrEqual(6.5)
+
+    // 2. Verify `index.css` declares `--tv-up-badge-text` (`#065F46` light / `#34D399` dark)
+    const cssSrc = fs.readFileSync(path.resolve(__dirname, '../index.css'), 'utf8')
+    expect(cssSrc).toContain('--tv-up-badge-text-light: #065F46;')
+    expect(cssSrc).toContain('--tv-up-badge-text-dark: #34D399;')
+
+    // 3. SSR verify `KLineViewport` `[ADJ]` button uses `var(--tv-accent-text)` (0 `color:var(--tv-accent)`)
+    const basePane = useWorkspaceStore.getState().panes[0]!
+    const viewportAdjHtml = renderSsrWithStorePatch(
+      React.createElement(KLineViewport, {
+        pane: { ...basePane, ticker: 'HOSE:FPT', interval: '1D', adjustment: 'splits' },
+        isActive: true,
+        isMultiPane: false,
+        gridLayout: '1',
+        onActivate: () => {},
+      }),
+      { uiMode: 'pro', replay: null },
+    )
+    expect(viewportAdjHtml).toContain('>ADJ</button>')
+    expect(viewportAdjHtml).toContain(';color:var(--tv-accent-text)"')
+    expect(viewportAdjHtml).not.toMatch(/(?:;|")color:var\(--tv-accent\)(?:;|")/)
+
+    // 4. SSR verify `TopDownContextStrip` `Yumeko RO` badge uses `var(--tv-up-badge-text)`
+    const stripHtml = renderSsrWithStorePatch(React.createElement(TopDownContextStrip), {
+      uiMode: 'pro',
+      replay: null,
+      yumekoStatus: {
+        available: true,
+        sqlitePath: '/tmp/mock-yumeko.sqlite',
+        qmvSharedPath: null,
+        latestAsOfDates: ['2026-12-30'],
+        qmvTechnicalSymbols: 470,
+        qmvActiveMoneySymbols: 470,
+        qmvForeignFlowSymbols: 470,
+        valuationSymbols: 470,
+        dnseHistorySymbols: 470,
+        macroObservationsCount: 120,
+        portfolioSnapshotsCount: 5,
+        watchlistSymbolsCount: 18,
+        note: 'OK',
+      },
+    })
+    expect(stripHtml).toContain('Yumeko RO')
+    expect(stripHtml).toContain('color:var(--tv-up-badge-text)')
+  })
+
+  it('[P1-VISION-06] draws all sub-pane badges (qmvRealIndicators, fundamentalIndicators & SUMI_V4_FLOW_PULSE via registerAll proxy) at by >= 30 (>= 29) cleanly below [↑ ↓ ⌄ ⤢ ×]', () => {
+    const createSpyCtx = () => {
+      const roundRects: Array<{ x: number; y: number; w: number; h: number }> = []
+      const texts: Array<{ text: string; x: number; y: number }> = []
+      const ctx = {
+        font: '',
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        textAlign: 'left' as CanvasTextAlign,
+        textBaseline: 'middle' as CanvasTextBaseline,
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        closePath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        arc: vi.fn(),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        fillRect: vi.fn(),
+        measureText: (txt: string) => ({ width: txt.length * 6.2 }),
+        roundRect: (x: number, y: number, w: number, h: number) => {
+          roundRects.push({ x, y, w, h })
+        },
+        fillText: (text: string, x: number, y: number) => {
+          texts.push({ text: String(text), x, y })
+        },
+      } as unknown as CanvasRenderingContext2D
+      return { ctx, roundRects, texts }
+    }
+
+    // 1. `qmvRealIndicators` (`QMV_STOCK_BB`, `QMV_ACTIVE_MONEY` real + missing, `QMV_FOREIGN_FLOW` real + missing)
+    for (const [ind, result] of [
+      [qmvStockBbIndicator, [{ isReal: 1, tmc: 25 }]],
+      [qmvActiveMoneyIndicator, [{ isReal: 1, shark: 45, wolf: 30 }]],
+      [qmvActiveMoneyIndicator, [{ isReal: 0 }]],
+      [qmvForeignFlowIndicator, [{ isReal: 1, netValue: 120 }]],
+      [qmvForeignFlowIndicator, [{ isReal: 0 }]],
+    ] as const) {
+      const { ctx, roundRects, texts } = createSpyCtx()
+      ind.draw?.({
+        ctx,
+        bounding: { left: 0, top: 0, right: 780, bottom: 96, width: 780, height: 96 },
+        indicator: { result, extendData: { ticker: 'HOSE:FPT' } },
+      } as never)
+      expect(roundRects.length).toBe(1)
+      expect(roundRects[0]!.y).toBeGreaterThanOrEqual(30)
+      expect(texts[0]!.y).toBeGreaterThanOrEqual(38.5)
+    }
+
+    // 2. `fundamentalIndicators` (`FIN_PE` & `FIN_PB`)
+    for (const ind of [finPeIndicator, finPbIndicator]) {
+      const { ctx, roundRects, texts } = createSpyCtx()
+      ind.draw?.({
+        ctx,
+        bounding: { left: 0, top: 0, right: 780, bottom: 88, width: 780, height: 88 },
+        indicator: {
+          result: [{ val: 14.6, hasData: 1 }],
+          extendData: { ticker: 'HOSE:FPT' },
+        },
+      } as never)
+      expect(roundRects.length).toBe(1)
+      expect(roundRects[0]!.y).toBeGreaterThanOrEqual(30)
+      expect(texts[0]!.y).toBeGreaterThanOrEqual(38.5)
+    }
+
+    // 3. `SUMI_V4_FLOW_PULSE` via `wrapIndicatorPresentationAdapter` at BOTH 620px (< 720px) and 960px (>= 720px)
+    const wrappedFlow = wrapIndicatorPresentationAdapter(sumiV4FlowPulseIndicator)
+    const mockFlowPt = {
+      tmc: 22.5,
+      tma20: 18.0,
+      tma50: 14.2,
+      em03: 1.4,
+      em05: 1.1,
+      mpicpV4: 58,
+      rs20VsVnindexPct: 6.4,
+      priorityScore: 84,
+      bbProvenance: 'qmv_real' as const,
+      bbStatus: 'TienKhoe' as const,
+      supplyDryupBull: false,
+      stealthAccumulation: false,
+      retailFomoVeto: false,
+      demandConfirmPulse: true,
+      climaxWarn: false,
+    }
+    for (const paneW of [620, 960]) {
+      const { ctx, roundRects, texts } = createSpyCtx()
+      wrappedFlow.draw?.({
+        ctx,
+        chart: { getVisibleRange: () => ({ from: 0, to: 1 }) },
+        xAxis: { convertToPixel: (i: number) => 40 + i * 24 },
+        yAxis: { convertToPixel: () => 52 },
+        bounding: { left: 0, top: 0, right: paneW, bottom: 84, width: paneW, height: 84 },
+        indicator: {
+          paneId: 'pane_sumi_v4_flow',
+          visible: true,
+          result: [mockFlowPt, mockFlowPt],
+          extendData: { ticker: 'HOSE:FPT', isMultiPane: false },
+        },
+      } as never)
+      expect(roundRects.length).toBe(1)
+      expect(roundRects[0]!.y).toBe(30)
+      expect(texts.length).toBe(1)
+      expect(texts[0]!.y).toBe(38.5)
+    }
+  })
+
+  it('[P1-VISION-05 & P1-VISION-07] renders ReplayControlBar as a dedicated 32px non-overlapping strip without 1280px ticker/date truncation, relocates Toast to bottom-left, and widens opaque Screener sticky forensic column without [U3 clipping', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+
+    // 1. `ReplayControlBar` renders a dedicated `h-[32px]` toolbar strip (`0px` absolute canvas overlay or `h-0` overlap)
+    //    and shows full `FPT · 1D · 412/1200 · 14/06/2019` with `BAR REPLAY` hidden `< 1400px` and date picker hidden `< 1520px`!
+    const cutMs = Date.parse('2019-06-14T02:00:00Z')
+    const replayHtml = renderSsrWithStorePatch(
+      React.createElement(ReplayControlBar, { dockPosition: 'bottom-strip' }),
+      {
+        replay: {
+          active: true,
+          status: 'Paused',
+          ticker: 'HOSE:FPT',
+          interval: '1D',
+          cursorIndex: 411,
+          totalBars: 1200,
+          cutoffTimestampMs: cutMs,
+          speedMultiplier: 1,
+          visibleBars: [],
+          steppedBar: null,
+          broker: null,
+        },
+      },
+    )
+    expect(replayHtml).toContain('h-[32px]')
+    expect(replayHtml).toContain('background-color:var(--tv-bg-toolbar)')
+    expect(replayHtml).not.toContain('absolute bottom-8')
+    expect(replayHtml).not.toContain('h-0 w-full overflow-visible')
+    expect(replayHtml).toContain('>FPT</strong>')
+    expect(replayHtml).toContain('>1D</span>')
+    expect(replayHtml).toContain('412/1200')
+    expect(replayHtml).toContain('14/06/2019')
+    expect(replayHtml).toContain('hidden min-[1400px]:inline">BAR REPLAY')
+    expect(replayHtml).toContain('hidden min-[1520px]:inline-flex')
+
+    // 2. `App.tsx` places `workstation-toast-stack` at `fixed bottom-4 left-[54px] z-50` and `ReplayControlBar` as `bottom-strip`
+    const appSrc = fs.readFileSync(path.resolve(__dirname, '../App.tsx'), 'utf8')
+    expect(appSrc).toContain('fixed bottom-4 left-[54px] z-50')
+    expect(appSrc).not.toContain('fixed top-11 left-1/2')
+    expect(appSrc).toContain('<ReplayControlBar dockPosition="bottom-strip" />')
+    expect(appSrc).not.toContain('dockPosition="bottom-overlay"')
+
+    // 3. `StockScreenerTab` sticky right column uses `min-w-[256px] w-[256px]` (no `max-w-[224px]`) and keeps `[U3]` intact
+    const screenerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../components/dock/StockScreenerTab.tsx'),
+      'utf8',
+    )
+    expect(screenerSrc).toContain('min-w-[256px] w-[256px] whitespace-nowrap')
+    expect(screenerSrc).not.toContain('max-w-[224px]')
   })
 })

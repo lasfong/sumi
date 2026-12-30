@@ -26,7 +26,7 @@ export default defineConfig({
     target: 'esnext',
     outDir: 'dist',
     emptyOutDir: true,
-    chunkSizeWarningLimit: 850,
+    chunkSizeWarningLimit: 750,
     rollupOptions: {
       output: {
         manualChunks(id) {
@@ -46,27 +46,52 @@ export default defineConfig({
           if (normId.includes('node_modules/lucide-react')) {
             return 'vendor-icons'
           }
-          if (normId.includes('/src/api/webFallback')) {
-            return 'web-fallback'
-          }
           if (
-            normId.includes('/src/chart/indicators/') ||
-            normId.includes('/src/chart/overlays/')
-          ) {
-            return 'chart-indicators'
-          }
-          if (
+            normId.includes('/src/types/') ||
             normId.includes('/src/utils/') ||
             normId.includes('/src/chart/periods') ||
             normId.includes('/src/chart/themes') ||
             normId.includes('/src/chart/heikinAshi') ||
             normId.includes('/src/chart/subPaneWindowBudget') ||
-            normId.includes('/src/chart/klineDrawingPersistence') ||
+            normId.includes('/src/chart/liveBarPulseBus') ||
             normId.includes('/src/store/indicatorTemplatesCatalog') ||
             normId.includes('/src/store/layoutGeometryPersistence') ||
             normId.includes('/src/store/companionChatHelpers')
           ) {
             return 'core-domain'
+          }
+          if (normId.includes('/src/api/webFallback')) {
+            return 'web-fallback'
+          }
+          if (
+            normId.includes('/src/api/tauri') ||
+            normId.includes('/src/store/workspaceStore') ||
+            normId.includes('/src/chart/crosshairBus') ||
+            normId.includes('/src/chart/drawingSyncBus')
+          ) {
+            return 'api-store'
+          }
+          if (
+            normId.includes('/src/chart/indicators/') ||
+            normId.includes('/src/chart/overlays/') ||
+            normId.includes('/src/chart/klineDrawingPersistence') ||
+            normId.includes('/src/chart/drawingIcons')
+          ) {
+            return 'chart-indicators'
+          }
+          if (
+            normId.includes('/src/chart/KLineViewport') ||
+            normId.includes('/src/components/ChartContextMenu') ||
+            normId.includes('/src/components/FloatingDrawingToolbar')
+          ) {
+            return 'chart-viewport'
+          }
+          if (
+            normId.includes('/src/components/dock/StockScreenerTab') ||
+            normId.includes('/src/components/dock/MarketBreadthRrgTab') ||
+            normId.includes('/src/components/dock/RealPortfolioAndForensicsTab')
+          ) {
+            return 'trading-dock'
           }
           return undefined
         },

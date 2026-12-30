@@ -4063,7 +4063,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             )}
             <span
               className="px-1 py-0 rounded text-[10px] font-semibold"
-              style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
+              style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent-text)' }}
             >
               {pane.interval === '1h' ? '1H' : pane.interval === '4h' ? '4H' : pane.interval}
             </span>
@@ -4099,7 +4099,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 }}
                 className="px-1 py-0 rounded text-[10px] border-0 cursor-pointer bg-transparent min-h-[20px]"
                 style={{
-                  color: pane.interval === iv ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                  color: pane.interval === iv ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                   backgroundColor: pane.interval === iv ? 'var(--tv-accent-soft)' : 'transparent',
                   fontWeight: pane.interval === iv ? 600 : 400,
                 }}
@@ -4130,7 +4130,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 style={{
                   backgroundColor: isCandleMaximized ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: isCandleMaximized ? 'var(--tv-accent)' : 'transparent',
-                  color: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                  color: isCandleMaximized ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                 }}
               >
                 {isCandleMaximized ? (
@@ -4718,7 +4718,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 style={{
                   backgroundColor: isCandleMaximized ? 'var(--tv-accent-soft)' : 'var(--tv-bg-elevated)',
                   borderColor: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-border)',
-                  color: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                  color: isCandleMaximized ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                 }}
               >
                 {isCandleMaximized ? (
@@ -4800,7 +4800,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 style={{
                   backgroundColor: isCandleMaximized ? 'var(--tv-accent-soft)' : 'var(--tv-bg-elevated)',
                   borderColor: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-border)',
-                  color: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                  color: isCandleMaximized ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                 }}
               >
                 {isCandleMaximized ? (
@@ -4872,7 +4872,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
-            className={`absolute z-15 inline-flex items-center gap-0.5 px-0.5 ${sub.collapsed ? 'py-0' : 'py-0.5'} rounded select-none`}
+            className="absolute z-15 inline-flex items-center gap-0.5 px-0.5 py-0 rounded select-none"
             style={{
               top: `${sub.collapsed ? Math.max(0, sub.topPx) : Math.max(1, sub.topPx + 1)}px`,
               right: `${sub.rightPx}px`,
@@ -4936,7 +4936,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               }}
               className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
               style={{
-                color: sub.collapsed ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                color: sub.collapsed ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
               }}
             >
               {sub.collapsed ? (
@@ -4962,7 +4962,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               onClick={() => toggleChartSubPaneMaximized(pane.slotId, sub.paneId)}
               className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
               style={{
-                color: sub.isMaximized ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                color: sub.isMaximized ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
               }}
             >
               {sub.isMaximized ? (
@@ -5366,10 +5366,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               style={{
                 backgroundColor:
                   curAdj === 'splits'
-                    ? 'color-mix(in srgb, var(--tv-accent) 18%, var(--tv-bg-panel))'
+                    ? 'color-mix(in srgb, var(--tv-accent) 12%, var(--tv-bg-panel))'
                     : 'var(--tv-bg-panel)',
                 borderColor: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-border)',
-                color: curAdj === 'splits' ? 'var(--tv-accent)' : 'var(--tv-warn-text)',
+                color: curAdj === 'splits' ? 'var(--tv-accent-text)' : 'var(--tv-warn-text)',
               }}
               title={
                 curAdj === 'splits'

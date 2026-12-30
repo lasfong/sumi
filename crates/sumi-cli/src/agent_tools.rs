@@ -659,7 +659,7 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
             .unwrap_or(fallback_grp);
         let candles: Vec<Candle> = bar_slice
             .iter()
-            .map(|b| b.to_core_candle(Interval::D1))
+            .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
             .collect();
         let mut raw_candles: Vec<Candle> = if use_historical_pit {
             let ubars = match d1_unadj_batch.remove(&tk_key) {
@@ -680,7 +680,7 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
             };
             uslice
                 .iter()
-                .map(|b| b.to_core_candle(Interval::D1))
+                .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
                 .collect()
         } else {
             Vec::new()
@@ -1089,20 +1089,36 @@ pub fn build_advisor_context_and_diagnosis(
         }
         if let Some(ref st) = store {
             match evaluate_market_store_corporate_safety(st, &sym.symbol, as_of) {
-                Ok(aud) => (
-                    aud.anti_delisting.passed,
-                    format!(
-                        "{:?} ({})",
-                        aud.beneish.zone,
-                        aud.beneish
-                            .m_score
-                            .map_or_else(|| aud.forensic_tier.clone(), |v| format!("{v:.2}"))
-                    ),
-                ),
-                Err(_) => (true, "insufficient_data".to_owned()),
+                Ok(aud) => {
+                    let beneish_txt = if aud.forensic_tier == "exempt_financial" {
+                        "Miễn trừ nhóm Tài chính/Ngân hàng".to_owned()
+                    } else if !aud.data_available
+                        || aud.forensic_tier == "insufficient_data"
+                        || aud.beneish.zone == sumi_yumeko_bridge::BeneishZone::InsufficientData
+                    {
+                        "Chưa đủ BCTC 3 bảng".to_owned()
+                    } else {
+                        let zone_vi = match aud.beneish.zone {
+                            sumi_yumeko_bridge::BeneishZone::Safe => "Vùng xanh · An toàn",
+                            sumi_yumeko_bridge::BeneishZone::GreyWatch => "Vùng xám · Theo dõi",
+                            sumi_yumeko_bridge::BeneishZone::ManipulationRisk => {
+                                "Vùng đỏ · Cảnh báo rủi ro"
+                            }
+                            sumi_yumeko_bridge::BeneishZone::InsufficientData => {
+                                "Chưa đủ BCTC 3 bảng"
+                            }
+                        };
+                        match aud.beneish.m_score {
+                            Some(v) => format!("{zone_vi} ({v:.2})"),
+                            None => zone_vi.to_owned(),
+                        }
+                    };
+                    (aud.anti_delisting.passed, beneish_txt)
+                }
+                Err(_) => (true, "Chưa đủ BCTC 3 bảng".to_owned()),
             }
         } else {
-            (true, "insufficient_data".to_owned())
+            (true, "Chưa đủ BCTC 3 bảng".to_owned())
         }
     };
 
@@ -1187,6 +1203,19 @@ pub fn build_advisor_context_and_diagnosis(
             );
         }
     }
+    let humanize_macro_sentiment_vi = |code: &str| -> String {
+        match code.trim() {
+            "EXTREME_PANIC_WASHOUT" => "Rũ bỏ hoảng loạn tột độ".to_owned(),
+            "HEALTHY_ACCUMULATION" => "Tích lũy & Hồi phục lành mạnh".to_owned(),
+            "BROAD_EXPANSION" => "Lan tỏa đồng thuận sóng tăng".to_owned(),
+            "OVERHEATED_SATURATION" => "Bão hòa quá nhiệt".to_owned(),
+            "POST_DISTRIBUTION_BULL_TRAP" => "Bẫy phân phối đỉnh".to_owned(),
+            "BEARISH_CONTRACTION" => "Thu hẹp suy yếu".to_owned(),
+            "BLIND_MASKED" => "Khóa ẩn danh Thi Mù".to_owned(),
+            other => other.to_owned(),
+        }
+    };
+    let nine_ball_sentiment_vi = humanize_macro_sentiment_vi(&nine_ball_sentiment);
     if !blind_mode
         && !is_deriv_t0
         && (nine_ball_code == "0/3" || guard_change_alert)
@@ -1198,7 +1227,7 @@ pub fn build_advisor_context_and_diagnosis(
         diag.fox_advocate_warnings.insert(
             0,
             format!(
-                "CỔNG VĨ MÔ 9 QUẢ BÓNG KHÓA CỨNG ({nine_ball_code} · {nine_ball_sentiment}): Tuyệt đối không mở mua cổ phiếu cơ sở khi thị trường chung khóa trần 0/3 hoặc Đổi gác!"
+                "CỔNG VĨ MÔ 9 QUẢ BÓNG KHÓA CỨNG ({nine_ball_code} · {nine_ball_sentiment_vi}): Tuyệt đối không mở mua cổ phiếu cơ sở khi thị trường chung khóa trần 0/3 hoặc Đổi gác!"
             ),
         );
     }
@@ -1361,7 +1390,13 @@ pub fn build_advisor_context_and_diagnosis(
     let exp_label = if blind_mode {
         "Khóa Ẩn Danh Phòng Thi Mù".to_owned()
     } else {
-        format!("{nine_ball_code} ({nine_ball_sentiment})")
+        format!("{nine_ball_code} ({nine_ball_sentiment_vi})")
+    };
+
+    let star_mom_vi = match diag.qmv_blackbox.star_momentum {
+        sumi_core::indicators::QmvStarMomentum::TotHon => "Khỏe hơn TT",
+        sumi_core::indicators::QmvStarMomentum::OnDinh => "Ngang bằng TT",
+        sumi_core::indicators::QmvStarMomentum::KemHon => "Kém hơn TT",
     };
 
     let ctx = OfflineAdvisorContext {
@@ -1378,7 +1413,7 @@ pub fn build_advisor_context_and_diagnosis(
         optimal_fixed_r: swing_r,
         cycle_node_label: format!("{:?}", diag.qmv_cycle.node),
         blackbox_stars: diag.qmv_blackbox.stars,
-        blackbox_momentum: format!("{:?}", diag.qmv_blackbox.star_momentum),
+        blackbox_momentum: star_mom_vi.to_owned(),
         vpa_state_label: diag.qmv_vpa.vpa_state.label_vi().to_owned(),
         medio_trend_label: format!("{:?}", diag.pa_medio.trend),
         medio_keylevel: if is_deriv_t0 {

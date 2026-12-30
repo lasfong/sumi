@@ -516,13 +516,18 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
                     "ACCUMULATE_1_3" => ("SUMI_V4", "LONG"),
                     _ => (if is_t0 { "S11" } else { "SUMI_V4" }, "LONG"),
                 };
+                let star_mom_vi = match diag.qmv_blackbox.star_momentum {
+                    sumi_core::indicators::QmvStarMomentum::TotHon => "Khỏe hơn TT",
+                    sumi_core::indicators::QmvStarMomentum::OnDinh => "Ngang bằng TT",
+                    sumi_core::indicators::QmvStarMomentum::KemHon => "Kém hơn TT",
+                };
                 let ctx = OfflineAdvisorContext {
                     display_symbol: disp.clone(),
                     interval: iv_in.clone(),
                     as_of_label: format!("Replay #{}", replay_candles.len()),
                     blind_drill_unrevealed: blind,
                     is_derivatives_t0: is_t0,
-                    exposure_ceiling_label: "Causal Replay Lock".to_owned(),
+                    exposure_ceiling_label: "Khóa nhân quả Replay".to_owned(),
                     guard_change_cash_alert: false,
                     corporate_safe: true,
                     beneish_label: "Masked".to_owned(),
@@ -530,7 +535,7 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
                     optimal_fixed_r: diag.fox_dna.optimal_fixed_r,
                     cycle_node_label: format!("{:?}", diag.qmv_cycle.node),
                     blackbox_stars: diag.qmv_blackbox.stars,
-                    blackbox_momentum: format!("{:?}", diag.qmv_blackbox.star_momentum),
+                    blackbox_momentum: star_mom_vi.to_owned(),
                     vpa_state_label: diag.qmv_vpa.vpa_state.label_vi().to_owned(),
                     medio_trend_label: format!("{:?}", diag.pa_medio.trend),
                     medio_keylevel: if is_t0 {
@@ -2221,11 +2226,10 @@ pub async fn forward_scorecard_seal_single_cmd(
     }
 
     let data_dir = state.data_dir.clone();
-    let mkt_db = state.market_store.path().to_path_buf();
+    let store = state.market_store.clone();
     let sym = parse_symbol_key_flexible(&ticker).map_err(DesktopError::Validation)?;
     let actor = source_actor.unwrap_or_else(|| "copilot_manual".to_owned());
     tokio::task::spawn_blocking(move || {
-        let store = sumi_data::SqliteMarketStore::open(&mkt_db)?;
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         mem.seal_single_symbol_shadow_entry(&store, &sym.ticker(), &actor, as_of_date.as_deref())
@@ -2241,10 +2245,9 @@ pub async fn forward_scorecard_settle_now_cmd(
     seal_mode: Option<String>,
 ) -> DesktopResult<usize> {
     let data_dir = state.data_dir.clone();
-    let mkt_db = state.market_store.path().to_path_buf();
+    let store = state.market_store.clone();
     let mode = seal_mode.unwrap_or_else(|| "live_eod".to_owned());
     tokio::task::spawn_blocking(move || {
-        let store = sumi_data::SqliteMarketStore::open(&mkt_db)?;
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
         mem.settle_forward_shadow_outcomes(&store, &mode)
@@ -2258,14 +2261,22 @@ pub async fn forward_scorecard_settle_now_cmd(
 pub async fn forward_scorecard_run_60d_audit_cmd(
     state: State<'_, AppState>,
 ) -> DesktopResult<ForwardScorecardDashboardDto> {
+    forward_scorecard_run_60d_audit_with_state(&state).await
+}
+
+pub async fn forward_scorecard_run_60d_audit_with_state(
+    state: &AppState,
+) -> DesktopResult<ForwardScorecardDashboardDto> {
     let data_dir = state.data_dir.clone();
-    let mkt_db = state.market_store.path().to_path_buf();
+    let store = state.market_store.clone();
     tokio::task::spawn_blocking(move || {
-        let store = sumi_data::SqliteMarketStore::open(&mkt_db)?;
         let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
             .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        mem.run_60d_walkforward_shadow_audit(&store)
-            .map_err(|e| DesktopError::Validation(e.to_string()))
+        let res = mem
+            .run_60d_walkforward_shadow_audit(&store)
+            .map_err(|e| DesktopError::Validation(e.to_string()));
+        sumi_data::release_unused_allocator_pages();
+        res
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?

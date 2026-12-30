@@ -2564,18 +2564,25 @@ pub fn synthesize_offline_advisor_reply(
 
     let humanize_beneish = |raw: &str| -> String {
         let t = raw.trim();
-        if t.contains("exempt_financial") {
+        if t.contains("exempt_financial") || t.contains("FinancialInstitutionExempt") {
             "Miễn trừ nhóm Tài chính/Ngân hàng".to_owned()
-        } else if t.eq_ignore_ascii_case("insufficient_data") {
+        } else if t.eq_ignore_ascii_case("insufficient_data")
+            || t.contains("InsufficientData")
+            || t.contains("(insufficient_data)")
+        {
             "Chưa đủ BCTC 3 bảng".to_owned()
         } else if t.eq_ignore_ascii_case("Masked") || t.eq_ignore_ascii_case("N/A") {
             "Không áp dụng".to_owned()
         } else {
-            t.replace("Safe (", "An toàn (")
-                .replace("Clean (", "An toàn (")
-                .replace("LikelyNonManipulator (", "An toàn (")
+            t.replace("GreyWatch (", "Vùng xám · Theo dõi (")
+                .replace("GreyTheo dõi (", "Vùng xám · Theo dõi (")
+                .replace("Grey (", "Vùng xám · Theo dõi (")
+                .replace("ManipulationRisk (", "Vùng đỏ · Cảnh báo rủi ro (")
+                .replace("Red (", "Vùng đỏ · Cảnh báo rủi ro (")
+                .replace("Safe (", "Vùng xanh · An toàn (")
+                .replace("Clean (", "Vùng xanh · An toàn (")
+                .replace("LikelyNonManipulator (", "Vùng xanh · An toàn (")
                 .replace("Watch (", "Theo dõi (")
-                .replace("ManipulationRisk (", "Cảnh báo rủi ro (")
         }
     };
     let humanize_trend = |raw: &str| -> String {
@@ -2612,17 +2619,32 @@ pub fn synthesize_offline_advisor_reply(
     };
     let humanize_momentum = |raw: &str| -> String {
         match raw.trim() {
+            "KemHon" => "Kém hơn TT".to_owned(),
+            "KhoeHon" | "TotHon" => "Khỏe hơn TT".to_owned(),
+            "NgangBang" | "OnDinh" => "Ngang bằng TT".to_owned(),
             "Accelerating" | "Rising" => "Động lượng tăng tốc".to_owned(),
             "Steady" | "Flat" => "Duy trì ổn định".to_owned(),
             "Cooling" | "Decelerating" | "Falling" => "Động lượng hạ nhiệt".to_owned(),
             other => other.to_owned(),
         }
     };
+    let humanize_exposure_ceiling = |raw: &str| -> String {
+        raw.trim()
+            .replace("EXTREME_PANIC_WASHOUT", "Rũ bỏ hoảng loạn tột độ")
+            .replace("HEALTHY_ACCUMULATION", "Tích lũy & Hồi phục lành mạnh")
+            .replace("BROAD_EXPANSION", "Lan tỏa đồng thuận sóng tăng")
+            .replace("OVERHEATED_SATURATION", "Bão hòa quá nhiệt")
+            .replace("POST_DISTRIBUTION_BULL_TRAP", "Bẫy phân phối đỉnh")
+            .replace("BEARISH_CONTRACTION", "Thu hẹp suy yếu")
+            .replace("BLIND_MASKED", "Khóa ẩn danh Thi Mù")
+            .replace("Causal Replay Lock", "Khóa nhân quả Replay")
+    };
 
     let beneish_vi = humanize_beneish(&ctx.beneish_label);
     let cycle_vi = humanize_cycle(&ctx.cycle_node_label);
     let mom_vi = humanize_momentum(&ctx.blackbox_momentum);
     let mtrend_vi = humanize_trend(&ctx.medio_trend_label);
+    let ceil_vi = humanize_exposure_ceiling(&ctx.exposure_ceiling_label);
 
     let safety_line = if ctx.blind_drill_unrevealed {
         "- **Chế độ Luyện Mù (`Anti-Spoiler`):** Đã khóa ẩn danh tính mã gốc & BCTC cơ bản; đánh giá 100% thuần cấu trúc nhân quả `<= cutoff`.".to_owned()
@@ -2763,7 +2785,7 @@ pub fn synthesize_offline_advisor_reply(
         sym = ctx.display_symbol,
         iv = ctx.interval,
         as_of = ctx.as_of_label,
-        ceil = ctx.exposure_ceiling_label,
+        ceil = ceil_vi,
         guard = if ctx.guard_change_cash_alert {
             "— **CẢNH BÁO ĐỔI GÁC!**"
         } else {

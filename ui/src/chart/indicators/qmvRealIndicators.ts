@@ -70,10 +70,10 @@ function drawProvenanceBadge(
   ctx.font = '600 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
   const tw = ctx.measureText(label).width
   const bw = tw + 12
-  const placeBelowWindowBar = boundingHeight >= 42
-  const rightInset = placeBelowWindowBar ? 8 : 114
+  const placeBelowWindowBar = boundingHeight >= 48
+  const rightInset = placeBelowWindowBar ? 8 : 140
   const bx = Math.max(6, boundingWidth - bw - rightInset)
-  const by = placeBelowWindowBar ? 22 : 4
+  const by = placeBelowWindowBar ? (tone === 'missing' ? 32 : 30) : 4
   const bg =
     tone === 'real'
       ? isLight

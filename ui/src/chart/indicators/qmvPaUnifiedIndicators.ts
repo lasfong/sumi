@@ -1969,8 +1969,9 @@ export const qmvBlackboxProxyV2Indicator: IndicatorTemplate<AsymmetricProxyPt> =
     ctx.font = '600 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
     const tw = ctx.measureText(label).width
     const bw = Math.min(bounding.width - 18, tw + 12)
-    const bx = Math.max(6, bounding.width - bw - 12)
-    const by = 5
+    const placeBelowWindowBar = bounding.height >= 48
+    const bx = Math.max(6, bounding.width - bw - (placeBelowWindowBar ? 10 : 140))
+    const by = placeBelowWindowBar ? 30 : 5
     ctx.fillStyle = fomo ? 'rgba(242, 54, 69, 0.18)' : 'rgba(41, 98, 255, 0.16)'
     ctx.strokeStyle = fomo ? '#F23645' : '#2962FF'
     ctx.lineWidth = 1

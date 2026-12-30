@@ -84,6 +84,7 @@ function createSumiV4FlowCtxProxy(
   shiftRightPx: number,
   suppressHudPill = false,
 ): CanvasRenderingContext2D {
+  const hudRowY = 30
   return new Proxy(ctx, {
     get(target, prop) {
       if (prop === 'measureText') {
@@ -98,9 +99,9 @@ function createSumiV4FlowCtxProxy(
           radii?: number | DOMPointInit | Array<number | DOMPointInit>,
         ) => {
           if (suppressHudPill) return
-          const isHudPill = shiftHudPillToSecondRow && y < 18
+          const isHudPill = shiftHudPillToSecondRow && y < 26
           const adjX = isHudPill ? x + shiftRightPx : x
-          const adjY = isHudPill ? 22 : y
+          const adjY = isHudPill ? hudRowY : y
           return target.roundRect(adjX, adjY, w, h, radii as number)
         }
       }
@@ -108,9 +109,9 @@ function createSumiV4FlowCtxProxy(
         return (text: string, x: number, y: number, maxWidth?: number) => {
           if (suppressHudPill) return
           const clean = normalizeSumiV4ProvenanceCopy(String(text))
-          const isHudText = shiftHudPillToSecondRow && y < 22
+          const isHudText = shiftHudPillToSecondRow && y < 34
           const adjX = isHudText ? x + shiftRightPx : x
-          const adjY = isHudText ? 22 + 8.5 : y
+          const adjY = isHudText ? hudRowY + 8.5 : y
           if (typeof maxWidth === 'number') {
             return target.fillText(clean, adjX, adjY, maxWidth)
           }
@@ -566,13 +567,12 @@ export function wrapIndicatorPresentationAdapter<D = unknown, C = unknown, E = u
         if (params.bounding.height < 44) {
           return false
         }
-        // On compact mini-sub-panes (`< 68px` height or `< 560px` width, e.g. 4-Grid), keep the
+        // On compact mini-sub-panes (`< 64px` height or `< 560px` width, e.g. 4-Grid), keep the
         // Money-Box Cloud + bottom `EM03 × VPA` pulse strip while suppressing the Row-2 HUD pill.
-        const suppressHudPill = params.bounding.height < 68 || rawWidth < 560
-        // Always place the right-hand HUD pill on Row 2 (`y = 22px`) whenever height >= 68px so
-        // it NEVER collides with Row-1 indicator titles/values (`Sumi v4 Flow · ⚡ Native BB v4.1 (T+2) ... EM03/MPICP`)
-        // or top-right `[↑ ↓ ⌄ ⤢ ✕]` window buttons at any pane width!
-        const shiftToSecondRow = params.bounding.height >= 52 || rawWidth < 1320
+        const suppressHudPill = params.bounding.height < 64 || rawWidth < 560
+        // Always place the right-hand HUD pill below the `[↑ ↓ ⌄ ⤢ ✕]` window bar (`y = 30..47px`)
+        // whenever height >= 64px so it NEVER collides with Row-1 indicator titles/values or `[↑ ↓ ⌄ ⤢ ✕]`!
+        const shiftToSecondRow = params.bounding.height >= 48 || rawWidth < 1320
         const targetRightEdge = shiftToSecondRow ? rawWidth : Math.max(240, rawWidth - 118)
         const adjWidth = Math.min(targetRightEdge, 879)
         const shiftRightPx = Math.max(0, targetRightEdge - adjWidth)

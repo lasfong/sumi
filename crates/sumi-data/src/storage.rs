@@ -622,8 +622,162 @@ impl SqliteMarketStore {
         }
         let conn = open_sqlite_readonly_zero_mutation(&self.db_path, 3_000)?;
         let _ = conn.pragma_update(None, "temp_store", "MEMORY");
-        let _ = conn.pragma_update(None, "cache_size", -16_000_i64);
+        let _ = conn.pragma_update(None, "cache_size", -4_000_i64);
         Ok(Some(conn))
+    }
+
+    /// Releases cached B-tree pages from the persistent SQLite handle (`PRAGMA shrink_memory`)
+    /// after heavy full-universe scans (`[P0-PERF-01]`, 100% cross-platform `macOS + Windows`).
+    pub fn shrink_sqlite_memory(&self) {
+        if let Ok(guard) = self.conn.try_lock() {
+            let _ = guard.execute_batch("PRAGMA shrink_memory;");
+        }
+    }
+
+    /// Loads the latest `max_bars` daily (`1D`) `(OhlcvBar, source)` rows `<= cutoff_ms` for a
+    /// bounded chunk of symbols (`e.g. chunk_size = 64..128`) over a single read-only SQLite
+    /// connection hitting `bars` `WITHOUT ROWID` primary key `(exchange, symbol, interval, adjustment, timestamp_ms)`
+    /// in reverse order (`[P0-PERF-01]`).
+    pub fn load_d1_bars_with_source_for_keys_chunk(
+        &self,
+        keys: &[SymbolKey],
+        adjustment: Adjustment,
+        cutoff_ms: Option<i64>,
+        max_bars: usize,
+    ) -> Result<std::collections::HashMap<String, Vec<(OhlcvBar, String)>>> {
+        if keys.is_empty() || max_bars == 0 {
+            return Ok(std::collections::HashMap::new());
+        }
+        let ro_conn = self.open_read_conn()?;
+        let guard;
+        let conn: &Connection = if let Some(ref c) = ro_conn {
+            c
+        } else {
+            guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &guard
+        };
+        let adj_str = adjustment.as_str();
+        let max_ts = cutoff_ms.unwrap_or(i64::MAX);
+        let lim = max_bars.clamp(1, 16_000) as i64;
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT timestamp_ms, open, high, low, close, volume, turnover, source
+            FROM bars
+            WHERE exchange = ?1
+              AND symbol = ?2
+              AND interval = '1D'
+              AND adjustment = ?3
+              AND timestamp_ms <= ?4
+            ORDER BY timestamp_ms DESC
+            LIMIT ?5
+            "#,
+        )?;
+        let mut out = std::collections::HashMap::with_capacity(keys.len());
+        for key in keys {
+            let mut rows = stmt.query(params![
+                key.exchange.as_str(),
+                key.symbol.as_str(),
+                adj_str,
+                max_ts,
+                lim
+            ])?;
+            let mut vec = Vec::new();
+            while let Some(r) = rows.next()? {
+                vec.push((
+                    OhlcvBar {
+                        timestamp: r.get(0)?,
+                        open: r.get(1)?,
+                        high: r.get(2)?,
+                        low: r.get(3)?,
+                        close: r.get(4)?,
+                        volume: r.get(5)?,
+                        turnover: r.get(6)?,
+                    },
+                    r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                ));
+            }
+            if !vec.is_empty() {
+                vec.reverse();
+                vec.shrink_to_fit();
+                out.insert(key.ticker(), vec);
+            }
+        }
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        Ok(out)
+    }
+
+    /// Loads the latest `max_bars` daily (`1D`) [`OhlcvBar`] rows `<= cutoff_ms` (without `source` strings)
+    /// for a bounded chunk of symbols (`chunk_size = 64..128`) over a single read-only SQLite connection
+    /// (`[P0-PERF-01]`).
+    pub fn load_d1_bars_for_keys_chunk(
+        &self,
+        keys: &[SymbolKey],
+        adjustment: Adjustment,
+        cutoff_ms: Option<i64>,
+        max_bars: usize,
+    ) -> Result<std::collections::HashMap<String, Vec<OhlcvBar>>> {
+        if keys.is_empty() || max_bars == 0 {
+            return Ok(std::collections::HashMap::new());
+        }
+        let ro_conn = self.open_read_conn()?;
+        let guard;
+        let conn: &Connection = if let Some(ref c) = ro_conn {
+            c
+        } else {
+            guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &guard
+        };
+        let adj_str = adjustment.as_str();
+        let max_ts = cutoff_ms.unwrap_or(i64::MAX);
+        let lim = max_bars.clamp(1, 16_000) as i64;
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT timestamp_ms, open, high, low, close, volume, turnover
+            FROM bars
+            WHERE exchange = ?1
+              AND symbol = ?2
+              AND interval = '1D'
+              AND adjustment = ?3
+              AND timestamp_ms <= ?4
+            ORDER BY timestamp_ms DESC
+            LIMIT ?5
+            "#,
+        )?;
+        let mut out = std::collections::HashMap::with_capacity(keys.len());
+        for key in keys {
+            let mut rows = stmt.query(params![
+                key.exchange.as_str(),
+                key.symbol.as_str(),
+                adj_str,
+                max_ts,
+                lim
+            ])?;
+            let mut vec = Vec::new();
+            while let Some(r) = rows.next()? {
+                vec.push(OhlcvBar {
+                    timestamp: r.get(0)?,
+                    open: r.get(1)?,
+                    high: r.get(2)?,
+                    low: r.get(3)?,
+                    close: r.get(4)?,
+                    volume: r.get(5)?,
+                    turnover: r.get(6)?,
+                });
+            }
+            if !vec.is_empty() {
+                vec.reverse();
+                vec.shrink_to_fit();
+                out.insert(key.ticker(), vec);
+            }
+        }
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        Ok(out)
     }
 
     /// Batch-loads recent daily (`1D`) `Adjustment::Splits` bars across all 3 Vietnam stock
@@ -1248,7 +1402,7 @@ impl SqliteMarketStore {
         }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "cache_size", -32_000_i64)?;
+        conn.pragma_update(None, "cache_size", -8_000_i64)?;
         conn.pragma_update(None, "busy_timeout", 5_000_i64)?;
 
         let current_version: i32 = conn
@@ -4370,6 +4524,24 @@ impl SqliteMarketStore {
             Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>,
         >,
     > {
+        let mut out = std::collections::HashMap::with_capacity(1_500);
+        self.for_each_symbol_full_pit_rows_without_notes(|sym, mut rows| {
+            rows.shrink_to_fit();
+            out.insert(sym.to_owned(), rows);
+        })?;
+        out.shrink_to_fit();
+        Ok(out)
+    }
+
+    /// Streams 58 numeric 3-statement PIT quarterly fundamental columns (`note_metrics_json = NULL`)
+    /// **one symbol at a time** in ascending `(fiscal_year, fiscal_quarter)` order so callers like
+    /// `StockScreener` evaluate Corporate Safety immediately and keep only the latest `<= 12` quarters
+    /// without ever holding `90,000` 59-column `BTreeMap` entries simultaneously (`< 1 MB` working set
+    /// vs `~140 MB` — `[P0-PERF-01]`).
+    pub fn for_each_symbol_full_pit_rows_without_notes<F>(&self, mut on_symbol: F) -> Result<()>
+    where
+        F: FnMut(&str, Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>),
+    {
         let ro_conn = self.open_read_conn()?;
         let guard;
         let conn: &Connection = if let Some(ref c) = ro_conn {
@@ -4381,7 +4553,156 @@ impl SqliteMarketStore {
                 .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
             &guard
         };
-        Self::load_full_pit_rows_from_conn(conn, None, None, false)
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok(());
+        }
+        let mut present_cols = std::collections::HashSet::new();
+        {
+            let mut info_stmt =
+                conn.prepare("PRAGMA table_info(symbol_pit_quarterly_fundamentals)")?;
+            let names = info_stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for n in names {
+                present_cols.insert(n?);
+            }
+        }
+        let expr_for =
+            |c: &'static str| -> &'static str { if present_cols.contains(c) { c } else { "NULL" } };
+        let fye_expr = expr_for("fye_month");
+        let dil_expr = expr_for("dilution_pct");
+        let eq_expr = expr_for("equity_vnd");
+        let cc_expr = expr_for("charter_capital_vnd");
+        let sp_expr = expr_for("share_premium_vnd");
+        let npp_expr = expr_for("npat_parent_vnd");
+        let npt_expr = expr_for("npat_total_vnd");
+        let extra_select = PIT_THREE_STATEMENT_EXTRA_COLUMNS
+            .iter()
+            .map(|(n, _)| {
+                if *n == "note_metrics_json" {
+                    "NULL"
+                } else {
+                    expr_for(n)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            r#"
+            SELECT exchange, symbol, fiscal_year, fiscal_quarter, {fye_expr}, period_end_ms,
+                   published_at_ms, public_visible_ts_ms,
+                   {eq_expr}, {cc_expr}, {sp_expr}, {npp_expr}, {npt_expr},
+                   eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, {dil_expr}, source,
+                   {extra_select}
+            FROM symbol_pit_quarterly_fundamentals
+            ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC,
+                     CASE exchange WHEN 'HOSE' THEN 3 WHEN 'HNX' THEN 2 WHEN 'UPCOM' THEN 1 ELSE 0 END DESC,
+                     updated_at_ms DESC, public_visible_ts_ms ASC
+            "#
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        let mut cur_sym = String::new();
+        let mut cur_quarters: Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow> =
+            Vec::with_capacity(68);
+        while let Some(r) = rows.next()? {
+            let symbol: String = r.get(1)?;
+            let fye_opt: Option<i32> = r.get(4)?;
+            let fye_month = fye_opt
+                .map(|v| v.clamp(1, 12) as u8)
+                .filter(|m| matches!(m, 3 | 6 | 9 | 12))
+                .unwrap_or_else(|| canonical_vn_fye_month(&symbol));
+            let base = crate::pit_bctc_importer::EnrichedPitQuarterRow {
+                exchange: r.get(0)?,
+                symbol: symbol.clone(),
+                fiscal_year: r.get(2)?,
+                fiscal_quarter: r.get::<_, i32>(3)?.clamp(1, 4) as u8,
+                fye_month,
+                period_end_ms: r.get(5)?,
+                published_at_ms: r.get(6)?,
+                public_visible_ts_ms: r.get(7)?,
+                equity_vnd: r.get(8)?,
+                charter_capital_vnd: r.get(9)?,
+                share_premium_vnd: r.get(10)?,
+                npat_parent_vnd: r.get(11)?,
+                npat_total_vnd: r.get(12)?,
+                eps_ttm: r.get(13)?,
+                eps_yoy_pct: r.get(14)?,
+                roe_pct: r.get(15)?,
+                net_profit_yoy_pct: r.get(16)?,
+                dilution_pct: r.get(17)?,
+                source: r.get(18)?,
+            };
+            let extra = crate::pit_bctc_importer::PitThreeStatementExtra {
+                total_assets_vnd: r.get(19)?,
+                current_assets_vnd: r.get(20)?,
+                cash_and_equivalents_vnd: r.get(21)?,
+                st_investments_vnd: r.get(22)?,
+                st_receivables_vnd: r.get(23)?,
+                inventories_vnd: r.get(24)?,
+                net_ppe_vnd: r.get(25)?,
+                lt_investments_vnd: r.get(26)?,
+                total_liabilities_vnd: r.get(27)?,
+                current_liabilities_vnd: r.get(28)?,
+                st_debt_vnd: r.get(29)?,
+                trade_payables_vnd: r.get(30)?,
+                lt_liabilities_vnd: r.get(31)?,
+                lt_debt_vnd: r.get(32)?,
+                retained_earnings_vnd: r.get(33)?,
+                minority_interest_bs_vnd: r.get(34)?,
+                net_revenue_vnd: r.get(35)?,
+                cogs_vnd: r.get(36)?,
+                gross_profit_vnd: r.get(37)?,
+                selling_expense_vnd: r.get(38)?,
+                ga_expense_vnd: r.get(39)?,
+                operating_profit_vas_vnd: r.get(40)?,
+                financial_income_vnd: r.get(41)?,
+                financial_expense_vnd: r.get(42)?,
+                interest_expense_vnd: r.get(43)?,
+                pretax_profit_vnd: r.get(44)?,
+                bank_nii_vnd: r.get(45)?,
+                bank_toi_vnd: r.get(46)?,
+                bank_ppop_vnd: r.get(47)?,
+                bank_provision_vnd: r.get(48)?,
+                depreciation_vnd: r.get(49)?,
+                cfo_vnd: r.get(50)?,
+                capex_vnd: r.get(51)?,
+                cfi_vnd: r.get(52)?,
+                cff_vnd: r.get(53)?,
+                net_cash_change_vnd: r.get(54)?,
+                cash_begin_vnd: r.get(55)?,
+                cash_end_vnd: r.get(56)?,
+                note_metrics_json: None,
+            };
+            let item = crate::pit_bctc_importer::PitThreeStatementQuarterRow { base, extra };
+            if symbol != cur_sym {
+                if !cur_sym.is_empty() && !cur_quarters.is_empty() {
+                    let flushed = std::mem::replace(&mut cur_quarters, Vec::with_capacity(68));
+                    on_symbol(&cur_sym, flushed);
+                }
+                cur_sym = symbol;
+            }
+            if let Some(last) = cur_quarters.last_mut()
+                && last.base.fiscal_year == item.base.fiscal_year
+                && last.base.fiscal_quarter == item.base.fiscal_quarter
+            {
+                last.merge_missing_from(&item);
+            } else {
+                cur_quarters.push(item);
+            }
+        }
+        if !cur_sym.is_empty() && !cur_quarters.is_empty() {
+            on_symbol(&cur_sym, cur_quarters);
+        }
+        drop(rows);
+        drop(stmt);
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        Ok(())
     }
 
     /// Loads **59-column** 3-statement PIT quarterly fundamental rows strictly for `target_symbols`
@@ -4423,6 +4744,39 @@ impl SqliteMarketStore {
         symbol: &str,
         as_of_ts_ms: i64,
     ) -> Result<Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>> {
+        self.query_full_pit_quarterly_fundamentals_inner(symbol, as_of_ts_ms, true)
+    }
+
+    /// Single-symbol PIT 59-column loader omitting unused `note_metrics_json` strings for fast
+    /// valuation & forensic safety hydration.
+    pub fn query_full_pit_quarterly_fundamentals_without_notes_at(
+        &self,
+        symbol: &str,
+        as_of_ts_ms: i64,
+    ) -> Result<Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>> {
+        self.query_full_pit_quarterly_fundamentals_inner(symbol, as_of_ts_ms, false)
+    }
+
+    fn query_full_pit_quarterly_fundamentals_inner(
+        &self,
+        symbol: &str,
+        as_of_ts_ms: i64,
+        include_notes: bool,
+    ) -> Result<Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>> {
+        let sym = symbol
+            .trim()
+            .rsplit_once(':')
+            .map_or(symbol.trim(), |(_, s)| s.trim())
+            .to_ascii_uppercase();
+        if let Ok(guard) = self.conn.try_lock() {
+            let mut map = Self::load_full_pit_rows_from_conn(
+                &guard,
+                Some((&sym, as_of_ts_ms)),
+                None,
+                include_notes,
+            )?;
+            return Ok(map.remove(&sym).unwrap_or_default());
+        }
         let ro_conn = self.open_read_conn()?;
         let guard;
         let conn: &Connection = if let Some(ref c) = ro_conn {
@@ -4434,13 +4788,12 @@ impl SqliteMarketStore {
                 .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
             &guard
         };
-        let sym = symbol
-            .trim()
-            .rsplit_once(':')
-            .map_or(symbol.trim(), |(_, s)| s.trim())
-            .to_ascii_uppercase();
-        let mut map =
-            Self::load_full_pit_rows_from_conn(conn, Some((&sym, as_of_ts_ms)), None, true)?;
+        let mut map = Self::load_full_pit_rows_from_conn(
+            conn,
+            Some((&sym, as_of_ts_ms)),
+            None,
+            include_notes,
+        )?;
         Ok(map.remove(&sym).unwrap_or_default())
     }
 
@@ -4689,10 +5042,24 @@ impl SqliteMarketStore {
         cutoff_ms: Option<i64>,
         limit: usize,
     ) -> Result<Vec<crate::pit_valuation::SourcedDailyBar>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+        let try_guard = self.conn.try_lock().ok();
+        let ro_conn = if try_guard.is_none() {
+            self.open_read_conn()?
+        } else {
+            None
+        };
+        let fallback_guard;
+        let conn: &Connection = if let Some(ref g) = try_guard {
+            g
+        } else if let Some(ref c) = ro_conn {
+            c
+        } else {
+            fallback_guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &fallback_guard
+        };
         let cut = cutoff_ms.unwrap_or(i64::MAX);
         let cap = limit.clamp(1, 10_000) as i64;
         let mut stmt = conn.prepare_cached(
@@ -4803,6 +5170,120 @@ impl SqliteMarketStore {
                 (prev.fiscal_year, prev.fiscal_quarter) != (rec.fiscal_year, rec.fiscal_quarter)
             }) {
                 list.push(rec);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Targeted Point-in-Time quarterly fundamental loader restricted strictly to `target_symbols`
+    /// (`WHERE symbol IN (...)` using `idx_pit_qfunda_visible_ts (symbol, public_visible_ts_ms)`).
+    pub fn load_pit_quarterly_fundamentals_for_symbols(
+        &self,
+        target_symbols: &std::collections::BTreeSet<String>,
+    ) -> Result<std::collections::HashMap<String, Vec<PitQuarterlyFundamentalRecord>>> {
+        if target_symbols.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let ro_conn = self.open_read_conn()?;
+        let guard;
+        let conn: &Connection = if let Some(ref c) = ro_conn {
+            c
+        } else {
+            guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &guard
+        };
+        let has_tbl: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_tbl.is_none() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let has_dil_col = table_has_column(
+            conn,
+            "main",
+            "symbol_pit_quarterly_fundamentals",
+            "dilution_pct",
+        )?;
+        let has_fye_col = table_has_column(
+            conn,
+            "main",
+            "symbol_pit_quarterly_fundamentals",
+            "fye_month",
+        )?;
+        let fye_expr = if has_fye_col { "fye_month" } else { "NULL" };
+        let dil_expr = if has_dil_col { "dilution_pct" } else { "NULL" };
+
+        let mut clean_syms: Vec<String> = Vec::with_capacity(target_symbols.len());
+        for raw in target_symbols {
+            let sym = raw
+                .trim()
+                .rsplit_once(':')
+                .map_or(raw.trim(), |(_, s)| s.trim())
+                .to_ascii_uppercase();
+            if !sym.is_empty() {
+                clean_syms.push(sym);
+            }
+        }
+        clean_syms.sort();
+        clean_syms.dedup();
+        if clean_syms.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+
+        let mut map: std::collections::HashMap<String, Vec<PitQuarterlyFundamentalRecord>> =
+            std::collections::HashMap::with_capacity(clean_syms.len());
+        for chunk in clean_syms.chunks(180) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                r#"
+                SELECT exchange, symbol, fiscal_year, fiscal_quarter, {fye_expr}, period_end_ms,
+                       published_at_ms, public_visible_ts_ms, eps_ttm, eps_yoy_pct,
+                       roe_pct, net_profit_yoy_pct, {dil_expr}, source, updated_at_ms
+                FROM symbol_pit_quarterly_fundamentals
+                WHERE symbol IN ({placeholders})
+                ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC,
+                         CASE exchange WHEN 'HOSE' THEN 3 WHEN 'HNX' THEN 2 WHEN 'UPCOM' THEN 1 ELSE 0 END DESC,
+                         updated_at_ms DESC, public_visible_ts_ms ASC
+                "#
+            );
+            let bind_vals: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(bind_vals.as_slice())?;
+            while let Some(r) = rows.next()? {
+                let rec = PitQuarterlyFundamentalRecord {
+                    exchange: r.get(0)?,
+                    symbol: r.get(1)?,
+                    fiscal_year: r.get(2)?,
+                    fiscal_quarter: r.get::<_, i32>(3)?.clamp(1, 4) as u8,
+                    fye_month: r.get::<_, Option<i32>>(4)?.map(|v| v.clamp(1, 12) as u8),
+                    period_end_ms: r.get(5)?,
+                    published_at_ms: r.get(6)?,
+                    public_visible_ts_ms: r.get(7)?,
+                    eps_ttm: r.get(8)?,
+                    eps_yoy_pct: r.get(9)?,
+                    roe_pct: r.get(10)?,
+                    net_profit_yoy_pct: r.get(11)?,
+                    dilution_pct: r.get(12)?,
+                    source: r.get(13)?,
+                    updated_at_ms: r.get(14)?,
+                };
+                let list = map.entry(rec.symbol.clone()).or_default();
+                if list.last().is_none_or(|prev| {
+                    (prev.fiscal_year, prev.fiscal_quarter) != (rec.fiscal_year, rec.fiscal_quarter)
+                }) {
+                    list.push(rec);
+                }
             }
         }
         Ok(map)

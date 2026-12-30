@@ -758,7 +758,7 @@ export const App: React.FC = () => {
               {/* Yumeko Read-Only Top-Down Context Strip (VM01 -> HP01 -> DN01 -> DM01 + as_of PIT + KT01) */}
               {!proZenMode && <TopDownContextStrip />}
 
-              {/* Multi-Chart Viewport Grid (1 / 2v / 2h / 3 / 4) + Alt+Enter Single-Pane Maximize + Floating Pill ReplayControlBar */}
+              {/* Multi-Chart Viewport Grid (1 / 2v / 2h / 3 / 4) + Alt+Enter Single-Pane Maximize */}
               <div
                 className={
                   !proZenMode && bottomDockOpen && (bottomDockMaximized || bottomDockFullTableMode)
@@ -794,10 +794,10 @@ export const App: React.FC = () => {
                     </div>
                   ))}
                 </div>
-
-                {/* Causal Bar Replay Floating Pill (`0px` full-width horizontal strip tax) */}
-                <ReplayControlBar dockPosition="bottom-overlay" />
               </div>
+
+              {/* Dedicated 32px Causal Bar Replay Strip (`0px` overlap on `<canvas>` / bottom sub-panes, `[P1-VISION-05]`) */}
+              <ReplayControlBar dockPosition="bottom-strip" />
 
               {/* Horizontal Resize Handle for Bottom Trading Dock */}
               {!proZenMode && bottomDockOpen && !bottomDockMaximized && !bottomDockFullTableMode && (
@@ -975,14 +975,14 @@ export const App: React.FC = () => {
         {debriefModalOpen && <LazySessionDebriefModal />}
       </Suspense>
 
-      {/* Non-intrusive Top-Center Toast Stack (`[P2-03]`: never overlaps the 42px Right Rail, `⌘J`, or RightWidgetBar `P/E · P/B · ROE` card!) */}
+      {/* Non-intrusive Bottom-Left Toast Stack (`[P1-VISION-05]`: clears 42px Left Rail, Lab top tabs, 42px Right Rail & P/E · P/B · ROE card!) */}
       {toasts.length > 0 && (
         <div
           role="region"
           aria-label="Thông báo hệ thống"
           aria-live="polite"
           data-testid="workstation-toast-stack"
-          className="fixed top-11 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-1.5 w-max max-w-[min(420px,calc(100vw-32px))] pointer-events-none"
+          className="fixed bottom-4 left-[54px] z-50 flex flex-col items-start gap-1.5 w-max max-w-[min(380px,calc(100vw-72px))] pointer-events-none"
         >
           {toasts.map((t) => (
             <div

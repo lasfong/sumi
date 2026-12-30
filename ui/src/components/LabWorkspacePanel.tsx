@@ -482,7 +482,9 @@ export const LabWorkspacePanel: React.FC = () => {
         {/* TOOL A1: Blind Dojo & Paper Broker T+2 */}
         {activeDescriptor.key === 'dojo_t2' && (
           <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
-            {(replay?.active || replaySelectingCut) && <ReplayControlBar />}
+            {(replay?.active || replaySelectingCut) && (
+              <ReplayControlBar dockPosition="top-strip" />
+            )}
             <div className="flex-1 min-h-[220px] overflow-hidden">
               <KLineViewport
                 pane={mainPane}

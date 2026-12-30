@@ -24,8 +24,10 @@ pub use corporate_safety::{
     compute_beneish_m_score_pair, evaluate_corporate_safety_ro,
     evaluate_full_pit_rows_corporate_safety, evaluate_market_store_corporate_safety,
     evaluate_market_store_corporate_safety_for_symbols, evaluate_market_store_corporate_safety_map,
-    open_strict_readonly_sqlite, pit_three_statement_row_to_period_input,
-    read_corporate_safety_for_symbols_ro, read_corporate_safety_map_ro, read_division_daily_map_ro,
+    hydrate_symbol_valuations_and_safety_from_market_store,
+    hydrate_symbol_valuations_and_safety_from_market_store_capped, open_strict_readonly_sqlite,
+    pit_three_statement_row_to_period_input, read_corporate_safety_for_symbols_ro,
+    read_corporate_safety_map_ro, read_division_daily_map_ro,
 };
 pub use evidence::{
     ExportedVerdictListItem, ExportedVerdictReceipt, evaluate_kt01_gate,

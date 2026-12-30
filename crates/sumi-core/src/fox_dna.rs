@@ -15,7 +15,7 @@ use crate::backtest::PitFundamentalObs;
 use crate::data::{Timeframe, aggregate_ohlcv, days_from_civil};
 use crate::indicators::moving_averages::{compute_ema_slices, compute_sma_slices};
 use crate::indicators::native_bb_v4::{
-    NATIVE_BB_V41_ALPHA_DEMAND, compute_sumi_native_bb_v41_with_benchmark,
+    NATIVE_BB_V41_ALPHA_DEMAND, NativeBbV41Series, compute_sumi_native_bb_v41_with_benchmark,
 };
 use crate::indicators::oscillators::{compute_atr, compute_macd_slices, compute_rsi_slices};
 use crate::indicators::pa_medio::{
@@ -479,6 +479,31 @@ pub fn compute_fox_dna_profile_with_taxonomy(
     known_money_tier: Option<QmvMoneyTier>,
     known_sector: Option<QmvSector>,
 ) -> FoxDnaProfile {
+    compute_fox_dna_profile_inner(
+        symbol_opt,
+        candles,
+        vnindex_candles,
+        unadjusted_close_vnd,
+        venue_limit_pct,
+        known_money_tier,
+        known_sector,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_fox_dna_profile_inner(
+    symbol_opt: Option<&str>,
+    candles: &[Candle],
+    vnindex_candles: Option<&[Candle]>,
+    unadjusted_close_vnd: Option<f64>,
+    venue_limit_pct: f64,
+    known_money_tier: Option<QmvMoneyTier>,
+    known_sector: Option<QmvSector>,
+    pre_atr14: Option<&[Option<f64>]>,
+    pre_vpa: Option<&[QmvVpaBarPoint]>,
+) -> FoxDnaProfile {
     let qmv_prof = if known_money_tier.is_some() {
         None
     } else {
@@ -592,7 +617,14 @@ pub fn compute_fox_dna_profile_with_taxonomy(
     };
 
     // Empirical T+3 Breakout vs Bull-Trap rate & MFE distribution (`t + 3 <= n - 1` strictly causal!)
-    let atr14 = compute_atr(candles, 14);
+    let owned_atr14;
+    let atr14: &[Option<f64>] = match pre_atr14 {
+        Some(a) if a.len() >= n => &a[..n],
+        _ => {
+            owned_atr14 = compute_atr(candles, 14);
+            &owned_atr14
+        }
+    };
     let mut bo_total = 0_usize;
     let mut bo_true_t3 = 0_usize;
     let mut mfe_samples: Vec<f64> = Vec::new();
@@ -648,7 +680,14 @@ pub fn compute_fox_dna_profile_with_taxonomy(
     let expected_r_at_optimal = if best_ev > -0.99 { best_ev } else { 0.25 };
 
     // Spring win rate & ATO paint rate
-    let vpa = compute_qmv_merged_vpa(candles, venue_limit_pct);
+    let owned_vpa;
+    let vpa: &[QmvVpaBarPoint] = match pre_vpa {
+        Some(v) if v.len() >= n => &v[..n],
+        _ => {
+            owned_vpa = compute_qmv_merged_vpa(candles, venue_limit_pct);
+            &owned_vpa
+        }
+    };
     let vn_candles = compute_qmv_vn_candles(candles, venue_limit_pct);
     let ato_count = vn_candles.iter().filter(|e| e.ato_paint_trap).count();
     let ato_paint_rate_pct = 100.0 * (ato_count as f64) / (n as f64);
@@ -1090,13 +1129,14 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
         compute_qmv_blackbox_v2_for_symbol(symbol_opt, candles, venue_limit_pct);
     let medio_all = compute_pa_medio_structure(candles);
     let nukida_all = compute_pa_nukida_123bo(candles);
+    let atr14_all = compute_atr(candles, 14);
     let eff_unadj_close = unadjusted_close_vnd.or_else(|| {
         raw_unadjusted_candles
             .and_then(|u| u.last())
             .map(|c| c.close)
             .filter(|v| v.is_finite() && *v > 0.0)
     });
-    let mut fox_dna = compute_fox_dna_profile_with_taxonomy(
+    let mut fox_dna = compute_fox_dna_profile_inner(
         symbol_opt,
         candles,
         vnindex_candles,
@@ -1104,6 +1144,8 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
         venue_limit_pct,
         known_money_tier,
         known_sector,
+        Some(&atr14_all),
+        Some(&vpa_all),
     );
     if is_derivatives_t0 {
         fox_dna.is_bo_cung_manipulated = false;
@@ -1118,7 +1160,6 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
         }
     }
 
-    let atr14_all = compute_atr(candles, 14);
     let inferred_plane = if symbol_opt.is_none()
         && venue_limit_pct == 0.0
         && raw_unadjusted_candles.is_none()
@@ -1131,6 +1172,12 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
     } else {
         SumiV4PricePlane::SplitsVnd
     };
+    let shared_nb = compute_sumi_native_bb_v41_with_benchmark(
+        candles,
+        raw_unadjusted_candles,
+        vnindex_candles,
+        NATIVE_BB_V41_ALPHA_DEMAND,
+    );
     let sumi_v4_signature = if is_derivatives_t0 {
         None
     } else {
@@ -1146,15 +1193,15 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
             &cycle_all,
             &reg_all,
             &atr14_all,
-            None,
+            Some(&shared_nb),
             Some(fox_dna.is_bo_cung_manipulated),
             None,
         )
     };
-    let sumi_v4_two_step = Some(build_sumi_v4_two_step_summary(
+    let sumi_v4_two_step = Some(build_sumi_v4_two_step_summary_with_nb(
         candles,
-        raw_unadjusted_candles,
-        vnindex_candles,
+        &shared_nb,
+        &atr14_all,
         &vpa_all,
         &zones_all[last_idx],
         &cycle_all[last_idx],
@@ -1193,11 +1240,156 @@ pub fn evaluate_qmv_pa_unified_diagnosis_with_taxonomy(
     Some(diag)
 }
 
+/// Precomputed causal multi-indicator tape for a single symbol so multi-session Walk-Forward Shadow
+/// Audits (`[Chạy Thử Lửa 60 Phiên]`, `[P1-PERF-04]`) evaluate any historical prefix `..end_idx`
+/// without recomputing 9 indicator series on every checkpoint.
+pub struct PrecomputedCausalDiagnosisTape {
+    vpa_all: Vec<QmvVpaBarPoint>,
+    zones_all: Vec<QmvZoneBarPoint>,
+    cycle_all: Vec<QmvCycleBarPoint>,
+    reg_all: Vec<QmvRegimeDivBarPoint>,
+    bb_bars: Vec<QmvBlackboxBarV2>,
+    proxy_reliability: QmvProxyReliabilityTier,
+    medio_all: Vec<MedioStructureBarPoint>,
+    nukida_all: Vec<Nukida123BoBarPoint>,
+    atr14_all: Vec<Option<f64>>,
+    native_bb: NativeBbV41Series,
+    venue_limit_pct: f64,
+}
+
+impl PrecomputedCausalDiagnosisTape {
+    #[must_use]
+    pub fn build(
+        symbol: &str,
+        candles: &[Candle],
+        raw_unadjusted_candles: Option<&[Candle]>,
+        vnindex_candles: Option<&[Candle]>,
+        venue_limit_pct: f64,
+    ) -> Self {
+        let vpa_all = compute_qmv_merged_vpa(candles, venue_limit_pct);
+        let zones_all = compute_qmv_zone_3touch(candles);
+        let cycle_all = compute_qmv_smart_money_cycle(candles);
+        let reg_all = compute_qmv_regime_ribbon_div(candles);
+        let (bb_all, proxy_reliability) =
+            compute_qmv_blackbox_v2_for_symbol(Some(symbol), candles, venue_limit_pct);
+        let medio_all = compute_pa_medio_structure(candles);
+        let nukida_all = compute_pa_nukida_123bo(candles);
+        let atr14_all = compute_atr(candles, 14);
+        let native_bb = compute_sumi_native_bb_v41_with_benchmark(
+            candles,
+            raw_unadjusted_candles,
+            vnindex_candles,
+            NATIVE_BB_V41_ALPHA_DEMAND,
+        );
+        Self {
+            vpa_all,
+            zones_all,
+            cycle_all,
+            reg_all,
+            bb_bars: bb_all.bars,
+            proxy_reliability,
+            medio_all,
+            nukida_all,
+            atr14_all,
+            native_bb,
+            venue_limit_pct,
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_prefix(
+        &self,
+        symbol: &str,
+        full_candles: &[Candle],
+        end_idx: usize,
+        raw_prefix: Option<&[Candle]>,
+        vnindex_candles: Option<&[Candle]>,
+        unadjusted_close_vnd: Option<f64>,
+        known_money_tier: Option<QmvMoneyTier>,
+        known_sector: Option<QmvSector>,
+    ) -> Option<QmvPaUnifiedDiagnosis> {
+        if end_idx == 0 || end_idx > full_candles.len() {
+            return None;
+        }
+        let candles = &full_candles[..end_idx];
+        let last_idx = end_idx - 1;
+        let win_start = end_idx.saturating_sub(280);
+        let win_candles = &full_candles[win_start..end_idx];
+        let eff_unadj_close = unadjusted_close_vnd.or_else(|| {
+            raw_prefix
+                .and_then(|u| u.last())
+                .map(|c| c.close)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+        let fox_dna = compute_fox_dna_profile_inner(
+            Some(symbol),
+            win_candles,
+            vnindex_candles,
+            eff_unadj_close,
+            self.venue_limit_pct,
+            known_money_tier,
+            known_sector,
+            Some(&self.atr14_all[win_start..end_idx]),
+            Some(&self.vpa_all[win_start..end_idx]),
+        );
+        let sumi_v4_signature = compute_sumi_v4_signature_last_bar_from_precomputed(
+            Some(symbol),
+            candles,
+            raw_prefix,
+            vnindex_candles,
+            SumiV4PricePlane::SplitsVnd,
+            &self.medio_all[..end_idx],
+            &self.zones_all[..end_idx],
+            &self.vpa_all[..end_idx],
+            &self.cycle_all[..end_idx],
+            &self.reg_all[..end_idx],
+            &self.atr14_all[..end_idx],
+            Some(&self.native_bb),
+            Some(fox_dna.is_bo_cung_manipulated),
+            None,
+        );
+        let sumi_v4_two_step = Some(build_sumi_v4_two_step_summary_with_nb(
+            candles,
+            &self.native_bb,
+            &self.atr14_all[..end_idx],
+            &self.vpa_all[..end_idx],
+            &self.zones_all[last_idx],
+            &self.cycle_all[last_idx],
+            &self.reg_all[..end_idx],
+            &self.medio_all[last_idx],
+            fox_dna.is_bo_cung_manipulated,
+        ));
+        let mut diag = QmvPaUnifiedDiagnosis {
+            bar_count: win_candles.len(),
+            last_close: candles[last_idx].close,
+            qmv_vpa: self.vpa_all[last_idx],
+            qmv_zones: self.zones_all[last_idx],
+            qmv_cycle: self.cycle_all[last_idx],
+            qmv_regime_div: self.reg_all[last_idx],
+            qmv_blackbox: self.bb_bars[last_idx],
+            pa_medio: self.medio_all[last_idx],
+            pa_nukida: self.nukida_all[last_idx],
+            fox_dna,
+            blackbox_proxy_reliability: self.proxy_reliability,
+            action_stance: String::new(),
+            action_label_vi: String::new(),
+            fox_advocate_warnings: Vec::new(),
+            pit_bctc_gate: None,
+            u3_technical_gate: None,
+            sumi_v4_two_step,
+            sumi_v4_signature,
+        };
+        recompute_diagnosis_after_blackbox_override(&mut diag, win_candles, true, false, false);
+        Some(diag)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_sumi_v4_two_step_summary(
+fn build_sumi_v4_two_step_summary_with_nb(
     candles: &[Candle],
-    raw_unadjusted_candles: Option<&[Candle]>,
-    vnindex_candles: Option<&[Candle]>,
+    nb: &NativeBbV41Series,
+    atr14_all: &[Option<f64>],
     vpa_all: &[QmvVpaBarPoint],
     zone: &QmvZoneBarPoint,
     cycle: &QmvCycleBarPoint,
@@ -1208,16 +1400,10 @@ fn build_sumi_v4_two_step_summary(
     let n = candles.len();
     let t = n - 1;
     let c = &candles[t];
-    let nb = compute_sumi_native_bb_v41_with_benchmark(
-        candles,
-        raw_unadjusted_candles,
-        vnindex_candles,
-        NATIVE_BB_V41_ALPHA_DEMAND,
-    );
     let bb = nb.bars.get(t).copied().unwrap_or_default();
     let closes: Vec<f64> = candles.iter().map(|b| b.close).collect();
     let sma50 = compute_sma_slices(&closes, 50).get(t).copied().flatten();
-    let atr = compute_atr(candles, 14)
+    let atr = atr14_all
         .get(t)
         .copied()
         .flatten()

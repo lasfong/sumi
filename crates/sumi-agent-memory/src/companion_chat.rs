@@ -210,12 +210,32 @@ pub(crate) fn collapse_and_truncate_utf8_chars(raw: &str, max_chars: usize) -> S
     out
 }
 
+/// Normalizes legacy or user-facing `Sumi AI` thread titles so developer `"thật"` jargon
+/// never leaks on screen when reading historical threads (`[P1-TEXT-08]`).
+#[must_use]
+pub fn normalize_companion_session_title_vi(raw: &str) -> String {
+    raw.replace(
+        concat!("Khám danh mục ", "thật của tôi"),
+        "Khám danh mục của tôi",
+    )
+    .replace(
+        concat!("khám danh mục ", "thật của tôi"),
+        "khám danh mục của tôi",
+    )
+    .replace(concat!("Danh mục ", "thật"), "Danh mục")
+    .replace(concat!("danh mục ", "thật"), "danh mục")
+    .replace(concat!("Tài khoản ", "thật"), "Tài khoản")
+    .replace(concat!("tài khoản ", "thật"), "tài khoản")
+}
+
 #[must_use]
 pub(crate) fn derive_companion_session_title_or(raw_prompt: &str, fallback: &str) -> String {
-    let cleaned = raw_prompt
-        .trim()
-        .trim_start_matches(['#', '-', '*', '>', ' ']);
-    let snippet = collapse_and_truncate_utf8_chars(cleaned, MAX_SESSION_TITLE_CHARS);
+    let cleaned = normalize_companion_session_title_vi(
+        raw_prompt
+            .trim()
+            .trim_start_matches(['#', '-', '*', '>', ' ']),
+    );
+    let snippet = collapse_and_truncate_utf8_chars(&cleaned, MAX_SESSION_TITLE_CHARS);
     if snippet.is_empty() {
         fallback.to_owned()
     } else {
@@ -504,16 +524,23 @@ impl SumiAgentMemoryStore {
              ORDER BY created_at_ms ASC",
         )?;
         let rows = stmt.query_map(params![sk, limit.clamp(1, 500) as i64], |r| {
+            let role: String = r.get(2)?;
+            let raw_content: String = r.get(5)?;
+            let content_markdown = if role.eq_ignore_ascii_case("assistant") {
+                sanitize_companion_reply_markdown(&raw_content)
+            } else {
+                normalize_companion_session_title_vi(&raw_content)
+            };
             let chips_raw: String = r.get(8)?;
             let agent_chips_raw: String = r.get(9)?;
             let skills_raw: String = r.get(10)?;
             Ok(CompanionChatMessageDto {
                 message_id: r.get(0)?,
                 session_key: r.get(1)?,
-                role: r.get(2)?,
+                role,
                 symbol_context: r.get(3)?,
                 trading_date: r.get(4)?,
-                content_markdown: r.get(5)?,
+                content_markdown,
                 engine_source: r.get(6)?,
                 intent_code: r.get(7)?,
                 action_chips: serde_json::from_str(&chips_raw).unwrap_or_default(),
@@ -734,7 +761,8 @@ impl SumiAgentMemoryStore {
                                 .as_deref()
                                 .is_some_and(|u| !u.trim().is_empty())) =>
                 {
-                    collapse_and_truncate_utf8_chars(t, MAX_SESSION_TITLE_CHARS)
+                    let norm_t = normalize_companion_session_title_vi(t);
+                    collapse_and_truncate_utf8_chars(&norm_t, MAX_SESSION_TITLE_CHARS)
                 }
                 _ => match first_user_content.as_deref() {
                     Some(u) if !u.trim().is_empty() => {
@@ -745,7 +773,10 @@ impl SumiAgentMemoryStore {
             };
             let preview_snippet = last_content
                 .as_deref()
-                .map(|c| collapse_and_truncate_utf8_chars(c, MAX_SESSION_PREVIEW_CHARS))
+                .map(|c| {
+                    let scrubbed = sanitize_companion_reply_markdown(c);
+                    collapse_and_truncate_utf8_chars(&scrubbed, MAX_SESSION_PREVIEW_CHARS)
+                })
                 .unwrap_or_default();
 
             Ok(CompanionChatSessionSummaryDto {
@@ -779,7 +810,10 @@ impl SumiAgentMemoryStore {
         let session_key = format!("copilot:thread_{now_ms}_{short8}");
         let clean_title = title.map(str::trim).filter(|s| !s.is_empty()).map_or_else(
             || DEFAULT_NEW_SESSION_TITLE_VI.to_owned(),
-            |s| collapse_and_truncate_utf8_chars(s, MAX_SESSION_TITLE_CHARS),
+            |s| {
+                let norm = normalize_companion_session_title_vi(s);
+                collapse_and_truncate_utf8_chars(&norm, MAX_SESSION_TITLE_CHARS)
+            },
         );
         let conn = self.connect()?;
         conn.execute(
@@ -808,7 +842,10 @@ impl SumiAgentMemoryStore {
         now_ms: i64,
     ) -> MemoryResult<CompanionChatSessionSummaryDto> {
         let clean_sk = validate_explicit_companion_session_key(session_key)?;
-        let clean_title = collapse_and_truncate_utf8_chars(title.trim(), MAX_SESSION_TITLE_CHARS);
+        let clean_title = collapse_and_truncate_utf8_chars(
+            &normalize_companion_session_title_vi(title.trim()),
+            MAX_SESSION_TITLE_CHARS,
+        );
         if clean_title.is_empty() {
             return Err(crate::AgentMemoryError::Validation(
                 "Tiêu đề phiên hội thoại không được để trống.".to_owned(),
@@ -2154,16 +2191,106 @@ const COMPOUND_TECH_LEAK_REPLACEMENTS: &[(&str, &str)] = &[
     ("lateTrendParadox: true", "Cảnh báo cuối sóng: Có"),
     ("lateTrendParadox = false", "Cảnh báo cuối sóng: Không"),
     ("lateTrendParadox: false", "Cảnh báo cuối sóng: Không"),
+    (
+        "`supplyDryupBull = true`",
+        "Tiết cung cạn khối lượng: **Có**",
+    ),
+    (
+        "`supplyDryupBull = false`",
+        "Tiết cung cạn khối lượng: **Không**",
+    ),
+    (
+        "`supplyDryupBull == true`",
+        "Tiết cung cạn khối lượng: **Có**",
+    ),
+    (
+        "`supplyDryupBull == false`",
+        "Tiết cung cạn khối lượng: **Không**",
+    ),
+    ("supplyDryupBull = true", "Tiết cung cạn khối lượng: Có"),
+    ("supplyDryupBull == true", "Tiết cung cạn khối lượng: Có"),
+    ("supplyDryupBull: true", "Tiết cung cạn khối lượng: Có"),
+    ("\"supplyDryupBull\": true", "Tiết cung cạn khối lượng: Có"),
+    ("supplyDryupBull = false", "Tiết cung cạn khối lượng: Không"),
+    (
+        "supplyDryupBull == false",
+        "Tiết cung cạn khối lượng: Không",
+    ),
+    ("supplyDryupBull: false", "Tiết cung cạn khối lượng: Không"),
+    (
+        "\"supplyDryupBull\": false",
+        "Tiết cung cạn khối lượng: Không",
+    ),
+    (
+        "`corporateSafe = true`",
+        "An toàn doanh nghiệp: **Đạt chuẩn**",
+    ),
+    (
+        "`corporateSafe = false`",
+        "An toàn doanh nghiệp: **Cảnh báo rủi ro**",
+    ),
     ("corporateSafe = true", "An toàn doanh nghiệp: Đạt chuẩn"),
+    ("corporateSafe == true", "An toàn doanh nghiệp: Đạt chuẩn"),
     ("corporateSafe: true", "An toàn doanh nghiệp: Đạt chuẩn"),
+    ("\"corporateSafe\": true", "An toàn doanh nghiệp: Đạt chuẩn"),
     (
         "corporateSafe = false",
+        "An toàn doanh nghiệp: Cảnh báo rủi ro",
+    ),
+    (
+        "corporateSafe == false",
         "An toàn doanh nghiệp: Cảnh báo rủi ro",
     ),
     (
         "corporateSafe: false",
         "An toàn doanh nghiệp: Cảnh báo rủi ro",
     ),
+    (
+        "\"corporateSafe\": false",
+        "An toàn doanh nghiệp: Cảnh báo rủi ro",
+    ),
+    (
+        "Ưu tiên Tỉa / Hạ tỷ trọng (`trim_or_exit`)",
+        "Canh hạ / Thoát",
+    ),
+    (
+        "Ưu tiên Tỉa / Hạ tỷ trọng ( trim_or_exit )",
+        "Canh hạ / Thoát",
+    ),
+    (
+        "Ưu tiên Tỉa / Hạ tỷ trọng (trim_or_exit)",
+        "Canh hạ / Thoát",
+    ),
+    ("(`trim_or_exit`)", "(Canh hạ / Thoát)"),
+    ("( trim_or_exit )", "(Canh hạ / Thoát)"),
+    ("(trim_or_exit)", "(Canh hạ / Thoát)"),
+    ("(`splits_vnd`)", "(Giá điều chỉnh chia tách VND)"),
+    ("(splits_vnd)", "(Giá điều chỉnh chia tách VND)"),
+    ("(`recommendedStopLoss`)", "(Mốc cắt lỗ khuyến nghị)"),
+    ("(recommendedStopLoss)", "(Mốc cắt lỗ khuyến nghị)"),
+    ("(`box20SupportLow`)", "(Đáy hộp tích lũy 20 phiên)"),
+    ("(box20SupportLow)", "(Đáy hộp tích lũy 20 phiên)"),
+    ("GreyTheo dõi", "Vùng xám · Theo dõi"),
+    ("GreyWatch (", "Vùng xám · Theo dõi ("),
+    ("ManipulationRisk (", "Vùng đỏ · Cảnh báo rủi ro ("),
+    ("Safe (-", "Vùng xanh · An toàn (-"),
+    ("(KemHon)", "(Kém hơn TT)"),
+    ("(KhoeHon)", "(Khỏe hơn TT)"),
+    ("(TotHon)", "(Khỏe hơn TT)"),
+    ("(NgangBang)", "(Ngang bằng TT)"),
+    ("(OnDinh)", "(Ngang bằng TT)"),
+    (
+        concat!("Khám danh mục ", "thật của tôi"),
+        "Khám danh mục của tôi",
+    ),
+    (
+        concat!("khám danh mục ", "thật của tôi"),
+        "khám danh mục của tôi",
+    ),
+    (concat!("danh mục ", "thật"), "danh mục"),
+    (concat!("Danh mục ", "thật"), "Danh mục"),
+    (concat!("tài khoản ", "thật"), "tài khoản"),
+    (concat!("Tài khoản ", "thật"), "Tài khoản"),
     ("guardChangeAlert = true", "Cảnh báo Đổi gác: Báo động đỏ"),
     ("guardChangeAlert: true", "Cảnh báo Đổi gác: Báo động đỏ"),
     ("guardChangeAlert = false", "Cảnh báo Đổi gác: Không"),
@@ -2258,6 +2385,24 @@ const IDENTIFIER_TECH_LEAK_REPLACEMENTS: &[(&str, &str)] = &[
     ("vetoReason", "Lý do khóa lệnh"),
     ("veto_reason", "Lý do khóa lệnh"),
     ("advisoryOnly", "Kịch bản tham khảo"),
+    ("trim_or_exit", "Canh hạ / Thoát"),
+    ("buy_on_pullback", "Canh mua nhịp rũ"),
+    ("second_touch_buy", "Canh mua nhịp rũ"),
+    ("rebalance_t0_buy", "Canh mua nhịp rũ"),
+    ("stand_aside", "Đứng ngoài"),
+    ("GreyWatch", "Vùng xám · Theo dõi"),
+    ("EXTREME_PANIC_WASHOUT", "Rũ bỏ hoảng loạn tột độ"),
+    ("HEALTHY_ACCUMULATION", "Tích lũy & Hồi phục lành mạnh"),
+    ("BROAD_EXPANSION", "Lan tỏa đồng thuận sóng tăng"),
+    ("OVERHEATED_SATURATION", "Bão hòa quá nhiệt"),
+    ("POST_DISTRIBUTION_BULL_TRAP", "Bẫy phân phối đỉnh"),
+    ("BEARISH_CONTRACTION", "Thu hẹp suy yếu"),
+    ("KemHon", "Kém hơn TT"),
+    ("KhoeHon", "Khỏe hơn TT"),
+    ("TotHon", "Khỏe hơn TT"),
+    ("NgangBang", "Ngang bằng TT"),
+    ("OnDinh", "Ngang bằng TT"),
+    ("BLIND_MASKED", "Khóa ẩn danh Thi Mù"),
 ];
 
 fn replace_word_bounded_identifier(haystack: &str, needle: &str, replacement: &str) -> String {
@@ -4467,5 +4612,95 @@ mod tests {
             scrubbed.contains("| Trường | Trạng thái |\n| --- | --- |"),
             "Sanitizer must inject missing GFM separator row:\n{scrubbed}"
         );
+    }
+
+    #[test]
+    fn p1_text_08_historical_sqlite_messages_and_sessions_scrub_all_leaked_tokens_on_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain_dir = tmp.path().join("agent_brain_p1_text_08");
+        let store = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+        let sk = "copilot:thread_1760000000_legacy08";
+
+        let user_msg = CompanionChatMessageDto {
+            message_id: "m_u_legacy".to_owned(),
+            session_key: sk.to_owned(),
+            role: "user".to_owned(),
+            symbol_context: Some("HOSE:FPT".to_owned()),
+            trading_date: "2026-12-30".to_owned(),
+            content_markdown: "Khám danh mục thật của tôi & @FPT".to_owned(),
+            engine_source: "user".to_owned(),
+            intent_code: Some("PRE_TRADE_SYMBOL_CHECK".to_owned()),
+            action_chips: Vec::new(),
+            agent_action_chips: Vec::new(),
+            referenced_skills: Vec::new(),
+            created_at_ms: 1_760_000_001_000,
+        };
+        let legacy_assistant_msg = CompanionChatMessageDto {
+            message_id: "m_a_legacy".to_owned(),
+            session_key: sk.to_owned(),
+            role: "assistant".to_owned(),
+            symbol_context: Some("HOSE:FPT".to_owned()),
+            trading_date: "2026-12-30".to_owned(),
+            content_markdown:
+                "Mặt phẳng (splits_vnd), cắt lỗ (recommendedStopLoss), đáy (box20SupportLow), \
+                supplyDryupBull = true, corporateSafe = false, beneishStatus: exempt_financial, \
+                vai trò Ưu tiên Tỉa / Hạ tỷ trọng (`trim_or_exit`) / ( trim_or_exit ), \
+                Pháp y `GreyTheo dõi (-2.21)`, Vĩ mô `0/3 (EXTREME_PANIC_WASHOUT)`, \
+                Hộp đen `0★ (KemHon)` / `(KhoeHon)` / `(NgangBang)`."
+                    .to_owned(),
+            engine_source: "offline_rust".to_owned(),
+            intent_code: Some("PRE_TRADE_SYMBOL_CHECK".to_owned()),
+            action_chips: Vec::new(),
+            agent_action_chips: Vec::new(),
+            referenced_skills: Vec::new(),
+            created_at_ms: 1_760_000_002_000,
+        };
+
+        store
+            .persist_companion_turn_pair_atomic(
+                &user_msg,
+                &legacy_assistant_msg,
+                "Khám danh mục thật của tôi",
+                1_760_000_002_000,
+            )
+            .unwrap();
+
+        let msgs = store.list_companion_chat_messages(Some(sk), 50).unwrap();
+        assert_eq!(msgs.len(), 2);
+        let read_md = &msgs[1].content_markdown;
+        for leaked in [
+            "splits_vnd",
+            "recommendedStopLoss",
+            "box20SupportLow",
+            "supplyDryupBull",
+            "corporateSafe",
+            "beneishStatus",
+            "exempt_financial",
+            "trim_or_exit",
+            "GreyTheo dõi",
+            "GreyWatch",
+            "EXTREME_PANIC_WASHOUT",
+            "KemHon",
+            "KhoeHon",
+            "NgangBang",
+        ] {
+            assert!(
+                !read_md.contains(leaked),
+                "Historical SQLite assistant reply leaked `{leaked}`:\n{read_md}"
+            );
+        }
+        assert!(read_md.contains("Canh hạ / Thoát"));
+        assert!(read_md.contains("Vùng xám · Theo dõi (-2.21)"));
+        assert!(read_md.contains("Rũ bỏ hoảng loạn tột độ"));
+        assert!(read_md.contains("(Kém hơn TT)"));
+        assert!(read_md.contains("(Khỏe hơn TT)"));
+        assert!(read_md.contains("(Ngang bằng TT)"));
+
+        let sessions = store.list_companion_chat_sessions(50).unwrap();
+        let sess = sessions.iter().find(|s| s.session_key == sk).unwrap();
+        assert_eq!(sess.title, "Khám danh mục của tôi");
+        assert!(!sess.title.contains("danh mục thật"));
+        assert!(!sess.preview_snippet.contains("EXTREME_PANIC_WASHOUT"));
+        assert!(!sess.preview_snippet.contains("KemHon"));
     }
 }

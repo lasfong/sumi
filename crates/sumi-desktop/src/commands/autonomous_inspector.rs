@@ -1237,6 +1237,8 @@ pub fn load_or_refresh_inspector_bundle_with_options(
             .map(|sim| sim.run(&cfg))
         };
         drop(_sim_guard);
+        market_store.shrink_sqlite_memory();
+        sumi_data::release_unused_allocator_pages();
 
         match sim_result {
             Ok(live_rep) => {
@@ -1493,6 +1495,14 @@ pub async fn autonomous_inspector_run_live_cmd(
     dialect: Option<String>,
     use_yumeko_qmv_real: Option<bool>,
 ) -> DesktopResult<AutonomousInspectorBundleDto> {
+    autonomous_inspector_run_live_with_state(&state, dialect, use_yumeko_qmv_real).await
+}
+
+pub async fn autonomous_inspector_run_live_with_state(
+    state: &AppState,
+    dialect: Option<String>,
+    use_yumeko_qmv_real: Option<bool>,
+) -> DesktopResult<AutonomousInspectorBundleDto> {
     let market_store = state.market_store.clone();
     let canonical_profile =
         normalize_live_profile_id(dialect.as_deref().unwrap_or("winning_unified"));
@@ -1529,6 +1539,8 @@ pub async fn autonomous_inspector_run_live_cmd(
             .map_err(DesktopError::Internal)?;
             sim.run(&cfg)
         };
+        market_store.shrink_sqlite_memory();
+        sumi_data::release_unused_allocator_pages();
 
         let mut bundle = build_inspector_bundle_from_report(
             canonical_profile,
@@ -1540,6 +1552,8 @@ pub async fn autonomous_inspector_run_live_cmd(
         );
         bundle.is_live_auto_refreshed = true;
         shrink_inspector_bundle_dto(&mut bundle);
+        market_store.shrink_sqlite_memory();
+        sumi_data::release_unused_allocator_pages();
         Ok(bundle)
     })
     .await

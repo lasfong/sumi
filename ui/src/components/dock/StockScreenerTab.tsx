@@ -1333,19 +1333,24 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
       title={title}
       className={
         stickySide === 'left'
-          ? 'sticky left-0 tv-sticky-col-left'
+          ? 'sticky left-0 z-30 tv-sticky-col-left'
           : stickySide === 'right'
-            ? 'sticky right-0 tv-sticky-col-right'
+            ? 'sticky right-0 z-30 tv-sticky-col-right min-w-[256px] w-[256px]'
             : undefined
       }
       style={
         stickySide === 'left'
           ? {
+              backgroundColor: 'var(--tv-bg-panel)',
               boxShadow: hasScrollLeft ? '8px 0 12px -6px rgba(0, 0, 0, 0.35)' : undefined,
             }
           : stickySide === 'right'
             ? {
-                boxShadow: hasScrollRight ? '-12px 0 16px -6px rgba(0, 0, 0, 0.5)' : undefined,
+                backgroundColor: 'var(--tv-bg-panel)',
+                borderLeft: '1px solid var(--tv-border)',
+                boxShadow: hasScrollRight
+                  ? '-8px 0 12px -4px rgba(0, 0, 0, 0.42)'
+                  : '-6px 0 8px -4px rgba(0, 0, 0, 0.28)',
               }
             : undefined
       }
@@ -3222,7 +3227,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                       </div>
                     </td>
                     <td
-                      className="text-right font-bold"
+                      className="text-right font-bold pr-3"
                       style={{
                         color:
                           (row.healthScore ?? 0) >= 25
@@ -3234,22 +3239,25 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                     >
                       {row.healthScore != null ? row.healthScore.toFixed(0) : '—'}
                     </td>
-                    <td className="w-[210px] max-w-[210px] text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                      <div className="truncate pr-2.5">
+                    <td className="w-[210px] max-w-[210px] text-[11px] pr-3 overflow-hidden" style={{ color: 'var(--tv-text-secondary)' }}>
+                      <div className="truncate pr-1">
                         {row.matchedSignals.length > 0 ? row.matchedSignals.join(' · ') : '—'}
                       </div>
                     </td>
                     <td
                       data-testid="screener-sticky-forensic-col"
-                      className="sticky right-0 tv-sticky-col-right text-right text-[11px] w-[216px] max-w-[224px]"
+                      className="sticky right-0 z-20 tv-sticky-col-right text-right text-[11px] min-w-[256px] w-[256px] whitespace-nowrap"
                       style={{
-                        boxShadow: hasScrollRight ? '-12px 0 16px -6px rgba(0, 0, 0, 0.5)' : undefined,
+                        borderLeft: '1px solid var(--tv-border)',
+                        boxShadow: hasScrollRight
+                          ? '-8px 0 12px -4px rgba(0, 0, 0, 0.42)'
+                          : '-6px 0 8px -4px rgba(0, 0, 0, 0.28)',
                       }}
                     >
-                      <div className="inline-flex items-center gap-1 justify-end">
+                      <div className="flex items-center gap-1 justify-end whitespace-nowrap">
                         {row.v4BuySignalKind === 'm2_breakout_lvn' && (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#059669] text-white"
+                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#059669] text-white shrink-0"
                             title="M2 · Nổ Breakout 2/3 LVN (Điểm mua hành động Sumi v4)"
                           >
                             M2
@@ -3257,7 +3265,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.v4BuySignalKind === 'm3_flip_retest' && (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#0284C7] text-white"
+                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#0284C7] text-white shrink-0"
                             title="M3 · Retest Tiết Cung Flip-Zone (Điểm mua hành động Sumi v4)"
                           >
                             M3
@@ -3265,6 +3273,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.pe != null || row.roe != null ? (
                           <span
+                            className="shrink-0"
                             title={`Live P/E ${row.pe != null ? `${row.pe.toFixed(2)}x` : '—'} · P/B ${row.pb != null ? `${row.pb.toFixed(2)}x` : '—'} · Vốn hóa ${row.marketCapBn != null ? `${row.marketCapBn.toFixed(0)} tỷ` : '—'}`}
                           >
                             <span>{row.pe != null ? `${row.pe.toFixed(1)}x` : '—'}</span>
@@ -3274,11 +3283,11 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                             </span>
                           </span>
                         ) : (
-                          <span>—</span>
+                          <span className="shrink-0">—</span>
                         )}
                         {row.valuationAnomalyFlag && (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold"
+                            className="px-1 py-0 rounded text-[10px] font-bold shrink-0"
                             style={{ backgroundColor: 'rgba(251, 192, 45, 0.18)', color: 'var(--tv-warn-text)' }}
                             title="Cảnh báo dị biệt định giá PIT (Lỗ TTM, VCSH âm hoặc P/E < 1.8x / > 120x / P/B < 0.20x)"
                           >
@@ -3287,7 +3296,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.minorityLeakagePct != null && row.minorityLeakagePct >= 30 && (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 rounded text-[10.5px] font-bold shrink-0"
                             style={{
                               backgroundColor:
                                 row.minorityLeakagePct >= 50
@@ -3302,7 +3311,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {(row.forensicTier === 'severe' || row.forensicTier === 'watch') && (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 rounded text-[10.5px] font-bold shrink-0"
                             style={{
                               backgroundColor:
                                 row.forensicTier === 'severe'
@@ -3317,7 +3326,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.safetyPassed === false || row.beneishManipulatorRisk ? (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 rounded text-[10.5px] font-bold shrink-0"
                             style={{ backgroundColor: 'rgba(242, 54, 69, 0.18)', color: 'var(--tv-down-text)' }}
                             title={row.safetySummary ?? 'Cảnh báo rủi ro BCTC / M-Score'}
                           >
@@ -3325,8 +3334,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                           </span>
                         ) : row.safetyPassed === true ? (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
-                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: 'var(--tv-up-text)' }}
+                            className="px-1 py-0 rounded text-[10.5px] font-bold shrink-0"
+                            style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: 'var(--tv-up-badge-text)' }}
                             title={`${row.safetySummary ?? 'Đạt Không được chết'}${row.beneishMScore != null ? ` · M=${row.beneishMScore.toFixed(2)}` : ''}`}
                           >
                             SAFE
@@ -3334,7 +3343,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         ) : null}
                         {row.u6QualityPassed === false ? (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 rounded text-[10.5px] font-bold shrink-0"
                             style={{ backgroundColor: 'rgba(242, 54, 69, 0.2)', color: 'var(--tv-down-text)' }}
                             title={row.u6VetoReasonVi ?? 'Chặn cứng Cổng U6 BCTC PIT'}
                           >
@@ -3342,8 +3351,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                           </span>
                         ) : row.pitQuarterLabel ? (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
-                            style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: 'var(--tv-up-text)' }}
+                            className="px-1 py-0 rounded text-[10.5px] font-bold shrink-0"
+                            style={{ backgroundColor: 'rgba(16, 185, 129, 0.16)', color: 'var(--tv-up-badge-text)' }}
                             title={`PIT ${row.pitQuarterLabel} · ROE ${row.pitRoePct != null ? `${row.pitRoePct.toFixed(1)}%` : '—'} · EPS YoY ${row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(1)}%` : '—'} · Pha loãng IAS-33 ${row.pitDilutionPct != null ? `${row.pitDilutionPct.toFixed(1)}%` : '0%'}`}
                           >
                             U6 {row.pitEpsYoyPct != null ? `${row.pitEpsYoyPct >= 0 ? '+' : ''}${row.pitEpsYoyPct.toFixed(0)}%` : '✓'}
@@ -3351,7 +3360,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         ) : null}
                         {row.u3GatePassed && (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 rounded text-[10.5px] font-bold shrink-0"
                             style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: 'var(--tv-accent-text)' }}
                             title={`Đạt Cổng U3 RS · RS20 ${row.rs20Pct != null ? `${row.rs20Pct >= 0 ? '+' : ''}${row.rs20Pct.toFixed(1)}%` : '—'} · Ext SMA50 ${row.extSma50Pct != null ? `${row.extSma50Pct >= 0 ? '+' : ''}${row.extSma50Pct.toFixed(1)}%` : '—'}`}
                           >

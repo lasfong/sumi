@@ -3228,10 +3228,10 @@ export const CompanionHomePanel: React.FC = () => {
             gridLayout="1"
             onActivate={() => {}}
           />
-          {(replay?.active || replaySelectingCut) && (
-            <ReplayControlBar dockPosition="bottom-overlay" />
-          )}
         </div>
+        {(replay?.active || replaySelectingCut) && (
+          <ReplayControlBar dockPosition="bottom-strip" />
+        )}
       </div>
     </div>
   )

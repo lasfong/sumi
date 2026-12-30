@@ -39,6 +39,12 @@ pub struct WorkspaceBootstrapResponse {
 pub async fn load_workspace_bootstrap(
     state: State<'_, AppState>,
 ) -> DesktopResult<WorkspaceBootstrapResponse> {
+    load_workspace_bootstrap_with_state(&state).await
+}
+
+pub async fn load_workspace_bootstrap_with_state(
+    state: &AppState,
+) -> DesktopResult<WorkspaceBootstrapResponse> {
     let ws = state.workspace.clone();
     tokio::task::spawn_blocking(move || {
         Ok(WorkspaceBootstrapResponse {
