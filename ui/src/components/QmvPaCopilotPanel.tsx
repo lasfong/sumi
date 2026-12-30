@@ -28,6 +28,10 @@ import {
   formatMistakeChipVi,
   isSyntheticFormulaTicker,
 } from '../utils/vnMarket'
+import {
+  formatVietnameseEnumBadge,
+  sanitizeAgentMarkdownForDisplay,
+} from '../utils/vietnameseDisplaySanitizer'
 import { FormattedAgentMarkdown } from './SumiAgentDrawer'
 
 function fmtMillionShort(vnd: number | null | undefined): string {
@@ -46,18 +50,8 @@ function fmtPrice(v: number | null | undefined, isBlind: boolean): string {
 }
 
 function localizeVpaStateVi(raw: string | null | undefined): string {
-  if (!raw) return 'Trung tính'
-  const trimmed = raw.trim()
-  const lower = trimmed.toLowerCase()
-  if (lower === 'neutral') return 'Trung tính'
-  if (lower === 'bullish') return 'Tích cực'
-  if (lower === 'bearish') return 'Tiêu cực'
-  if (lower === 'climax') return 'Cao trào'
-  if (lower === 'dry_up' || lower === 'supply_dryup') return 'Tiết cung'
-  return trimmed
-    .replace(/\bneutral\b/gi, 'Trung tính')
-    .replace(/\bbullish\b/gi, 'Tích cực')
-    .replace(/\bbearish\b/gi, 'Tiêu cực')
+  if (!raw || !raw.trim()) return 'Trung tính'
+  return formatVietnameseEnumBadge(raw)
 }
 
 function localizeCopilotSeverityVi(severity: string): string {
@@ -73,7 +67,7 @@ function localizeCopilotSeverityVi(severity: string): string {
     case 'PASS':
       return 'An toàn'
     default:
-      return severity
+      return formatVietnameseEnumBadge(severity)
   }
 }
 
@@ -487,7 +481,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
               color: 'var(--tv-text-primary)',
             }}
           >
-            <EyeOff className="w-3.5 h-3.5 text-[#2962FF] shrink-0 mt-0.5" />
+            <EyeOff className="w-3.5 h-3.5 text-[var(--tv-accent-text)] shrink-0 mt-0.5" />
             <span>
               <strong>Khóa Cách Ly Luyện Mù:</strong> Chỉ tính toán nhân quả <code>≤ nến hiện tại</code> trên giá quy chuẩn <code>100.00</code>. Ẩn 100% mã gốc, năm lịch sử &amp; BCTC Yumeko.
             </span>
@@ -508,7 +502,9 @@ export const QmvPaCopilotPanel: React.FC = () => {
                   : 'color-mix(in srgb, var(--tv-warn-text) 45%, transparent)'
               }`,
               color:
-                (data?.staleSessionsBehindVnindex ?? 0) >= 2 ? '#F23645' : 'var(--tv-warn-text)',
+                (data?.staleSessionsBehindVnindex ?? 0) >= 2
+                  ? 'var(--tv-down-text)'
+                  : 'var(--tv-warn-text)',
             }}
           >
             <span className="flex items-start gap-1.5 min-w-0">
@@ -522,7 +518,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
               type="button"
               disabled={syncingEod}
               onClick={() => void syncUniverseEod()}
-              className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer shrink-0 disabled:opacity-50"
+              className="inline-flex items-center justify-center min-h-[24px] px-2 py-0.5 rounded text-[11px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer shrink-0 disabled:opacity-50"
             >
               {syncingEod ? 'Đang tải...' : 'Sync EOD'}
             </button>
@@ -589,9 +585,11 @@ export const QmvPaCopilotPanel: React.FC = () => {
             }}
             title={data.tacticalPhase.tacticalGuardrailsVi.join(' · ')}
           >
-            <div className="font-bold">{data.tacticalPhase.phaseLabelVi}</div>
+            <div className="font-bold">
+              {sanitizeAgentMarkdownForDisplay(data.tacticalPhase.phaseLabelVi)}
+            </div>
             <div style={{ color: 'var(--tv-text-secondary)' }}>
-              {data.tacticalPhase.tacticalGuidanceVi}
+              {sanitizeAgentMarkdownForDisplay(data.tacticalPhase.tacticalGuidanceVi)}
             </div>
           </div>
         )}
@@ -633,7 +631,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                       style={{
                         color:
                           pretradeGuard.severity === 'HARD_VETO'
-                            ? 'var(--tv-down)'
+                            ? 'var(--tv-down-text)'
                             : 'var(--tv-warn-text)',
                       }}
                     />
@@ -648,7 +646,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                         type="button"
                         onClick={() => void handleInspectPastLossOnChart(loss0)}
                         title="Xem vết xe đổ 2021–2026 trên biểu đồ"
-                        className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 border-0 cursor-pointer shrink-0 whitespace-nowrap"
+                        className="inline-flex items-center justify-center min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 border-0 cursor-pointer shrink-0 whitespace-nowrap"
                         style={{ color: 'var(--tv-accent-text)' }}
                       >
                         🥋 Vết xe đổ
@@ -659,7 +657,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                       data-testid="copilot-dejavu-toggle"
                       aria-expanded={dejaVuExpanded}
                       onClick={() => setDejaVuExpanded((v) => !v)}
-                      className="px-1.5 py-0.5 rounded text-[11px] font-semibold border bg-transparent cursor-pointer shrink-0"
+                      className="inline-flex items-center justify-center min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold border bg-transparent cursor-pointer shrink-0"
                       style={{
                         borderColor: 'var(--tv-border)',
                         color: 'var(--tv-text-primary)',
@@ -689,7 +687,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                               <strong>
                                 Tiền sử {loss.entryDate} → {loss.exitDate ?? 'Đang cầm'}:
                               </strong>{' '}
-                              <span className="font-semibold" style={{ color: 'var(--tv-down)' }}>
+                              <span className="font-semibold" style={{ color: 'var(--tv-down-text)' }}>
                                 {fmtMillionShort(loss.realizedNetPnlVnd)} (
                                 {loss.realizedReturnPct.toFixed(1)}%)
                               </span>
@@ -795,9 +793,9 @@ export const QmvPaCopilotPanel: React.FC = () => {
             type="button"
             onClick={handleEnableSumiV4Overlays}
             title="Lớp Phủ Sumi v4 (Flip-Zone + VP60 + VPA + BB v4.1) — Bật/tắt bộ đôi chỉ báo đặc trưng Zero-Config Sumi v4: SUMI_V4_PA_STRUCTURE (khung giá) + SUMI_V4_FLOW_PULSE (cửa sổ dòng tiền & Hộp số Slot)"
-            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[11px] font-semibold text-white border-0 cursor-pointer min-w-0"
+            className="w-full min-h-[26px] flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[11px] font-semibold text-white border-0 cursor-pointer min-w-0"
             style={{
-              backgroundColor: sumiV4DualActive ? '#089981' : '#2962FF',
+              backgroundColor: sumiV4DualActive ? '#047857' : '#2962FF',
             }}
           >
             <Layers className="w-3 h-3 shrink-0" />
@@ -818,23 +816,23 @@ export const QmvPaCopilotPanel: React.FC = () => {
                   ? 'Mở phiếu tính vị thế SHORT phái sinh S11 (SL trên Entry, TP dưới Entry)'
                   : 'Mở Kế Hoạch Đi Vốn 1 Full Slot (12.5% NAV) chuẩn QMV'
             }
-            className="w-full flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[11px] font-semibold cursor-pointer disabled:cursor-not-allowed min-w-0"
+            className="w-full min-h-[26px] flex items-center justify-center gap-1 py-1 px-1.5 rounded text-[11px] font-semibold cursor-pointer disabled:cursor-not-allowed min-w-0"
             style={
               isHardVeto
                 ? {
                     backgroundColor: 'rgba(242, 54, 69, 0.14)',
                     border: '1px solid rgba(242, 54, 69, 0.6)',
-                    color: 'var(--tv-down)',
+                    color: 'var(--tv-down-text)',
                   }
                 : isShortS11
                   ? {
-                      backgroundColor: '#F23645',
-                      border: '1px solid #F23645',
+                      backgroundColor: '#B91C1C',
+                      border: '1px solid #B91C1C',
                       color: '#FFFFFF',
                     }
                   : {
-                      backgroundColor: '#089981',
-                      border: '1px solid #089981',
+                      backgroundColor: '#047857',
+                      border: '1px solid #047857',
                       color: '#FFFFFF',
                       opacity: !diag ? 0.5 : 1,
                     }
@@ -856,7 +854,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
             type="button"
             disabled={sealing}
             onClick={() => void handleSealScorecardSingle()}
-            className="w-full flex items-center justify-center gap-1 py-1 px-2 rounded text-[11px] font-semibold border cursor-pointer disabled:opacity-50"
+            className="w-full min-h-[26px] flex items-center justify-center gap-1 py-1 px-2 rounded text-[11px] font-semibold border cursor-pointer disabled:opacity-50"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -864,7 +862,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
             }}
             title="Niêm phong phán quyết hiện tại (kể cả Chặn mua làm đối chứng) bằng chữ ký SHA-256 vào Sổ Tiền Kiểm Hàng Ngày"
           >
-            <ShieldCheck className="w-3 h-3 text-[#089981] shrink-0" />
+            <ShieldCheck className="w-3 h-3 text-[var(--tv-up-text)] shrink-0" />
             <span>{sealing ? 'Đang niêm phong SHA-256...' : 'Niêm Phong Sổ Tiền Kiểm SHA-256'}</span>
           </button>
         )}
@@ -1003,7 +1001,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 </div>
                 <div className="flex flex-wrap gap-1 pt-0.5">
                   {diag.sumiV4TwoStep.retailFomoVeto ? (
-                    <span className="px-1.5 py-0 rounded text-[11px] font-bold bg-[#F23645] text-white">
+                    <span className="px-1.5 py-0 rounded text-[11px] font-bold bg-[#B91C1C] text-white">
                       ⚠ Khóa FOMO Nhỏ Lẻ (MPICP {diag.sumiV4TwoStep.mpicpV4.toFixed(0)} ≥ 82)
                     </span>
                   ) : (
@@ -1067,7 +1065,9 @@ export const QmvPaCopilotPanel: React.FC = () => {
                     {fmtPrice(diag.sumiV4TwoStep.flipZoneLevel, isBlind)} · Chạm{' '}
                     <span
                       style={{
-                        color: diag.sumiV4TwoStep.thirdTouchWeakened ? '#F23645' : '#089981',
+                        color: diag.sumiV4TwoStep.thirdTouchWeakened
+                          ? 'var(--tv-down-text)'
+                          : 'var(--tv-up-text)',
                       }}
                     >
                       {diag.sumiV4TwoStep.flipZoneTouches} lần
@@ -1087,8 +1087,8 @@ export const QmvPaCopilotPanel: React.FC = () => {
                       color:
                         diag.sumiV4TwoStep.vp60NextHvnAbove === null ||
                         (diag.sumiV4TwoStep.vp60CausalRr ?? 0) >= 1.2
-                          ? '#089981'
-                          : '#F23645',
+                          ? 'var(--tv-up-text)'
+                          : 'var(--tv-down-text)',
                     }}
                   >
                     {diag.sumiV4TwoStep.vp60NextHvnAbove !== null
@@ -1131,23 +1131,25 @@ export const QmvPaCopilotPanel: React.FC = () => {
                         : 'rgba(251, 192, 45, 0.18)',
                   color:
                     diag.actionStance === 'AVOID' || diag.actionStance === 'STAND_ASIDE_OR_REDUCE'
-                      ? '#F23645'
+                      ? 'var(--tv-down-text)'
                       : diag.actionStance.includes('STRONG') || diag.actionStance.includes('DIAMOND')
-                        ? '#089981'
+                        ? 'var(--tv-up-text)'
                         : 'var(--tv-warn-text)',
                 }}
               >
                 {diag.qmvBlackbox.stars}★ · {diag.qmvBlackbox.starMomentum === 'tot_hon' ? 'Tốt hơn ↑' : diag.qmvBlackbox.starMomentum === 'kem_hon' ? 'Kém hơn ↓' : 'Ổn định'}
               </span>
             </div>
-            <div className="font-semibold text-[11.5px]">{diag.actionLabelVi}</div>
+            <div className="font-semibold text-[11.5px]">
+              {sanitizeAgentMarkdownForDisplay(diag.actionLabelVi)}
+            </div>
 
             {diag.foxAdvocateWarnings.length > 0 && (
               <div className="space-y-1 pt-1 border-t" style={{ borderColor: 'var(--tv-border)' }}>
                 {diag.foxAdvocateWarnings.map((w, idx) => (
                   <div key={idx} className="flex items-start gap-1 text-[11px]" style={{ color: 'var(--tv-warn-text)' }}>
                     <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
-                    <span>{w}</span>
+                    <span>{sanitizeAgentMarkdownForDisplay(w)}</span>
                   </div>
                 ))}
               </div>
@@ -1160,7 +1162,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
             style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
           >
             <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#089981]">
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--tv-up-text)]">
                 <TrendingUp className="w-3 h-3" />
                 <span>Cấu Trúc Medio (48 Bài)</span>
               </span>
@@ -1197,7 +1199,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 </span>
               )}
               {diag.paMedio.pullbackEndedTrigger && (
-                <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#089981] text-white">
+                <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#047857] text-white">
                   CHoCH Kết Thúc Hồi
                 </span>
               )}
@@ -1207,7 +1209,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 </span>
               )}
               {diag.paMedio.filledGapNoise && (
-                <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#AB47BC] text-white">
+                <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#7E22CE] text-white">
                   Lọc Nhiễu GAP Lấp Ngay
                 </span>
               )}
@@ -1257,7 +1259,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
                   </span>
                 )}
                 {diag.paNukida.wickSweepPenalty && (
-                  <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#F23645] text-white">
+                  <span className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#B91C1C] text-white">
                     ⚠ Quét Râu Đường Chạm (-Điểm)
                   </span>
                 )}
@@ -1276,13 +1278,15 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 <span>Hồ Sơ Tính Nết Cáo (Fox DNA)</span>
               </span>
               {diag.foxDna.isBoCungManipulated && (
-                <span className="inline-flex items-center gap-0.5 px-1 rounded text-[11px] font-bold bg-[#F23645] text-white">
+                <span className="inline-flex items-center gap-0.5 px-1 rounded text-[11px] font-bold bg-[#B91C1C] text-white">
                   <ShieldAlert className="w-2.5 h-2.5" />
                   <span>BO CUNG</span>
                 </span>
               )}
             </div>
-            <div className="text-[11px] font-medium">{diag.foxDna.behavioralLabelVi}</div>
+            <div className="text-[11px] font-medium">
+              {sanitizeAgentMarkdownForDisplay(diag.foxDna.behavioralLabelVi)}
+            </div>
             <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
               {!isBlind && (
                 <>
@@ -1295,7 +1299,12 @@ export const QmvPaCopilotPanel: React.FC = () => {
               <span style={{ color: 'var(--tv-text-secondary)' }}>Breakout Thật T+3:</span>
               <span
                 className="text-right font-semibold"
-                style={{ color: diag.foxDna.trueBreakoutT3RatePct >= 50 ? '#089981' : '#F23645' }}
+                style={{
+                  color:
+                    diag.foxDna.trueBreakoutT3RatePct >= 50
+                      ? 'var(--tv-up-text)'
+                      : 'var(--tv-down-text)',
+                }}
               >
                 {diag.foxDna.trueBreakoutT3RatePct.toFixed(0)}% (Xịt {diag.foxDna.bullTrapT3RatePct.toFixed(0)}%)
               </span>
@@ -1308,8 +1317,8 @@ export const QmvPaCopilotPanel: React.FC = () => {
                 MA{diag.foxDna.bestRespectingMa} · {diag.foxDna.bestOscillator}
               </span>
               <span style={{ color: 'var(--tv-text-secondary)' }}>Playbook sở trường:</span>
-              <span className="text-right font-semibold text-[#2962FF]">
-                {diag.foxDna.recommendedPlaybooks.join(', ')}
+              <span className="text-right font-semibold" style={{ color: 'var(--tv-accent-text)' }}>
+                {diag.foxDna.recommendedPlaybooks.map(formatVietnameseEnumBadge).join(', ')}
               </span>
             </div>
           </div>

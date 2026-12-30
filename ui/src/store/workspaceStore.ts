@@ -111,6 +111,7 @@ import {
   clampSumiAgentDrawerWidth,
   currentViewportSize,
   defaultCompanionLeftWidth,
+  defaultSplitBottomDockHeight,
   isCompactViewport,
   mergeIncomingLiveQuoteSnapshot,
   mergeWatchlistSnapshotPreservingLiveQuote,
@@ -122,6 +123,7 @@ import {
   readDeviceLayoutGeometry,
   readPersistedAutoSettleYmd,
   reconcileQuotesMapWithVnSessionClock,
+  resolveEffectiveSplitBottomDockHeight,
   sanitizeRrgScopeCode,
   sanitizeScreenerLastFilterRecord,
   sanitizeSettingsFieldUpdatedAtMs,
@@ -277,6 +279,7 @@ export interface WorkspaceState {
   bottomDockMaximized: boolean
   bottomDockFullTableMode: boolean
   bottomDockHeight: number
+  bottomDockResizedInSession: boolean
   bottomDockTab: BottomDockTab
   userPickedDockTab: boolean
 
@@ -876,7 +879,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   bottomDockOpen: true,
   bottomDockMaximized: false,
   bottomDockFullTableMode: false,
-  bottomDockHeight: 276,
+  bottomDockHeight: defaultSplitBottomDockHeight(
+    typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900,
+  ),
+  bottomDockResizedInSession: false,
   bottomDockTab: 'real_portfolio',
   userPickedDockTab: false,
 
@@ -1045,7 +1051,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         autoCollapsedRightPanelForZoom: zoomCompactBoot && rightPanelOpen,
         rightPanelWidth: typeof saved.rightPanelWidth === 'number' ? saved.rightPanelWidth : 288,
         bottomDockOpen,
-        bottomDockHeight: typeof saved.bottomDockHeight === 'number' ? saved.bottomDockHeight : 276,
+        bottomDockHeight: resolveEffectiveSplitBottomDockHeight({
+          persistedOrCurrentHeight:
+            typeof saved.bottomDockHeight === 'number' ? saved.bottomDockHeight : null,
+          viewportH:
+            typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900,
+          userResizedInCurrentSession: get().bottomDockResizedInSession,
+        }),
         bottomDockTab: (() => {
           const rawTab = saved.bottomDockTab as BottomDockTab | undefined
           if (rawTab === 'real_portfolio' || rawTab === 'screener' || rawTab === 'breadth') {
@@ -2530,7 +2542,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       typeof window !== 'undefined' && window.innerHeight > 0
         ? Math.max(180, Math.min(540, window.innerHeight - 300))
         : 540
-    set({ bottomDockHeight: Math.max(150, Math.min(maxAllowed, Math.round(height))) })
+    set({
+      bottomDockHeight: Math.max(150, Math.min(maxAllowed, Math.round(height))),
+      bottomDockResizedInSession: true,
+    })
     schedulePersistSettings(get())
   },
   setBottomDockTab: (bottomDockTab) => {
@@ -4590,7 +4605,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         bottomDockHeight:
           viewportH > 0 && viewportH < 460
             ? Math.min(s.bottomDockHeight, Math.max(150, Math.round(viewportH * 0.42)))
-            : s.bottomDockHeight,
+            : viewportH > 0
+              ? resolveEffectiveSplitBottomDockHeight({
+                  persistedOrCurrentHeight: s.bottomDockHeight,
+                  viewportH,
+                  userResizedInCurrentSession: s.bottomDockResizedInSession,
+                })
+              : s.bottomDockHeight,
       }
     })
   },

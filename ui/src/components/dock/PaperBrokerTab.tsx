@@ -74,6 +74,20 @@ function snapMarkPriceToVenueTick(rawPrice: number, venue?: string): number {
   return tick < 1 ? Number(snapped.toFixed(tick < 0.1 ? 2 : 1)) : Math.round(snapped)
 }
 
+export function resolvePaperBrokerQuickQtySteps(opts: {
+  lotStep: number
+  isBlindMoney: boolean
+  enforceVnT2LotLock?: boolean
+}): readonly [number, number] {
+  if (opts.enforceVnT2LotLock || opts.lotStep === 100) {
+    return [100, 500]
+  }
+  if (opts.isBlindMoney) {
+    return [25, 100]
+  }
+  return [1, 5]
+}
+
 function fmtTs(secs: number): string {
   if (!secs) return '—'
   return new Date(secs * 1000).toLocaleString('vi-VN', {
@@ -521,7 +535,7 @@ export const PaperBrokerTab: React.FC = () => {
           <div className="flex items-center gap-1">
             <button
               type="button"
-              className="tv-btn h-5 px-1.5 text-[11px] text-[#2962FF]"
+              className="tv-btn min-h-[24px] h-[24px] px-1.5 text-[11px] text-[var(--tv-accent-text)]"
               onClick={() =>
                 openTradePlanner({
                   ticker: activePane.ticker,
@@ -540,7 +554,7 @@ export const PaperBrokerTab: React.FC = () => {
             {realShield && realShield.navVnd > 0 && !broker?.replayLinked && (
               <button
                 type="button"
-                className="tv-btn h-5 px-1.5 text-[11px]"
+                className="tv-btn min-h-[24px] h-[24px] px-1.5 text-[11px]"
                 style={{ color: 'var(--tv-up-text)' }}
                 onClick={() => void handleSyncRealCapital()}
                 title={`Đồng bộ Tiền mặt danh mục từ Doraemi (${Math.round(realShield.cashVnd).toLocaleString('en-US')} ₫ / NAV ${Math.round(realShield.navVnd).toLocaleString('en-US')} ₫)`}
@@ -551,7 +565,7 @@ export const PaperBrokerTab: React.FC = () => {
             )}
             <button
               type="button"
-              className="tv-btn h-5 px-1.5 text-[10.5px]"
+              className="tv-btn min-h-[24px] h-[24px] px-1.5 text-[10.5px]"
               style={{ color: 'var(--tv-text-secondary)' }}
               onClick={() => void handleReset()}
               title="Reset tài khoản giả lập"
@@ -566,9 +580,9 @@ export const PaperBrokerTab: React.FC = () => {
         <div className="grid grid-cols-2 gap-1">
           <button
             type="button"
-            className="py-1 rounded text-[11.5px] font-bold border-0 cursor-pointer"
+            className="min-h-[26px] py-1 rounded text-[11.5px] font-bold border-0 cursor-pointer"
             style={{
-              backgroundColor: side === 'BUY' ? '#089981' : 'var(--tv-hover)',
+              backgroundColor: side === 'BUY' ? '#047857' : 'var(--tv-hover)',
               color: side === 'BUY' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
             onClick={() => setSide('BUY')}
@@ -577,9 +591,9 @@ export const PaperBrokerTab: React.FC = () => {
           </button>
           <button
             type="button"
-            className="py-1 rounded text-[11.5px] font-bold border-0 cursor-pointer"
+            className="min-h-[26px] py-1 rounded text-[11.5px] font-bold border-0 cursor-pointer"
             style={{
-              backgroundColor: side === 'SELL' ? '#F23645' : 'var(--tv-hover)',
+              backgroundColor: side === 'SELL' ? '#B91C1C' : 'var(--tv-hover)',
               color: side === 'SELL' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
             onClick={() => setSide('SELL')}
@@ -594,11 +608,11 @@ export const PaperBrokerTab: React.FC = () => {
             <button
               key={ot}
               type="button"
-              className="py-0.5 rounded text-[10.5px] font-semibold border cursor-pointer"
+              className="min-h-[24px] py-0.5 rounded text-[10.5px] font-semibold border cursor-pointer"
               style={{
                 backgroundColor: vnOrderType === ot ? 'var(--tv-accent-soft)' : 'transparent',
                 borderColor: vnOrderType === ot ? 'var(--tv-accent)' : 'var(--tv-border)',
-                color: vnOrderType === ot ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+                color: vnOrderType === ot ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
               }}
               onClick={() => setVnOrderType(ot)}
             >
@@ -613,11 +627,16 @@ export const PaperBrokerTab: React.FC = () => {
             <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
               <span>KL {isBlindMoney ? '(100 = 10% NAV)' : lotStep === 100 ? '(Lô 100)' : ''}</span>
               <div className="flex gap-0.5">
-                {(isBlindMoney ? [25, 100] : lotStep === 100 ? [100, 500] : [1, 5]).map((step) => (
+                {resolvePaperBrokerQuickQtySteps({
+                  lotStep,
+                  isBlindMoney,
+                  enforceVnT2LotLock:
+                    Boolean(broker?.config?.enforce_vn_t2_lot_lock) || lotStep === 100,
+                }).map((step) => (
                   <button
                     key={step}
                     type="button"
-                    className="px-1 rounded text-[11px] border-0 cursor-pointer"
+                    className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 rounded text-[11px] border-0 cursor-pointer"
                     style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-text-primary)' }}
                     onClick={() => setQty(String((Number(qty) || 0) + step))}
                   >
@@ -652,7 +671,7 @@ export const PaperBrokerTab: React.FC = () => {
                   <div className="flex gap-0.5 tabular-nums">
                     <button
                       type="button"
-                      className="px-1 rounded text-[9.5px] border-0 cursor-pointer"
+                      className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 rounded text-[9.5px] border-0 cursor-pointer"
                       style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-vn-floor)' }}
                       onClick={() => setPrice(String(broker.vnBand!.floor))}
                     >
@@ -660,7 +679,7 @@ export const PaperBrokerTab: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      className="px-1 rounded text-[9.5px] border-0 cursor-pointer"
+                      className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 rounded text-[9.5px] border-0 cursor-pointer"
                       style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-vn-ref)' }}
                       onClick={() => setPrice(String(broker.vnBand!.reference))}
                     >
@@ -668,7 +687,7 @@ export const PaperBrokerTab: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      className="px-1 rounded text-[9.5px] border-0 cursor-pointer"
+                      className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 rounded text-[9.5px] border-0 cursor-pointer"
                       style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-vn-ceil)' }}
                       onClick={() => setPrice(String(broker.vnBand!.ceiling))}
                     >
@@ -694,7 +713,7 @@ export const PaperBrokerTab: React.FC = () => {
         </div>
 
         {(lotInvalid || (bandInvalid && broker?.vnBand)) && (
-          <div className="text-[10px] leading-tight text-[#F23645]">
+          <div className="text-[10px] leading-tight text-[var(--tv-down-text)]">
             {lotInvalid
               ? 'Khối lượng phải chia hết cho 100 cổ phiếu'
               : `Giá ngoài biên độ [${broker!.vnBand!.floor.toLocaleString('en-US')} — ${broker!.vnBand!.ceiling.toLocaleString('en-US')}]`}
@@ -767,7 +786,7 @@ export const PaperBrokerTab: React.FC = () => {
                 style={{
                   color:
                     dejaVuVerdict.severity === 'HARD_VETO' || dejaVuVerdict.severity === 'HIGH_RISK_DEJA_VU'
-                      ? '#F23645'
+                      ? 'var(--tv-down-text)'
                       : 'var(--tv-warn-text)',
                 }}
               >
@@ -797,8 +816,8 @@ export const PaperBrokerTab: React.FC = () => {
           <button
             type="submit"
             disabled={isNonTradableTicker || submitting || lotInvalid || bandInvalid}
-            className="w-full py-1.5 rounded text-[11.5px] font-bold text-white border-0 cursor-pointer disabled:opacity-50"
-            style={{ backgroundColor: side === 'BUY' ? '#089981' : '#F23645' }}
+            className="w-full min-h-[28px] py-1.5 rounded text-[11.5px] font-bold text-white border-0 cursor-pointer disabled:opacity-50"
+            style={{ backgroundColor: side === 'BUY' ? '#047857' : '#B91C1C' }}
           >
             {isFormulaTicker
               ? 'Công thức tỷ số (Không đặt lệnh)'
@@ -829,13 +848,13 @@ export const PaperBrokerTab: React.FC = () => {
             </span>
             <span>
               <span style={{ color: 'var(--tv-text-secondary)' }}>Lãi/Lỗ tạm tính: </span>
-              <strong style={{ color: (broker?.metrics.unrealized_pnl ?? 0) >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+              <strong style={{ color: (broker?.metrics.unrealized_pnl ?? 0) >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                 {fmtMoney(broker?.metrics.unrealized_pnl ?? 0, isVnd)}
               </strong>
             </span>
             <span>
               <span style={{ color: 'var(--tv-text-secondary)' }}>Khả dụng T+2: </span>
-              <strong style={{ color: 'var(--tv-up)' }}>
+              <strong style={{ color: 'var(--tv-up-text)' }}>
                 {(broker?.fifoSummary.sellable_qty ?? 0).toLocaleString('en-US')}
               </strong>
               {(broker?.fifoSummary.locked_t2_qty ?? 0) > 0 && (
@@ -909,7 +928,7 @@ export const PaperBrokerTab: React.FC = () => {
                             className="px-1.5 py-0.5 rounded text-[10px] font-bold"
                             style={{
                               backgroundColor: p.side === 'Long' ? 'var(--tv-up-soft)' : 'var(--tv-down-soft)',
-                              color: p.side === 'Long' ? 'var(--tv-up)' : 'var(--tv-down)',
+                              color: p.side === 'Long' ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                             }}
                           >
                             {p.side === 'Long' ? 'LONG' : 'SHORT'}
@@ -918,7 +937,7 @@ export const PaperBrokerTab: React.FC = () => {
                         <td>{p.quantity.toLocaleString('en-US')}</td>
                         <td>{p.avg_entry_price.toLocaleString('en-US')}</td>
                         <td>{broker.markPrice.toLocaleString('en-US')}</td>
-                        <td style={{ color: unreal >= 0 ? 'var(--tv-up)' : 'var(--tv-down)', fontWeight: 600 }}>
+                        <td style={{ color: unreal >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)', fontWeight: 600 }}>
                           {fmtMoney(unreal, isVnd)} ({pct >= 0 ? '+' : ''}{pct.toFixed(2)}%)
                         </td>
                         <td>
@@ -953,7 +972,7 @@ export const PaperBrokerTab: React.FC = () => {
                             />
                             <button
                               type="button"
-                              className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                              className="min-h-[24px] px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
                               onClick={() => void handleUpdateBrackets()}
                             >
                               Lưu
@@ -963,7 +982,7 @@ export const PaperBrokerTab: React.FC = () => {
                         <td>
                           <button
                             type="button"
-                            className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#F23645] text-white border-0 cursor-pointer"
+                            className="min-h-[24px] px-2 py-0.5 rounded text-[11px] font-semibold bg-[#B91C1C] text-white border-0 cursor-pointer"
                             onClick={() => void handleFlatten()}
                           >
                             Đóng vị thế
@@ -1014,7 +1033,7 @@ export const PaperBrokerTab: React.FC = () => {
                     return (
                       <tr key={o.id}>
                         <td>#{o.id}</td>
-                        <td style={{ color: o.side === 'Buy' ? 'var(--tv-up)' : 'var(--tv-down)', fontWeight: 600 }}>
+                        <td style={{ color: o.side === 'Buy' ? 'var(--tv-up-text)' : 'var(--tv-down-text)', fontWeight: 600 }}>
                           {o.side === 'Buy' ? 'MUA' : 'BÁN'}
                         </td>
                         <td className="font-semibold">{item.vnOrderType}</td>
@@ -1039,7 +1058,7 @@ export const PaperBrokerTab: React.FC = () => {
                               />
                               <button
                                 type="button"
-                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                                className="min-h-[24px] px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
                                 onClick={() => void handleModifyOrderPrice(o.id, triggerPrice)}
                               >
                                 Sửa
@@ -1061,9 +1080,9 @@ export const PaperBrokerTab: React.FC = () => {
                                     : 'var(--tv-hover)',
                               color:
                                 o.status === 'Filled'
-                                  ? 'var(--tv-up)'
+                                  ? 'var(--tv-up-text)'
                                   : o.status === 'Pending'
-                                    ? 'var(--tv-accent)'
+                                    ? 'var(--tv-accent-text)'
                                     : 'var(--tv-text-secondary)',
                             }}
                           >
@@ -1075,7 +1094,7 @@ export const PaperBrokerTab: React.FC = () => {
                           {o.status === 'Pending' && (
                             <button
                               type="button"
-                              className="tv-icon-btn w-6 h-6 hover:text-[#F23645]"
+                              className="tv-icon-btn w-6 h-6 hover:text-[var(--tv-down-text)]"
                               onClick={() => void handleCancelOrder(o.id)}
                               title="Hủy lệnh chờ"
                             >
@@ -1101,7 +1120,7 @@ export const PaperBrokerTab: React.FC = () => {
                 <span>
                   Quy tắc thanh toán <strong>VSD T+2 (về tài khoản lúc 13:00 ICT)</strong> theo thứ tự FIFO và lịch nghỉ lễ sàn Việt Nam.
                   Khả dụng bán:{' '}
-                  <strong style={{ color: 'var(--tv-up)' }}>
+                  <strong style={{ color: 'var(--tv-up-text)' }}>
                     {(broker?.fifoSummary.sellable_qty ?? 0).toLocaleString('en-US')} CP
                   </strong>{' '}
                   · Đang chờ về:{' '}
@@ -1146,7 +1165,7 @@ export const PaperBrokerTab: React.FC = () => {
                               className="px-1.5 py-0.5 rounded text-[10px] font-bold"
                               style={{
                                 backgroundColor: unlocked ? 'var(--tv-up-soft)' : 'rgba(251, 192, 45, 0.16)',
-                                color: unlocked ? 'var(--tv-up)' : 'var(--tv-vn-ref)',
+                                color: unlocked ? 'var(--tv-up-text)' : 'var(--tv-vn-ref)',
                               }}
                             >
                               {unlocked ? 'KHẢ DỤNG BÁN' : 'KHÓA T+2'}
@@ -1177,7 +1196,7 @@ export const PaperBrokerTab: React.FC = () => {
                   </span>
                   <span style={{ color: 'var(--tv-text-secondary)' }}>
                     Cân bằng Mua/Bán:{' '}
-                    <strong style={{ color: (domSnap?.bid_ask_imbalance_pct ?? 50) >= 50 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                    <strong style={{ color: (domSnap?.bid_ask_imbalance_pct ?? 50) >= 50 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                       {(domSnap?.bid_ask_imbalance_pct ?? 50).toFixed(1)}%
                     </strong>
                     {domSnap?.poc_price != null && (
@@ -1236,14 +1255,14 @@ export const PaperBrokerTab: React.FC = () => {
                                 style={{ width: `${bidW}%`, backgroundColor: 'rgba(8, 153, 129, 0.22)' }}
                               />
                             )}
-                            <span className="relative z-10 text-[#089981]">
+                            <span className="relative z-10 text-[var(--tv-up-text)]">
                               {row.synth_bid_depth > 0 ? Math.round(row.synth_bid_depth).toLocaleString('en-US') : ''}
                             </span>
                           </td>
                           <td className="text-center">
                             <button
                               type="button"
-                              className="px-2 py-0.5 rounded font-bold border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] text-[var(--tv-text-primary)]"
+                              className="min-h-[24px] px-2 py-0.5 rounded font-bold border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] text-[var(--tv-text-primary)]"
                               onClick={() => {
                                 setVnOrderType('LO')
                                 setPrice(String(row.price))
@@ -1264,13 +1283,13 @@ export const PaperBrokerTab: React.FC = () => {
                                 style={{ width: `${askW}%`, backgroundColor: 'rgba(242, 54, 69, 0.22)' }}
                               />
                             )}
-                            <span className="relative z-10 text-[#F23645]">
+                            <span className="relative z-10 text-[var(--tv-down-text)]">
                               {row.synth_ask_depth > 0 ? Math.round(row.synth_ask_depth).toLocaleString('en-US') : ''}
                             </span>
                           </td>
                           <td
                             className="text-right font-medium"
-                            style={{ color: row.net_delta >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                            style={{ color: row.net_delta >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {row.net_delta >= 0 ? '+' : ''}
                             {Math.round(row.net_delta).toLocaleString('en-US')}
@@ -1311,13 +1330,13 @@ export const PaperBrokerTab: React.FC = () => {
                       </span>
                       <span>
                         <span style={{ color: 'var(--tv-text-secondary)' }}>Kỷ luật Checklist: </span>
-                        <strong style={{ color: ja.discipline_score_pct >= 75 ? 'var(--tv-up)' : 'var(--tv-warn-text)' }}>
+                        <strong style={{ color: ja.discipline_score_pct >= 75 ? 'var(--tv-up-text)' : 'var(--tv-warn-text)' }}>
                           {ja.discipline_score_pct.toFixed(0)}%
                         </strong>
                       </span>
                       <span>
                         <span style={{ color: 'var(--tv-text-secondary)' }}>Chi phí Sai lầm: </span>
-                        <strong style={{ color: ja.cost_of_mistakes > 0 ? 'var(--tv-down)' : 'var(--tv-up)' }}>
+                        <strong style={{ color: ja.cost_of_mistakes > 0 ? 'var(--tv-down-text)' : 'var(--tv-up-text)' }}>
                           {fmtMoney(ja.cost_of_mistakes, isVnd)} ({ja.mistake_trade_count} lệnh)
                         </strong>
                       </span>
@@ -1351,7 +1370,7 @@ export const PaperBrokerTab: React.FC = () => {
                     style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
                   >
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span className="font-semibold text-[#089981]">
+                      <span className="font-semibold text-[var(--tv-up-text)]">
                         Phương Pháp Chuẩn ({journalStats.nukidaStats.validTradeCount} lệnh hợp lệ):
                       </span>
                       <span>
@@ -1366,11 +1385,11 @@ export const PaperBrokerTab: React.FC = () => {
                         </strong>
                       </span>
                       <span>
-                        Optimal Fixed R: <strong className="text-[#2962FF]">{journalStats.nukidaStats.optimalFixedR.toFixed(1)}R</strong>
+                        Optimal Fixed R: <strong className="text-[var(--tv-accent-text)]">{journalStats.nukidaStats.optimalFixedR.toFixed(1)}R</strong>
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
-                      <span className="px-1.5 py-0.5 rounded font-semibold" style={{ backgroundColor: 'rgba(242, 54, 69, 0.14)', color: '#F23645' }}>
+                      <span className="px-1.5 py-0.5 rounded font-semibold" style={{ backgroundColor: 'rgba(242, 54, 69, 0.14)', color: 'var(--tv-down-text)' }}>
                         Cách ly "Vào sai quy tắc": {journalStats.nukidaStats.quarantinedTradeCount} lệnh (Rò rỉ kỷ luật: -{fmtMoney(journalStats.nukidaStats.disciplineLeakCostAbs, isVnd)})
                       </span>
                     </div>
@@ -1415,12 +1434,12 @@ export const PaperBrokerTab: React.FC = () => {
                               <td>
                                 {t.entry_price.toLocaleString('en-US')} → {t.exit_price.toLocaleString('en-US')}
                               </td>
-                              <td style={{ color: t.net_pnl >= 0 ? 'var(--tv-up)' : 'var(--tv-down)', fontWeight: 600 }}>
+                              <td style={{ color: t.net_pnl >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)', fontWeight: 600 }}>
                                 {fmtMoney(t.net_pnl, isVnd)} ({t.return_pct >= 0 ? '+' : ''}{t.return_pct.toFixed(1)}%)
                               </td>
                               <td>
-                                <span style={{ color: 'var(--tv-down)' }}>{item.maePct.toFixed(1)}%</span> /{' '}
-                                <span style={{ color: 'var(--tv-up)' }}>+{item.mfePct.toFixed(1)}%</span>
+                                <span style={{ color: 'var(--tv-down-text)' }}>{item.maePct.toFixed(1)}%</span> /{' '}
+                                <span style={{ color: 'var(--tv-up-text)' }}>+{item.mfePct.toFixed(1)}%</span>
                               </td>
                               <td>
                                 <div className="flex flex-col gap-1">
@@ -1452,7 +1471,7 @@ export const PaperBrokerTab: React.FC = () => {
                                     className="px-1 py-0.5 rounded text-[10.5px]"
                                     style={{
                                       backgroundColor: 'var(--tv-bg-input)',
-                                      color: draft.mistake !== 'None' ? '#F23645' : 'var(--tv-text-primary)',
+                                      color: draft.mistake !== 'None' ? 'var(--tv-down-text)' : 'var(--tv-text-primary)',
                                       border: '1px solid var(--tv-border)',
                                     }}
                                   >
@@ -1480,11 +1499,11 @@ export const PaperBrokerTab: React.FC = () => {
                                             },
                                           }))
                                         }
-                                        className="px-1 py-0 rounded text-[9.5px] font-semibold border cursor-pointer"
+                                        className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] px-1 py-0 rounded text-[9.5px] font-semibold border cursor-pointer"
                                         style={{
                                           backgroundColor: active ? 'rgba(8, 153, 129, 0.22)' : 'transparent',
                                           borderColor: active ? '#089981' : 'var(--tv-border)',
-                                          color: active ? '#089981' : 'var(--tv-text-secondary)',
+                                          color: active ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
                                         }}
                                       >
                                         {ck.short}
@@ -1543,7 +1562,7 @@ export const PaperBrokerTab: React.FC = () => {
                                       />
                                       <label
                                         className="flex items-center gap-0.5 text-[9.5px] font-semibold cursor-pointer select-none"
-                                        style={{ color: nd.quarantined ? '#F23645' : 'var(--tv-text-secondary)' }}
+                                        style={{ color: nd.quarantined ? 'var(--tv-down-text)' : 'var(--tv-text-secondary)' }}
                                         title="Gắn cờ Vào sai quy tắc để tách khỏi hiệu suất phương pháp"
                                       >
                                         <input
@@ -1583,7 +1602,7 @@ export const PaperBrokerTab: React.FC = () => {
                                   />
                                   <button
                                     type="button"
-                                    className="px-1.5 py-0.5 rounded text-[10px] bg-[#2962FF] text-white border-0 cursor-pointer"
+                                    className="min-h-[24px] px-1.5 py-0.5 rounded text-[10px] bg-[#2962FF] text-white border-0 cursor-pointer"
                                     onClick={() => void saveJournalNote(t.trade_id)}
                                   >
                                     Lưu
@@ -1607,14 +1626,14 @@ export const PaperBrokerTab: React.FC = () => {
                             return (
                               <tr key={`partial_${f.fill_id}`}>
                                 <td>
-                                  <span className="px-1 py-0.5 rounded text-[9.5px] font-semibold bg-[#2962FF]/20 text-[#2962FF]">
+                                  <span className="px-1 py-0.5 rounded text-[9.5px] font-semibold bg-[#2962FF]/20 text-[var(--tv-accent-text)]">
                                     Chốt phần #{f.fill_id}
                                   </span>
                                 </td>
                                 <td>
                                   @ {f.price.toLocaleString('en-US')} ({fmtOrderTimestamp(f.timestamp, f.base_index)})
                                 </td>
-                                <td style={{ color: pnl >= 0 ? 'var(--tv-up)' : 'var(--tv-down)', fontWeight: 600 }}>
+                                <td style={{ color: pnl >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)', fontWeight: 600 }}>
                                   {fmtMoney(pnl, isVnd)}
                                 </td>
                                 <td>—</td>
@@ -1641,7 +1660,7 @@ export const PaperBrokerTab: React.FC = () => {
                                     />
                                     <button
                                       type="button"
-                                      className="px-1.5 py-0.5 rounded text-[10px] bg-[#2962FF] text-white border-0 cursor-pointer"
+                                      className="min-h-[24px] px-1.5 py-0.5 rounded text-[10px] bg-[#2962FF] text-white border-0 cursor-pointer"
                                       onClick={() => void saveJournalNote(pseudoId)}
                                     >
                                       Lưu

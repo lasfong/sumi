@@ -33,6 +33,41 @@ export const SCREENER_LAST_FILTER_STORAGE_KEY = 'sumi_screener_last_filter_v45'
 export const RRG_SCOPE_STORAGE_KEY = 'sumi_rrg_scope_v45'
 export const DEFAULT_COMPANION_TOP_CARD_HEIGHT = 256
 export const DEFAULT_SUMI_AGENT_WIDTH = 380
+export const COMPACT_SPLIT_DOCK_VIEWPORT_HEIGHT = 800
+export const DEFAULT_COMPACT_SPLIT_DOCK_HEIGHT = 208
+export const MAX_PERSISTED_COMPACT_SPLIT_DOCK_HEIGHT = 208
+export const DEFAULT_STANDARD_SPLIT_DOCK_HEIGHT = 276
+
+export function defaultSplitBottomDockHeight(viewportH: number): number {
+  const safeVh = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 780
+  return safeVh <= COMPACT_SPLIT_DOCK_VIEWPORT_HEIGHT
+    ? DEFAULT_COMPACT_SPLIT_DOCK_HEIGHT
+    : DEFAULT_STANDARD_SPLIT_DOCK_HEIGHT
+}
+
+export function resolveEffectiveSplitBottomDockHeight(opts: {
+  persistedOrCurrentHeight: number | null | undefined
+  viewportH: number
+  userResizedInCurrentSession?: boolean
+}): number {
+  const safeVh = Number.isFinite(opts.viewportH) && opts.viewportH > 0 ? opts.viewportH : 780
+  const fallback = defaultSplitBottomDockHeight(safeVh)
+  const raw =
+    typeof opts.persistedOrCurrentHeight === 'number' &&
+    Number.isFinite(opts.persistedOrCurrentHeight) &&
+    opts.persistedOrCurrentHeight > 0
+      ? Math.round(opts.persistedOrCurrentHeight)
+      : fallback
+
+  const hardViewportMax = Math.max(180, Math.min(Math.round(safeVh * 0.44), safeVh - 360))
+  if (safeVh <= COMPACT_SPLIT_DOCK_VIEWPORT_HEIGHT && !opts.userResizedInCurrentSession) {
+    return Math.max(
+      180,
+      Math.min(raw, MAX_PERSISTED_COMPACT_SPLIT_DOCK_HEIGHT, hardViewportMax),
+    )
+  }
+  return Math.max(180, Math.min(raw, hardViewportMax))
+}
 
 export interface DeviceLayoutGeometryV433 {
   companionLeftWidth: number | null

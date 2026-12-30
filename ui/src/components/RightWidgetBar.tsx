@@ -204,10 +204,15 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
       if (quote.lastPrice >= quote.vnBand.ceiling - 1e-6) priceColor = 'var(--tv-vn-ceil)'
       else if (quote.lastPrice <= quote.vnBand.floor + 1e-6) priceColor = 'var(--tv-vn-floor)'
       else if (Math.abs(quote.lastPrice - quote.vnBand.reference) < 1e-6) priceColor = 'var(--tv-vn-ref)'
-      else if (quote.lastPrice > quote.vnBand.reference) priceColor = 'var(--tv-up)'
-      else priceColor = 'var(--tv-down)'
+      else if (quote.lastPrice > quote.vnBand.reference) priceColor = 'var(--tv-up-text)'
+      else priceColor = 'var(--tv-down-text)'
     } else if (chgPct !== null) {
-      priceColor = chgPct > 0 ? 'var(--tv-up)' : chgPct < 0 ? 'var(--tv-down)' : 'var(--tv-text-secondary)'
+      priceColor =
+        chgPct > 0
+          ? 'var(--tv-up-text)'
+          : chgPct < 0
+            ? 'var(--tv-down-text)'
+            : 'var(--tv-text-secondary)'
     }
 
     return (
@@ -218,7 +223,7 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
         onDragStart={onDragStart}
         onDragOver={onDragOver}
         onDrop={onDrop}
-        className="group grid grid-cols-[1fr_76px_64px_16px] gap-x-2 items-center px-2 py-1.5 cursor-pointer border-b tabular-nums"
+        className="group grid grid-cols-[1fr_72px_62px_24px] gap-x-1.5 items-center px-2 py-1 cursor-pointer border-b tabular-nums"
         style={{
           borderColor: 'color-mix(in srgb, var(--tv-border) 45%, transparent)',
           backgroundColor: isSelected ? 'var(--tv-accent-soft)' : undefined,
@@ -252,7 +257,7 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
                 e.stopPropagation()
                 onSelect()
               }}
-              className="font-semibold text-[12px] truncate bg-transparent border-0 p-0 text-inherit cursor-pointer text-left hover:underline"
+              className="inline-flex items-center min-w-[24px] min-h-[24px] font-semibold text-[12px] truncate bg-transparent border-0 p-0 text-inherit cursor-pointer text-left hover:underline"
             >
               {shortSym}
             </button>
@@ -285,7 +290,7 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
         <button
           type="button"
           aria-label={`Xóa ${shortSym} khỏi danh mục`}
-          className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 border-0 bg-transparent p-0 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[#F23645]"
+          className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center rounded opacity-0 group-hover:opacity-100 focus-visible:opacity-100 border-0 bg-transparent hover:bg-[var(--tv-hover)] p-0 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-down-text)]"
           onClick={(e) => {
             e.stopPropagation()
             onRemove()
@@ -1068,7 +1073,7 @@ export const RightWidgetBar: React.FC<{
                 />
                 <button
                   type="button"
-                  className="px-2 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                  className="min-h-[26px] px-2 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
                   onClick={() => {
                     if (!newListName.trim()) return
                     void createNewWatchlist(newListName)
@@ -1097,7 +1102,7 @@ export const RightWidgetBar: React.FC<{
               />
               <button
                 type="submit"
-                className="px-2 py-1 rounded text-[11px] font-medium border cursor-pointer"
+                className="min-w-[26px] min-h-[26px] px-2 py-1 rounded text-[11px] font-medium border cursor-pointer"
                 style={{
                   backgroundColor: 'var(--tv-hover)',
                   borderColor: 'var(--tv-border)',
@@ -1111,14 +1116,14 @@ export const RightWidgetBar: React.FC<{
 
             {/* Color Flag Filter Strip */}
             <div className="flex items-center justify-between gap-1 text-[11px]">
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-0.5">
                 <button
                   type="button"
                   onClick={() => setFlagFilter('all')}
-                  className="px-1.5 py-0.5 rounded border-0 cursor-pointer text-[11px] font-semibold"
+                  className="inline-flex items-center min-h-[24px] px-1.5 py-0.5 rounded border-0 cursor-pointer text-[11px] font-semibold"
                   style={{
                     backgroundColor: flagFilter === 'all' ? 'var(--tv-accent-soft)' : 'transparent',
-                    color: flagFilter === 'all' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                    color: flagFilter === 'all' ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                   }}
                 >
                   Tất cả
@@ -1132,13 +1137,18 @@ export const RightWidgetBar: React.FC<{
                     aria-pressed={flagFilter === fl.key}
                     title={fl.label}
                     onClick={() => setFlagFilter((prev) => (prev === fl.key ? 'all' : fl.key))}
-                    className="w-3.5 h-3.5 rounded-full p-0 cursor-pointer"
-                    style={{
-                      backgroundColor: fl.hex,
-                      border: flagFilter === fl.key ? '2px solid #FFFFFF' : '1px solid rgba(255,255,255,0.2)',
-                      opacity: flagFilter === 'all' || flagFilter === fl.key ? 1 : 0.35,
-                    }}
-                  />
+                    className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center rounded bg-transparent border-0 p-0 cursor-pointer"
+                  >
+                    {/* unslop-anything-ignore status-dot */}
+                    <span
+                      className="w-3.5 h-3.5 rounded-full pointer-events-none"
+                      style={{
+                        backgroundColor: fl.hex,
+                        border: flagFilter === fl.key ? '2px solid #FFFFFF' : '1px solid rgba(255,255,255,0.2)',
+                        opacity: flagFilter === 'all' || flagFilter === fl.key ? 1 : 0.35,
+                      }}
+                    />
+                  </button>
                 ))}
               </div>
               <button
@@ -1147,7 +1157,7 @@ export const RightWidgetBar: React.FC<{
                   const label = `###SECTION:NHÓM ${(activeWatchlist?.tickers.filter((t) => t.startsWith('###')).length ?? 0) + 1}`
                   void addSymbolToWatchlist(label)
                 }}
-                className="border-0 bg-transparent p-0 text-[11px] cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-accent)]"
+                className="inline-flex items-center min-h-[24px] px-1 rounded border-0 bg-transparent text-[11px] cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-accent-text)]"
                 title="Thêm thanh phân mục (Section Header) để gom nhóm mã"
               >
                 + Phân mục
@@ -1157,14 +1167,14 @@ export const RightWidgetBar: React.FC<{
 
           {/* Sortable Watchlist Table Header */}
           <div
-            className="grid grid-cols-[1fr_76px_64px_16px] gap-x-2 items-center px-2 py-1 text-[11px] font-medium shrink-0 select-none"
+            className="grid grid-cols-[1fr_72px_62px_24px] gap-x-1.5 items-center px-2 py-0.5 text-[11px] font-medium shrink-0 select-none"
             style={{ color: 'var(--tv-text-secondary)', borderBottom: '1px solid var(--tv-border)' }}
           >
             {(
               [
-                { key: 'symbol', label: 'Mã', align: 'text-left' },
-                { key: 'price', label: 'Giá khớp', align: 'text-right' },
-                { key: 'pct', label: '% Đổi', align: 'text-right' },
+                { key: 'symbol', label: 'Mã', align: 'text-left justify-start' },
+                { key: 'price', label: 'Giá khớp', align: 'text-right justify-end' },
+                { key: 'pct', label: '% Đổi', align: 'text-right justify-end' },
               ] as const
             ).map((col) => {
               const activeSort = wlSort.key === col.key
@@ -1181,8 +1191,8 @@ export const RightWidgetBar: React.FC<{
                           : { key: 'none', dir: 'desc' },
                     )
                   }
-                  className={`${col.align} whitespace-nowrap border-0 bg-transparent p-0 cursor-pointer font-medium text-[11px]`}
-                  style={{ color: activeSort ? 'var(--tv-accent)' : 'var(--tv-text-secondary)' }}
+                  className={`inline-flex items-center min-h-[24px] ${col.align} whitespace-nowrap border-0 bg-transparent p-0 cursor-pointer font-medium text-[11px]`}
+                  style={{ color: activeSort ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)' }}
                 >
                   {col.label}
                   {activeSort ? (wlSort.dir === 'asc' ? ' ▲' : ' ▼') : ''}
@@ -1284,7 +1294,7 @@ export const RightWidgetBar: React.FC<{
                       <button
                         type="button"
                         aria-label={`Xóa phân mục ${title}`}
-                        className="opacity-0 group-hover:opacity-100 border-0 bg-transparent p-0 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[#F23645]"
+                        className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center rounded opacity-0 group-hover:opacity-100 focus-visible:opacity-100 border-0 bg-transparent hover:bg-[var(--tv-hover)] p-0 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-down-text)]"
                         onClick={() => void removeSymbolFromWatchlist(ticker)}
                       >
                         ×
@@ -1329,7 +1339,7 @@ export const RightWidgetBar: React.FC<{
             {isActiveBlindReplay ? (
               <div
                 className="flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-semibold"
-                style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
+                style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent-text)' }}
               >
                 <EyeOff className="w-3 h-3" aria-hidden="true" />
                 <span>Chế độ Luyện mù — Đang hiển thị giá tại mốc Replay</span>
@@ -1358,7 +1368,7 @@ export const RightWidgetBar: React.FC<{
                   {activeQuote?.vnBand && (
                     <span
                       className="text-[11px] px-1 py-0.5 rounded font-medium"
-                      style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
+                      style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent-text)' }}
                     >
                       {activeQuote.vnBand.label}
                     </span>
@@ -1376,7 +1386,9 @@ export const RightWidgetBar: React.FC<{
                   className="text-[11px] font-semibold"
                   style={{
                     color:
-                      (activeQuote?.changePercent ?? 0) >= 0 ? 'var(--tv-up)' : 'var(--tv-down)',
+                      (activeQuote?.changePercent ?? 0) >= 0
+                        ? 'var(--tv-up-text)'
+                        : 'var(--tv-down-text)',
                   }}
                 >
                   {activeQuote?.change != null
@@ -1481,7 +1493,7 @@ export const RightWidgetBar: React.FC<{
                     <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>ROE</div>
                     <div
                       className="font-semibold"
-                      style={{ color: (activeFunda.roe ?? 0) >= 15 ? 'var(--tv-up)' : undefined }}
+                      style={{ color: (activeFunda.roe ?? 0) >= 15 ? 'var(--tv-up-text)' : undefined }}
                     >
                       {activeFunda.roe != null ? `${activeFunda.roe.toFixed(1)}%` : '—'}
                     </div>
@@ -1520,29 +1532,29 @@ export const RightWidgetBar: React.FC<{
                   { id: 'delivery', label: 'Kênh báo' },
                 ] as const
               ).map((st) => (
-                <button
-                  key={st.id}
-                  type="button"
-                  onClick={() => setAlertSubTab(st.id)}
-                  className="px-1.5 py-0.5 rounded text-[11px] font-semibold border-0 cursor-pointer"
-                  style={{
-                    backgroundColor: alertSubTab === st.id ? 'var(--tv-accent-soft)' : 'transparent',
-                    color: alertSubTab === st.id ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
-                  }}
-                >
-                  {st.label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              className="px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
-              style={{ borderColor: 'var(--tv-border)', backgroundColor: 'transparent', color: 'var(--tv-text-primary)' }}
-              onClick={() => void scanAllWatchlistAlerts(false)}
-              title="Quét ngay tất cả cảnh báo đang chờ trên mọi mã Watchlist"
-            >
-              Quét WL
-            </button>
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => setAlertSubTab(st.id)}
+                    className="min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold border-0 cursor-pointer"
+                    style={{
+                      backgroundColor: alertSubTab === st.id ? 'var(--tv-accent-soft)' : 'transparent',
+                      color: alertSubTab === st.id ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+                    }}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+                style={{ borderColor: 'var(--tv-border)', backgroundColor: 'transparent', color: 'var(--tv-text-primary)' }}
+                onClick={() => void scanAllWatchlistAlerts(false)}
+                title="Quét ngay tất cả cảnh báo đang chờ trên mọi mã Watchlist"
+              >
+                Quét WL
+              </button>
           </div>
 
           {alertSubTab === 'delivery' ? (
@@ -1639,7 +1651,7 @@ export const RightWidgetBar: React.FC<{
                 {alertLogs.length > 0 && (
                   <button
                     type="button"
-                    className="border-0 bg-transparent p-0 text-[#F23645] cursor-pointer text-[11px]"
+                    className="min-h-[24px] px-1 rounded border-0 bg-transparent text-[var(--tv-down-text)] cursor-pointer text-[11px]"
                     onClick={() => void api.clearAlertLogs().then(() => setAlertLogs([]))}
                   >
                     Xóa log
@@ -1659,7 +1671,7 @@ export const RightWidgetBar: React.FC<{
                       style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
                     >
                       <div className="flex items-center justify-between">
-                        <strong className="text-[#2962FF]">{lg.ticker}</strong>
+                        <strong className="text-[var(--tv-accent-text)]">{lg.ticker}</strong>
                         <span className="tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
                           {new Date(lg.triggeredAtMs).toLocaleString('vi-VN', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
                         </span>
@@ -1697,7 +1709,7 @@ export const RightWidgetBar: React.FC<{
                       <button
                         key={m.id}
                         type="button"
-                        className="px-1.5 py-0.5 rounded text-[11px] font-semibold border-0 cursor-pointer"
+                        className="min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold border-0 cursor-pointer"
                         style={{
                           backgroundColor: alertMode === m.id ? 'var(--tv-accent)' : 'var(--tv-hover)',
                           color: alertMode === m.id ? '#FFFFFF' : 'var(--tv-text-secondary)',
@@ -1897,7 +1909,7 @@ export const RightWidgetBar: React.FC<{
                   </label>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 border-0 bg-transparent p-0 cursor-pointer text-[11px] text-[var(--tv-accent)] hover:underline"
+                    className="inline-flex items-center gap-1 min-h-[24px] px-1 border-0 bg-transparent cursor-pointer text-[11px] text-[var(--tv-accent-text)] hover:underline"
                     onClick={() => playAlertChime()}
                     title="Nghe thử âm báo chuông"
                   >
@@ -1908,7 +1920,7 @@ export const RightWidgetBar: React.FC<{
 
                 <button
                   type="submit"
-                  className="w-full py-1.5 rounded text-[11.5px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer"
+                  className="w-full min-h-[28px] py-1.5 rounded text-[11.5px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer"
                 >
                   {alertMode === 'signal'
                     ? '+ Thêm Cảnh Báo Tín Hiệu QMV'
@@ -1940,7 +1952,7 @@ export const RightWidgetBar: React.FC<{
                           <div className="flex items-center gap-1 min-w-0">
                             <button
                               type="button"
-                              className="font-semibold text-[12px] bg-transparent border-0 p-0 cursor-pointer text-[var(--tv-text-primary)] hover:text-[#2962FF] truncate"
+                              className="inline-flex items-center min-h-[24px] font-semibold text-[12px] bg-transparent border-0 p-0 cursor-pointer text-[var(--tv-text-primary)] hover:text-[var(--tv-accent-text)] truncate"
                               onClick={() => setActiveTicker(a.ticker)}
                             >
                               {a.ticker}
@@ -1952,12 +1964,12 @@ export const RightWidgetBar: React.FC<{
                               {kindTag}
                             </span>
                             {a.frequency === 'once_per_bar_close' && (
-                              <span className="px-1 py-0 rounded text-[11px] font-bold bg-[#2962FF]/20 text-[#2962FF]">
+                              <span className="px-1 py-0 rounded text-[11px] font-bold bg-[#2962FF]/20 text-[var(--tv-accent-text)]">
                                 LẶP
                               </span>
                             )}
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
+                          <div className="flex items-center gap-0.5 shrink-0">
                             <span
                               className="px-1.5 py-0.5 rounded text-[11px] font-bold uppercase"
                               style={{
@@ -1969,9 +1981,9 @@ export const RightWidgetBar: React.FC<{
                                       : 'var(--tv-hover)',
                                 color:
                                   a.status === 'armed'
-                                    ? 'var(--tv-up)'
+                                    ? 'var(--tv-up-text)'
                                     : a.status === 'triggered'
-                                      ? 'var(--tv-accent)'
+                                      ? 'var(--tv-accent-text)'
                                       : 'var(--tv-text-secondary)',
                               }}
                             >
@@ -1979,7 +1991,7 @@ export const RightWidgetBar: React.FC<{
                             </span>
                             <button
                               type="button"
-                              className="border-0 bg-transparent p-0.5 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[#2962FF]"
+                              className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] p-0 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-accent-text)]"
                               onClick={() => {
                                 if (isEditing) {
                                   setEditingAlertId(null)
@@ -1997,7 +2009,7 @@ export const RightWidgetBar: React.FC<{
                             </button>
                             <button
                               type="button"
-                              className="border-0 bg-transparent p-0.5 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-text-primary)]"
+                              className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] p-0 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-text-primary)]"
                               onClick={() => void toggleAlert(a.id, a.status === 'armed' ? 'paused' : 'armed')}
                               title={a.status === 'armed' ? 'Tạm dừng cảnh báo' : 'Kích hoạt lại cảnh báo'}
                             >
@@ -2005,7 +2017,7 @@ export const RightWidgetBar: React.FC<{
                             </button>
                             <button
                               type="button"
-                              className="border-0 bg-transparent p-0.5 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[#F23645]"
+                              className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] p-0 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-down-text)]"
                               onClick={() => void removeAlert(a.id)}
                               title="Xóa cảnh báo"
                             >
@@ -2228,7 +2240,7 @@ export const RightWidgetBar: React.FC<{
                               scrollActiveChartToTimestamp(p0Ts)
                             }
                           }}
-                          className="min-w-0 flex-1 text-left bg-transparent border-0 p-0 cursor-pointer text-[var(--tv-text-primary)] hover:text-[#2962FF]"
+                          className="min-w-0 min-h-[24px] flex-1 text-left bg-transparent border-0 p-0 cursor-pointer text-[var(--tv-text-primary)] hover:text-[var(--tv-accent-text)]"
                           title={typeof p0Ts === 'number' ? 'Nhấp để cuộn biểu đồ tới vị trí hình vẽ này' : undefined}
                         >
                           <div className="text-[11.5px] font-semibold truncate">

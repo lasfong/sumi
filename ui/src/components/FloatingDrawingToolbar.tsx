@@ -245,7 +245,7 @@ export const FloatingDrawingToolbar: React.FC<FloatingDrawingToolbarProps> = ({
                 type="color"
                 value={selected.color}
                 onChange={(e) => onChangeColor(e.target.value)}
-                className="w-7 h-5 border-0 bg-transparent cursor-pointer p-0"
+                className="w-7 min-h-[24px] h-6 border-0 bg-transparent cursor-pointer p-0"
               />
             </label>
           </div>
@@ -426,7 +426,7 @@ export const FloatingDrawingToolbar: React.FC<FloatingDrawingToolbarProps> = ({
         tabIndex={hasNativeFocusGroup ? undefined : -1}
         aria-label="Xóa hình vẽ đang chọn"
         onClick={onDelete}
-        className="tv-icon-btn w-7 h-7 hover:text-[#F23645]"
+        className="tv-icon-btn w-7 h-7 hover:text-[var(--tv-down-text)]"
         title="Xóa hình vẽ đang chọn (Delete / Backspace)"
       >
         <Trash2 aria-hidden="true" className="w-3.5 h-3.5" />

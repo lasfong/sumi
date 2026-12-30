@@ -27,6 +27,7 @@ import * as api from '../api/tauri'
 import { drawingSyncBus } from '../chart/drawingSyncBus'
 import { DEFAULT_SUMI_AGENT_WIDTH, useWorkspaceStore } from '../store/workspaceStore'
 import { SUMI_WORKSTATION_VERSION, formatShortcut } from '../utils/platform'
+import { sanitizeAgentMarkdownForDisplay } from '../utils/vietnameseDisplaySanitizer'
 import { matchesViQuery } from '../utils/vnMarket'
 import type {
   AgentActionChipDto,
@@ -179,7 +180,8 @@ export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boole
   text,
   fullscreen = false,
 }) => {
-  const lines = text.split(/\r?\n/)
+  const safeText = sanitizeAgentMarkdownForDisplay(text)
+  const lines = safeText.split(/\r?\n/)
   const elements: React.ReactNode[] = []
   let bulletBuffer: string[] = []
 
@@ -520,7 +522,7 @@ export function SumiGlobalQuickAskStrip(): React.ReactElement {
         borderTop: '1px solid var(--tv-border)',
       }}
     >
-      <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
+      <Bot className="w-4 h-4 text-[var(--tv-accent-text)] shrink-0" />
       <input
         type="text"
         data-testid="global-sumi-quick-ask-input"
@@ -2121,7 +2123,7 @@ export const SumiAgentDrawer: React.FC<{
                 <PanelLeft className="w-3.5 h-3.5" />
               </button>
             )}
-            <Bot className="w-3.5 h-3.5 text-[#2962FF] shrink-0" />
+            <Bot className="w-3.5 h-3.5 text-[var(--tv-accent-text)] shrink-0" />
             <span
               className={`text-[11.5px] font-bold ${
                 isFullscreen || isBlindMasked ? 'truncate max-w-[220px]' : 'shrink-0 whitespace-nowrap'
@@ -2147,7 +2149,7 @@ export const SumiAgentDrawer: React.FC<{
                       aria-label="Lịch sử phiên hội thoại"
                       title="Xem lại & chuyển nhanh giữa các phiên hội thoại cũ"
                       onClick={() => setHistoryPopoverOpen((v) => !v)}
-                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+                      className="min-h-[24px] min-w-[24px] inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
                       style={{
                         backgroundColor: historyPopoverOpen ? 'var(--tv-accent-soft)' : 'transparent',
                         borderColor: historyPopoverOpen ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -2179,7 +2181,7 @@ export const SumiAgentDrawer: React.FC<{
                             type="button"
                             disabled={chatBusy}
                             onClick={() => void handleCreateNewSession()}
-                            className="px-2 py-0.5 rounded text-[11px] font-bold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+                            className="min-h-[24px] min-w-[24px] px-2 py-0.5 rounded text-[11px] font-bold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
                           >
                             <Plus className="w-3 h-3" />
                             <span>Phiên mới</span>
@@ -2212,7 +2214,7 @@ export const SumiAgentDrawer: React.FC<{
                   aria-label="Tạo cuộc trò chuyện mới"
                   disabled={chatBusy}
                   onClick={() => void handleCreateNewSession()}
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
+                  className="min-h-[24px] min-w-[24px] inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap disabled:opacity-50"
                   style={{
                     backgroundColor: 'rgba(41, 98, 255, 0.14)',
                     borderColor: 'rgba(41, 98, 255, 0.45)',
@@ -2503,7 +2505,7 @@ export const SumiAgentDrawer: React.FC<{
                     type="button"
                     disabled={chatBusy}
                     onClick={() => void sendPrompt(q)}
-                    className="px-2 py-0.5 rounded text-[11px] border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
+                    className="min-h-[24px] min-w-[24px] inline-flex items-center px-2 py-0.5 rounded text-[11px] border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
                     style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
                   >
                     {q}
@@ -2634,7 +2636,7 @@ export const SumiAgentDrawer: React.FC<{
                     className="p-3 rounded text-[11px] leading-relaxed"
                     style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
                   >
-                    <div className="font-semibold mb-1 text-[#2962FF]">
+                    <div className="font-semibold mb-1 text-[var(--tv-accent-text)]">
                       {`🔒 Phòng Tập Mù Dojo (${displayTicker} · 0% Lộ Đề)`}
                     </div>
                     <p style={{ color: 'var(--tv-text-secondary)' }}>
@@ -2690,7 +2692,7 @@ export const SumiAgentDrawer: React.FC<{
                             color: 'var(--tv-warn-text)',
                           }}
                         >
-                          ⚠️ {m.meta.acpErrorNote}
+                          ⚠️ {sanitizeAgentMarkdownForDisplay(m.meta.acpErrorNote)}
                         </div>
                       )}
                       <FormattedAgentMarkdown text={m.text} fullscreen={isFullscreen} />
@@ -2704,7 +2706,7 @@ export const SumiAgentDrawer: React.FC<{
                               className="min-h-[24px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/15 hover:bg-[#089981]/25 border border-[#089981]/40 cursor-pointer"
                               style={{ color: 'var(--tv-up-text)' }}
                             >
-                              {cchip.label}
+                              {sanitizeAgentMarkdownForDisplay(cchip.label)}
                             </button>
                           ))}
                         </div>
@@ -2719,7 +2721,7 @@ export const SumiAgentDrawer: React.FC<{
                               className="w-full text-left min-h-[24px] px-2.5 py-1.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 hover:bg-[#2962FF]/25 border border-[#2962FF]/40 cursor-pointer"
                               style={{ color: 'var(--tv-accent-text)' }}
                             >
-                              {chip.labelVi}
+                              {sanitizeAgentMarkdownForDisplay(chip.labelVi)}
                             </button>
                           ))}
                         </div>
@@ -2903,7 +2905,7 @@ export const SumiAgentDrawer: React.FC<{
               >
                 <div>
                   <div className="text-[11px] opacity-70">Kỷ luật TB</div>
-                  <div className="font-bold text-[#089981]">{dojoReport.avgDisciplineScore.toFixed(0)}/100</div>
+                  <div className="font-bold text-[var(--tv-up-text)]">{dojoReport.avgDisciplineScore.toFixed(0)}/100</div>
                 </div>
                 <div>
                   <div className="text-[11px] opacity-70">Tổng Net R</div>
@@ -2931,7 +2933,7 @@ export const SumiAgentDrawer: React.FC<{
                       {ep.summaryVi}
                     </div>
                   </div>
-                  <span className="px-1.5 py-0.5 rounded font-bold text-[11px] bg-[#089981]/20 text-[#089981]">
+                  <span className="px-1.5 py-0.5 rounded font-bold text-[11px] bg-[#089981]/20 text-[var(--tv-up-text)]">
                     {ep.disciplineScore100}đ ({ep.grade})
                   </span>
                 </div>
@@ -3033,7 +3035,7 @@ export const SumiAgentDrawer: React.FC<{
               className="p-2.5 rounded space-y-2 tabular-nums"
               style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
             >
-              <div className="font-semibold text-[#089981]">{arenaReport.verdictVi}</div>
+              <div className="font-semibold text-[var(--tv-up-text)]">{arenaReport.verdictVi}</div>
               {arenaReport.coachingInsight && (
                 <div
                   className="text-[11px] p-1.5 rounded leading-relaxed"
@@ -3053,13 +3055,13 @@ export const SumiAgentDrawer: React.FC<{
                   <div>MaxDD: {arenaReport.human.maxDrawdownPct.toFixed(1)}%</div>
                   <div>Win-rate: {arenaReport.human.winRatePct.toFixed(1)}% ({arenaReport.human.tradeCount} lệnh)</div>
                   {arenaReport.human.quarantinedRuleViolations > 0 && (
-                    <div className="text-[#F23645] mt-1 font-semibold">
+                    <div className="text-[var(--tv-down-text)] mt-1 font-semibold">
                       Cách ly {arenaReport.human.quarantinedRuleViolations} lệnh Sai quy tắc
                     </div>
                   )}
                 </div>
                 <div className="p-2 rounded" style={{ border: '1px solid var(--tv-border)' }}>
-                  <div className="font-bold mb-1 text-[#2962FF]">🤖 {arenaReport.sumiAgent.label}</div>
+                  <div className="font-bold mb-1 text-[var(--tv-accent-text)]">🤖 {arenaReport.sumiAgent.label}</div>
                   <div>Lợi nhuận: {arenaReport.sumiAgent.totalReturnPct.toFixed(2)}%</div>
                   <div>MaxDD: {arenaReport.sumiAgent.maxDrawdownPct.toFixed(1)}%</div>
                   <div>
@@ -3070,7 +3072,7 @@ export const SumiAgentDrawer: React.FC<{
               <button
                 type="button"
                 onClick={() => void overlayArenaMarkers()}
-                className="w-full py-1.5 rounded text-[11px] font-semibold bg-[#089981]/20 text-[#089981] border border-[#089981]/40 cursor-pointer"
+                className="w-full py-1.5 rounded text-[11px] font-semibold bg-[#089981]/20 text-[var(--tv-up-text)] border border-[#089981]/40 cursor-pointer"
               >
                 ⚔️ Vẽ Đè Lệnh Của Bạn & Sumi Agent Lên Cùng Biểu Đồ
               </button>
@@ -3100,7 +3102,7 @@ export const SumiAgentDrawer: React.FC<{
                   type="button"
                   data-testid="skill-lab-open-scorecard-btn"
                   onClick={() => openLabTool('scorecard')}
-                  className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
+                  className="min-h-[24px] min-w-[24px] inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
                   style={{
                     backgroundColor: 'var(--tv-accent-soft)',
                     borderColor: 'var(--tv-accent)',
@@ -3336,7 +3338,7 @@ export const SumiAgentDrawer: React.FC<{
                     type="button"
                     aria-label="Đóng chi tiết kỹ năng"
                     onClick={() => setViewingSkill(null)}
-                    className="px-2 py-0.5 rounded text-[11px] font-semibold border bg-transparent cursor-pointer shrink-0"
+                    className="min-h-[24px] min-w-[24px] inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold border bg-transparent cursor-pointer shrink-0"
                     style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
                   >
                     Đóng ✕
@@ -3405,11 +3407,11 @@ export const SumiAgentDrawer: React.FC<{
                   >
                     <div className="font-semibold text-[11px] truncate flex items-center gap-1">
                       <span className="truncate">{sk.name}</span>
-                      <span className="text-[11px] px-1 py-0.5 rounded bg-[#2962FF]/20 text-[#2962FF] shrink-0">
+                      <span className="text-[11px] px-1 py-0.5 rounded bg-[#2962FF]/20 text-[var(--tv-accent-text)] shrink-0">
                         {sk.tier}
                       </span>
                       {sk.tier === 'learned' && isPinned && (
-                        <span className="text-[11px] px-1 py-0.5 rounded bg-[#089981]/20 text-[#089981] shrink-0">
+                        <span className="text-[11px] px-1 py-0.5 rounded bg-[#089981]/20 text-[var(--tv-up-text)] shrink-0">
                           Đã ghim
                         </span>
                       )}
@@ -3451,8 +3453,8 @@ export const SumiAgentDrawer: React.FC<{
                         }}
                         className={`px-1.5 py-1 rounded text-[11px] font-semibold border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50 ${
                           isPinned
-                            ? 'bg-[#089981]/25 text-[#089981]'
-                            : 'bg-[#2962FF]/15 text-[#2962FF]'
+                            ? 'bg-[#089981]/25 text-[var(--tv-up-text)]'
+                            : 'bg-[#2962FF]/15 text-[var(--tv-accent-text)]'
                         }`}
                         title={isPinned ? 'Bỏ ghim kỹ năng' : 'Ghim bảo vệ kỹ năng khỏi lưu trữ tự động'}
                       >
@@ -3476,7 +3478,7 @@ export const SumiAgentDrawer: React.FC<{
                               setSkillBusy(false)
                             }
                           }}
-                          className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                          className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/20 text-[var(--tv-up-text)] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
                           title="Khôi phục kỹ năng về trạng thái đang bật"
                         >
                           Khôi phục
@@ -3498,7 +3500,7 @@ export const SumiAgentDrawer: React.FC<{
                             setSkillBusy(false)
                           }
                         }}
-                        className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#F23645]/20 text-[#F23645] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                        className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#F23645]/20 text-[var(--tv-down-text)] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
                         title="Hoàn tác 1 chạm qua .skill_ledger.jsonl"
                       >
                         <RotateCcw aria-hidden="true" className="w-3 h-3" /> Undo
@@ -3560,7 +3562,7 @@ export const SumiAgentDrawer: React.FC<{
                           setSkillBusy(false)
                         }
                       }}
-                      className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/20 text-[#089981] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                      className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#089981]/20 text-[var(--tv-up-text)] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
                       title="Khôi phục 1 chạm về kho kỹ năng đang bật"
                     >
                       Khôi phục
@@ -3583,7 +3585,7 @@ export const SumiAgentDrawer: React.FC<{
                           setSkillBusy(false)
                         }
                       }}
-                      className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF]/15 text-[#2962FF] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
+                      className="px-1.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF]/15 text-[var(--tv-accent-text)] border-0 cursor-pointer flex items-center gap-0.5 disabled:opacity-50"
                       title="Ghim và kích hoạt lại kỹ năng"
                     >
                       <Pin aria-hidden="true" className="w-3 h-3" /> Ghim
@@ -3611,7 +3613,7 @@ export const SumiAgentDrawer: React.FC<{
                   style={{ backgroundColor: 'var(--tv-bg-chart)', border: '1px solid var(--tv-border)' }}
                 >
                   <div className="flex items-center justify-between text-[11px] opacity-80">
-                    <span className="font-semibold text-[#2962FF]">
+                    <span className="font-semibold text-[var(--tv-accent-text)]">
                       {isBlindMasked ? 'MÃ ẨN' : (les.symbol ?? 'ALL')} · {les.patternTag}
                     </span>
                     <span className="font-mono">

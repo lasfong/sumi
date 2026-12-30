@@ -413,7 +413,7 @@ export const cvdIndicator: IndicatorTemplate<CvdPoint> = {
     const bw = ctx.measureText(label).width + 10
     const placeBelowWindowBar = bounding.height >= 48
     const bx = Math.max(6, bounding.width - bw - (placeBelowWindowBar ? 8 : 140))
-    const by = placeBelowWindowBar ? 30 : 5
+    const by = placeBelowWindowBar ? 32 : 5
     ctx.fillStyle = 'rgba(251, 192, 45, 0.16)'
     ctx.strokeStyle = '#FBC02D'
     ctx.lineWidth = 1

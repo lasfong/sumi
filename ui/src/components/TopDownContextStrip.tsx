@@ -6,6 +6,10 @@ import {
   useWorkspaceStore,
 } from '../store/workspaceStore'
 import { resolveEffectiveCausalAsOf } from '../utils/indicatorSeriesCache'
+import {
+  formatVietnameseEnumBadge,
+  sanitizeAgentMarkdownForDisplay,
+} from '../utils/vietnameseDisplaySanitizer'
 import { formatWeeklyFocusRoleTagVi, isSyntheticFormulaTicker } from '../utils/vnMarket'
 
 export const TopDownContextStrip: React.FC = () => {
@@ -147,11 +151,15 @@ export const TopDownContextStrip: React.FC = () => {
     activeSymBare.startsWith('HNXINDEX') ||
     activeSymBare.startsWith('HNX30') ||
     activeSymBare.startsWith('UPCOMINDEX')
+  const shortPitAsOf =
+    effectiveAsOf && /^\d{4}-\d{2}-\d{2}$/.test(effectiveAsOf)
+      ? `${effectiveAsOf.slice(8, 10)}/${effectiveAsOf.slice(5, 7)}/${effectiveAsOf.slice(2, 4)}`
+      : effectiveAsOf
 
   return (
     <div
       aria-label="Ngữ cảnh QMV Top-Down từ Yumeko"
-      className="relative z-20 flex items-center justify-between gap-1.5 px-2 shrink-0 overflow-visible select-none text-[11px] tabular-nums"
+      className="relative z-20 flex items-center justify-between gap-[4px] px-[6px] shrink-0 overflow-visible select-none text-[11px] tabular-nums"
       style={{
         minHeight: 30,
         height: 30,
@@ -160,11 +168,11 @@ export const TopDownContextStrip: React.FC = () => {
         color: 'var(--tv-text-secondary)',
       }}
     >
-      <div className="flex items-center gap-1.5 flex-1 min-w-0 overflow-hidden whitespace-nowrap">
+      <div className="flex items-center gap-[4px] flex-1 min-w-0 overflow-hidden whitespace-nowrap">
         <button
           type="button"
           onClick={() => setRightTab('yumeko')}
-          className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
+          className="inline-flex items-center gap-1 min-h-[26px] px-[6px] py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
           style={{
             backgroundColor: yumekoStatus?.available ? 'rgba(8, 153, 129, 0.16)' : 'rgba(251, 192, 45, 0.14)',
             color: yumekoStatus?.available ? 'var(--tv-up-badge-text)' : 'var(--tv-warn-text)',
@@ -182,14 +190,15 @@ export const TopDownContextStrip: React.FC = () => {
         {replay?.active && effectiveAsOf && (
           <span
             data-testid="topdown-replay-pit-badge"
-            className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded font-semibold shrink-0"
+            className="inline-flex items-center gap-1 min-h-[26px] px-[6px] py-0.5 rounded font-semibold shrink-0"
             style={{
               backgroundColor: 'var(--tv-accent-soft)',
               color: 'var(--tv-accent-text)',
             }}
             title={`Đang khóa tường lửa nhân quả Point-in-Time theo con trỏ Bar Replay (${effectiveAsOf})`}
           >
-            <span>⏪ Replay PIT: {effectiveAsOf}</span>
+            <span className="min-[1420px]:hidden">⏪ PIT {shortPitAsOf}</span>
+            <span className="hidden min-[1420px]:inline">⏪ Replay PIT: {effectiveAsOf}</span>
           </span>
         )}
 
@@ -200,7 +209,9 @@ export const TopDownContextStrip: React.FC = () => {
               type="button"
               data-testid="topdown-weekly-scenario-badge"
               onClick={() => setRightTab('yumeko')}
-              className="inline-flex items-center gap-1 min-h-[26px] max-w-[195px] min-[1440px]:max-w-[270px] 2xl:max-w-[390px] min-w-0 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer"
+              className={`inline-flex items-center gap-1 min-h-[26px] ${
+                replay?.active ? 'max-w-[138px]' : 'max-w-[180px]'
+              } min-[1440px]:max-w-[270px] 2xl:max-w-[390px] min-w-0 px-[6px] py-0.5 rounded font-semibold border-0 cursor-pointer`}
               style={{
                 backgroundColor:
                   activeBranch.scenario_code === 'bull'
@@ -260,14 +271,18 @@ export const TopDownContextStrip: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] shrink-0"
+            className="inline-flex items-center gap-1 min-h-[26px] px-[6px] py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] shrink-0"
             style={{ color: 'var(--tv-text-primary)' }}
             title="VM01: Tâm lý & Chu kỳ Dòng tiền Thị trường (Yumeko Blackbox)"
           >
             <span className="font-semibold text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
               VM01
             </span>
-            {vm01.marketSentiment !== null && <span>Sent {vm01.marketSentiment.toFixed(1)}</span>}
+            {vm01.marketSentiment !== null && (
+              <span className={replay?.active ? 'hidden min-[1360px]:inline' : undefined}>
+                Sent {vm01.marketSentiment.toFixed(1)}
+              </span>
+            )}
             {vm01.marketBbm05 !== null && (
               <span style={{ color: vm01.marketBbm05 >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                 BBM5 {vm01.marketBbm05.toFixed(1)}
@@ -280,7 +295,7 @@ export const TopDownContextStrip: React.FC = () => {
         {isFormulaTicker ? (
           <span
             data-testid="topdown-formula-pill"
-            className="inline-flex items-center gap-1 min-h-[26px] min-w-0 shrink px-1.5 py-0.5 rounded font-semibold"
+            className="inline-flex items-center gap-1 min-h-[26px] min-w-0 shrink px-[6px] py-0.5 rounded font-semibold"
             style={{
               backgroundColor: 'var(--tv-accent-soft)',
               color: 'var(--tv-accent-text)',
@@ -293,14 +308,14 @@ export const TopDownContextStrip: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded border-0 cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1 min-h-[26px] px-[6px] py-0.5 rounded border-0 cursor-pointer shrink-0"
             style={{
               backgroundColor: isReal ? 'rgba(8, 153, 129, 0.13)' : 'rgba(251, 192, 45, 0.12)',
               color: isReal ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
             }}
             title={
               isReal
-                ? 'HP01: Dữ liệu QMV Blackbox gốc đọc chỉ-đọc từ Yumeko'
+                ? `HP01: Dữ liệu QMV Blackbox gốc đọc chỉ-đọc từ Yumeko${bb?.moneyInToday ? ' · TIỀN VÀO' : ''}`
                 : 'HP01: Không có dòng QMV Blackbox cho mã này — đang dùng BB nội bộ của Sumi'
             }
           >
@@ -310,7 +325,13 @@ export const TopDownContextStrip: React.FC = () => {
               <span className="hidden min-[1440px]:inline">· DSPI {bb.dspi.toFixed(1)}</span>
             )}
             {bb?.moneyInToday && (
-              <span className="px-1 rounded text-[11px] font-bold bg-[#047857] text-white">TIỀN VÀO</span>
+              <span
+                className={`${
+                  replay?.active ? 'hidden min-[1420px]:inline-block' : 'hidden min-[1260px]:inline-block'
+                } px-1 rounded text-[10.5px] font-bold bg-[#047857] text-white`}
+              >
+                TIỀN VÀO
+              </span>
             )}
           </button>
         )}
@@ -368,12 +389,12 @@ export const TopDownContextStrip: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="hidden min-[1400px]:inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
+            className="hidden min-[1400px]:inline-flex items-center gap-1 min-h-[26px] px-[6px] py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
             style={{
               backgroundColor: 'var(--tv-accent-soft)',
               color: 'var(--tv-accent-text)',
             }}
-            title={`DM01 Watchlist Yumeko (${wl.strategyTag}): ${wl.note}`}
+            title={`DM01 Watchlist Yumeko (${formatVietnameseEnumBadge(wl.strategyTag)}): ${sanitizeAgentMarkdownForDisplay(wl.note)}`}
           >
             <Star className="w-3 h-3 shrink-0" />
             <span>Theo dõi ★</span>
@@ -382,19 +403,19 @@ export const TopDownContextStrip: React.FC = () => {
         {yumekoLoading && <span className="text-[11px] opacity-70 shrink-0">Đang nạp...</span>}
       </div>
 
-      {/* Right controls: PIT `as_of` Date Lock + 1-click KT01 Verdict Export (`BUG-V32-006` shrink-0 pl-1.5) */}
+      {/* Right controls: PIT Date Lock + 1-click KT01 Verdict Export (`BUG-V32-006` shrink-0 pl-1.5) */}
       <div
-        className="flex items-center gap-1.5 shrink-0 pl-1.5"
+        className="flex items-center gap-[4px] shrink-0 pl-[6px]"
         style={{ borderLeft: '1px solid var(--tv-border)' }}
       >
-        <label className="inline-flex items-center gap-1" title="Khóa mốc Point-in-Time as_of đồng bộ với Yumeko">
+        <label className="inline-flex items-center gap-1" title="Khóa mốc Point-in-Time đồng bộ với Yumeko">
           <CalendarClock className="w-3 h-3 shrink-0" />
-          <span className="hidden xl:inline text-[11px]">as_of:</span>
+          <span className="hidden min-[2200px]:inline text-[11px]">Mốc PIT:</span>
           <select
-            aria-label="Khóa ngày chốt as_of Point-in-Time"
+            aria-label="Khóa ngày chốt Mốc PIT Point-in-Time"
             value={yumekoAsOf ?? ''}
             onChange={(e) => setYumekoAsOf(e.target.value || null)}
-            className="min-w-[26px] min-h-[26px] max-w-[126px] 2xl:max-w-none px-1.5 py-0 rounded text-[11px] cursor-pointer"
+            className="min-w-[26px] min-h-[26px] max-w-[106px] min-[1420px]:max-w-[132px] 2xl:max-w-none px-[5px] py-0 rounded text-[11px] cursor-pointer"
             style={{
               height: 26,
               backgroundColor: effectiveAsOf ? 'var(--tv-accent-soft)' : 'var(--tv-bg-input)',
@@ -420,7 +441,7 @@ export const TopDownContextStrip: React.FC = () => {
           type="button"
           disabled={exportingKt01}
           onClick={() => void exportActiveKt01Verdict(true)}
-          className="inline-flex items-center gap-1 min-w-[26px] min-h-[26px] px-2 py-0 rounded font-semibold border-0 cursor-pointer text-white bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-60 whitespace-nowrap"
+          className="inline-flex items-center gap-1 min-w-[26px] min-h-[26px] px-[7px] py-0 rounded font-semibold border-0 cursor-pointer text-white bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-60 whitespace-nowrap"
           style={{ height: 26 }}
           title="Đánh giá & xuất gói bằng chứng kỹ thuật KT01 (JSON + Markdown có SHA-256) trả về Yumeko / agy acp"
         >

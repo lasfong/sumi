@@ -124,7 +124,7 @@ export const ReplayControlBar: React.FC<{
   const isBottomStrip =
     dockPosition === 'bottom-strip' || dockPosition === 'bottom-overlay'
   const stripOuterClass =
-    'relative z-30 h-[32px] min-h-[32px] w-full shrink-0 flex items-center select-none px-2'
+    '@container relative z-30 h-[32px] min-h-[32px] w-full shrink-0 flex items-center select-none px-[6px]'
   const popoverPositionClass = isBottomStrip
     ? 'bottom-[calc(100%+6px)]'
     : 'top-[calc(100%+6px)]'
@@ -133,14 +133,14 @@ export const ReplayControlBar: React.FC<{
     <div ref={menuRef} className="relative shrink-0">
       <button
         type="button"
-        className="tv-btn min-w-[26px] min-h-[26px] h-[26px] px-1.5 text-[11px] rounded shrink-0"
+        className="tv-btn min-w-[26px] min-h-[26px] h-[26px] px-[6px] text-[11px] rounded shrink-0"
         data-active={sessionsMenuOpen}
         onClick={() => setSessionsMenuOpen((v) => !v)}
         title="Lưu hoặc mở lại phiên luyện tập Bar Replay (bảo toàn vị trí nến & sổ lệnh giấy)"
       >
         {allowSave ? <Bookmark className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> : <FolderOpen className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
         <span>
-          <span className="hidden min-[1400px]:inline">{allowSave ? 'Lưu ' : 'Phiên '}</span>({replaySessions.length})
+          <span className="hidden @[1360px]:inline min-[1760px]:inline">{allowSave ? 'Lưu ' : 'Phiên '}</span>({replaySessions.length})
         </span>
       </button>
       {sessionsMenuOpen && (
@@ -248,25 +248,25 @@ export const ReplayControlBar: React.FC<{
       >
         <div
           data-testid="replay-selecting-cut-bar"
-          className="w-full h-full flex items-center justify-between gap-1.5 relative"
+          className="w-full h-full flex items-center justify-between gap-[5px] relative"
         >
-          <div className="flex items-center gap-1.5 text-[11px] shrink-0 whitespace-nowrap">
+          <div className="flex items-center gap-[5px] text-[11px] shrink-0 whitespace-nowrap">
             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-bold tracking-wide bg-[#2962FF] text-white shrink-0">
               <Scissors className="w-3 h-3 shrink-0" />
               <span>CHỌN ĐIỂM CẮT</span>
-              <span className="hidden min-[1400px]:inline">REPLAY</span>
+              <span className="hidden @[1120px]:inline min-[1760px]:inline">REPLAY</span>
             </span>
-            <span className="hidden min-[1440px]:inline truncate max-w-[300px]" style={{ color: 'var(--tv-text-secondary)' }}>
+            <span className="hidden @[1040px]:inline min-[1760px]:inline truncate max-w-[300px]" style={{ color: 'var(--tv-text-secondary)' }}>
               Di chuyển rèm xanh trên biểu đồ và nhấp vào vị trí quá khứ muốn cắt nến.
             </span>
           </div>
-          <div className="flex items-center gap-1 shrink-0 whitespace-nowrap">
+          <div className="flex items-center gap-[4px] shrink-0 whitespace-nowrap">
             {renderSavedSessionsPopover(false)}
             <select
               aria-label="Chủ đề đề thi Dojo lịch sử mù"
               value={dojoTheme}
               onChange={(e) => setDojoTheme(e.target.value)}
-              className="min-h-[26px] h-[26px] px-1.5 rounded text-[11px] max-w-[148px] shrink-0"
+              className="min-h-[26px] h-[26px] px-1.5 rounded text-[11px] max-w-[144px] shrink-0"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
             >
               {DOJO_THEME_OPTIONS.map((opt) => (
@@ -277,7 +277,7 @@ export const ReplayControlBar: React.FC<{
             </select>
             <button
               type="button"
-              className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] font-semibold px-2 shrink-0"
+              className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] font-semibold px-[7px] shrink-0"
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--tv-warn-text) 14%, transparent)',
                 color: 'var(--tv-warn-text)',
@@ -288,7 +288,7 @@ export const ReplayControlBar: React.FC<{
             >
               <Dices className="w-3.5 h-3.5 shrink-0" />
               <span>
-                Vào <span className="hidden min-[1400px]:inline">Phòng Thi </span>Dojo
+                Vào <span className="hidden @[960px]:inline min-[1760px]:inline">Phòng Thi </span>Dojo
               </span>
             </button>
             <button
@@ -355,10 +355,10 @@ export const ReplayControlBar: React.FC<{
     >
       <div
         data-testid="replay-active-control-bar"
-        className="w-full h-full flex items-center justify-between gap-1.5 relative overflow-x-auto no-scrollbar"
+        className="w-full h-full flex items-center justify-between gap-[5px] relative overflow-x-auto no-scrollbar"
       >
         <div
-          className="flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+          className="flex items-center gap-[5px] shrink-0 whitespace-nowrap"
           title={`${replay.ticker} (${intervalsLabel}) · Nến ${replay.cursorIndex + 1}/${replay.totalBars} · ${cutoffLabel}`}
         >
           <span
@@ -371,10 +371,10 @@ export const ReplayControlBar: React.FC<{
             <span aria-hidden="true">{isBlindDrillUnrevealed ? '🔒' : '⏪'}</span>
             {isBlindDrillUnrevealed ? (
               <span>
-                <span className="hidden min-[1400px]:inline">LUYỆN MÙ </span>DOJO
+                <span className="hidden @[1120px]:inline min-[1760px]:inline">LUYỆN MÙ </span>DOJO
               </span>
             ) : (
-              <span className="hidden min-[1400px]:inline">BAR REPLAY</span>
+              <span className="hidden @[1180px]:inline min-[1760px]:inline">BAR REPLAY</span>
             )}
           </span>
           <span className="inline-flex items-center gap-1 text-[11px] tabular-nums shrink-0 whitespace-nowrap">
@@ -404,7 +404,7 @@ export const ReplayControlBar: React.FC<{
           )}
         </div>
 
-        <div className="flex items-center gap-1 shrink-0 whitespace-nowrap">
+        <div className="flex items-center gap-[4px] shrink-0 whitespace-nowrap">
           {isBlindDrillUnrevealed ? (
             <button
               type="button"
@@ -419,29 +419,29 @@ export const ReplayControlBar: React.FC<{
             <>
               <button
                 type="button"
-                className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-1.5 shrink-0"
+                className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-[6px] shrink-0"
                 style={{ color: 'var(--tv-warn-text)' }}
                 onClick={() => void startRandomBlindDrill()}
                 title="Bắt đầu ván Luyện Mù Ngẫu Nhiên mới (ẩn tên mã + chuẩn hóa 100.00)"
               >
                 <Dices className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span className="hidden 2xl:inline">Mù ngẫu nhiên</span>
+                <span className="hidden @[1380px]:inline min-[1820px]:inline">Mù ngẫu nhiên</span>
               </button>
               <button
                 type="button"
-                className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-1.5 shrink-0"
+                className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-[6px] shrink-0"
                 data-active={replayBlindMode}
                 aria-pressed={replayBlindMode}
                 onClick={() => setReplayBlindMode(!replayBlindMode)}
                 title="Chế độ Luyện tập mù (Blind Mode): ẩn giá Live ở Watchlist, Chi tiết mã và hình vẽ tương lai"
               >
                 {replayBlindMode ? <EyeOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> : <Eye className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
-                <span className="hidden 2xl:inline">{replayBlindMode ? 'Luyện mù: BẬT' : 'Luyện mù: TẮT'}</span>
+                <span className="hidden @[1380px]:inline min-[1820px]:inline">{replayBlindMode ? 'Luyện mù: BẬT' : 'Luyện mù: TẮT'}</span>
               </button>
 
-              {/* Jump-to-Date picker (shown on wide >= 1520px viewports so 1280x760 never clips ticker/date) */}
+              {/* Jump-to-Date picker (shown when bar container >= 1120px / viewport >= 1760px so 1536–1640px with RightWidgetBar open has 0.0px overflow) */}
               <label
-                className="hidden min-[1520px]:inline-flex items-center gap-1 min-h-[26px] h-[26px] px-1.5 rounded text-[11px] shrink-0 whitespace-nowrap"
+                className="hidden @[1120px]:inline-flex min-[1760px]:inline-flex items-center gap-1 min-h-[26px] h-[26px] px-[5px] rounded text-[11px] shrink-0 whitespace-nowrap"
                 style={{ backgroundColor: 'var(--tv-bg-input)', border: '1px solid var(--tv-border)', color: 'var(--tv-text-secondary)' }}
                 title="Nhảy thẳng đến ngày giao dịch bất kỳ trong quá khứ"
               >
@@ -459,7 +459,7 @@ export const ReplayControlBar: React.FC<{
                       void jumpReplay(ms)
                     }
                   }}
-                  className="bg-transparent border-0 text-[11px] tabular-nums min-w-[112px] w-[112px] whitespace-nowrap shrink-0"
+                  className="bg-transparent border-0 text-[11px] tabular-nums min-w-[110px] w-[110px] whitespace-nowrap shrink-0"
                   style={{ color: 'var(--tv-text-primary)' }}
                 />
               </label>
@@ -471,7 +471,7 @@ export const ReplayControlBar: React.FC<{
           <div className="tv-divider-v shrink-0" />
           <button
             type="button"
-            className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-1.5 shrink-0"
+            className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-[6px] shrink-0"
             data-active={replaySelectingCut}
             onClick={() => {
               setReplayPlaying(false)
@@ -480,7 +480,7 @@ export const ReplayControlBar: React.FC<{
             title="Chọn cây nến bất kỳ trên biểu đồ để cắt điểm phát lại (Jump to Bar)"
           >
             <Scissors className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden 2xl:inline">Chọn điểm cắt</span>
+            <span className="hidden @[1380px]:inline min-[1820px]:inline">Chọn điểm cắt</span>
           </button>
 
           <button
@@ -544,27 +544,27 @@ export const ReplayControlBar: React.FC<{
 
           <button
             type="button"
-            className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-1.5 shrink-0"
+            className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-[6px] shrink-0"
             onClick={() => void handleQuickTagStaticSample()}
             title="Chế độ Thống kê Tĩnh Nukida: gắn nhãn nhanh mẫu hình tại nến hiện tại vào kho 100 biểu đồ"
           >
             <Bookmark className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden 2xl:inline">+Mẫu tĩnh</span>
+            <span className="hidden @[1380px]:inline min-[1820px]:inline">+Mẫu tĩnh</span>
           </button>
           <button
             type="button"
-            className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-1.5 shrink-0"
+            className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-[6px] shrink-0"
             style={{ color: 'var(--tv-warn-text)' }}
             onClick={() => setDebriefModalOpen(true)}
             title="Xem báo cáo Tổng kết & Giám khảo Chấm điểm Kỷ luật QMV/PA (0–100đ)"
           >
             <Award className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden 2xl:inline">Chấm điểm</span>
+            <span className="hidden @[1380px]:inline min-[1820px]:inline">Chấm điểm</span>
           </button>
 
           <button
             type="button"
-            className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-1.5 shrink-0"
+            className="tv-btn min-w-[26px] min-h-[26px] h-[26px] rounded text-[11px] px-[6px] shrink-0"
             style={{ color: 'var(--tv-down-text)' }}
             onClick={() => void stopReplay()}
             title="Thoát chế độ Bar Replay và khôi phục dữ liệu đầy đủ"

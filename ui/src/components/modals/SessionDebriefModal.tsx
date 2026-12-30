@@ -177,7 +177,7 @@ export const SessionDebriefModal: React.FC = () => {
                       className="px-2.5 py-0.5 rounded text-[14px] font-extrabold"
                       style={{
                         backgroundColor: dojoCard.totalScore100 >= 80 ? 'rgba(8, 153, 129, 0.2)' : 'color-mix(in srgb, var(--tv-warn-text) 16%, transparent)',
-                        color: dojoCard.totalScore100 >= 80 ? '#089981' : 'var(--tv-warn-text)',
+                        color: dojoCard.totalScore100 >= 80 ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
                       }}
                     >
                       Hạng {dojoCard.grade} · {dojoCard.totalScore100}/100đ
@@ -213,7 +213,7 @@ export const SessionDebriefModal: React.FC = () => {
                   </div>
                 </div>
                 {dojoCard.violationsVi.length > 0 && (
-                  <div className="text-[11px] space-y-0.5 text-[#F23645]">
+                  <div className="text-[11px] space-y-0.5 text-[var(--tv-down-text)]">
                     {dojoCard.violationsVi.map((v, i) => (
                       <div key={i}>• {v}</div>
                     ))}
@@ -224,7 +224,7 @@ export const SessionDebriefModal: React.FC = () => {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 tabular-nums">
               <div className="p-2.5 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                 <div className="text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>Net PnL ({report.closed_trades} lệnh)</div>
-                <div className="text-[14px] font-bold" style={{ color: report.total_net_pnl >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                <div className="text-[14px] font-bold" style={{ color: report.total_net_pnl >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                   {fmtPnl(report.total_net_pnl)}
                 </div>
                 <div className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
@@ -252,7 +252,7 @@ export const SessionDebriefModal: React.FC = () => {
                       report.sl_adherence_pct == null
                         ? 'var(--tv-text-secondary)'
                         : report.sl_adherence_pct >= 80
-                          ? 'var(--tv-up)'
+                          ? 'var(--tv-up-text)'
                           : 'var(--tv-warn-text)',
                   }}
                 >
@@ -267,7 +267,7 @@ export const SessionDebriefModal: React.FC = () => {
                 <div className="text-[14px] font-bold">
                   {report.net_r_multiple >= 0 ? '+' : ''}{report.net_r_multiple.toFixed(2)}R
                 </div>
-                <div className="text-[10px] text-[#F23645]">
+                <div className="text-[10px] text-[var(--tv-down-text)]">
                   DD: -{report.max_drawdown_pct.toFixed(2)}%
                 </div>
               </div>
@@ -282,18 +282,18 @@ export const SessionDebriefModal: React.FC = () => {
                 {report.callouts.map((c, idx) => {
                   const tone =
                     c.severity === 'Positive'
-                      ? { color: '#089981', bg: 'rgba(8, 153, 129, 0.12)', Icon: CheckCircle2 }
+                      ? { color: 'var(--tv-up-text)', border: 'rgba(8, 153, 129, 0.45)', bg: 'rgba(8, 153, 129, 0.12)', Icon: CheckCircle2 }
                       : c.severity === 'Critical'
-                        ? { color: '#F23645', bg: 'rgba(242, 54, 69, 0.12)', Icon: ShieldAlert }
+                        ? { color: 'var(--tv-down-text)', border: 'rgba(242, 54, 69, 0.45)', bg: 'rgba(242, 54, 69, 0.12)', Icon: ShieldAlert }
                         : c.severity === 'Caution'
-                          ? { color: 'var(--tv-warn-text)', bg: 'color-mix(in srgb, var(--tv-warn-text) 12%, transparent)', Icon: AlertTriangle }
-                          : { color: '#2962FF', bg: 'rgba(41, 98, 255, 0.12)', Icon: Info }
+                          ? { color: 'var(--tv-warn-text)', border: 'rgba(180, 83, 9, 0.45)', bg: 'color-mix(in srgb, var(--tv-warn-text) 12%, transparent)', Icon: AlertTriangle }
+                          : { color: 'var(--tv-accent-text)', border: 'rgba(41, 98, 255, 0.45)', bg: 'rgba(41, 98, 255, 0.12)', Icon: Info }
                   const Icon = tone.Icon
                   return (
                     <div
                       key={idx}
                       className="flex items-start gap-2 p-2.5 rounded text-[11.5px]"
-                      style={{ backgroundColor: tone.bg, border: `1px solid ${tone.color}55` }}
+                      style={{ backgroundColor: tone.bg, border: `1px solid ${tone.border}` }}
                     >
                       <Icon className="w-4 h-4 shrink-0 mt-0.5" style={{ color: tone.color }} />
                       <div>
@@ -332,7 +332,7 @@ export const SessionDebriefModal: React.FC = () => {
                           <td className="font-medium">{s.setup}</td>
                           <td className="text-right">{s.trade_count}</td>
                           <td className="text-right">{s.win_rate_pct.toFixed(0)}%</td>
-                          <td className="text-right font-semibold" style={{ color: s.net_pnl >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                          <td className="text-right font-semibold" style={{ color: s.net_pnl >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                             {fmtPnl(s.net_pnl)}
                           </td>
                         </tr>
@@ -364,7 +364,7 @@ export const SessionDebriefModal: React.FC = () => {
                         <tr key={m.mistake}>
                           <td className="font-medium">{m.mistake}</td>
                           <td className="text-right">{m.trade_count}</td>
-                          <td className="text-right font-semibold text-[#F23645]">
+                          <td className="text-right font-semibold text-[var(--tv-down-text)]">
                             -{fmtPnl(m.adverse_cost_abs).replace(/^[+-]/, '')}
                           </td>
                         </tr>

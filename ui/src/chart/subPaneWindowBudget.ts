@@ -1,5 +1,7 @@
+import type { KLineData } from 'klinecharts'
 import type {
   CompanionRoutineStatusDto,
+  CorporateEventMarker,
   IntervalKey,
   MarketSlotGearboxSnapshotDto,
   SavedIndicatorSpec,
@@ -61,7 +63,9 @@ export function computeSubPaneHeightBudget(
   const separatorOverhead = subSpecs.length
   const minOpenPanePx = isMultiPane
     ? 50
-    : containerHeight > 0 && containerHeight < 320 && subSpecs.length >= 4
+    : containerHeight > 0 &&
+        (containerHeight < 320 || (containerHeight >= 380 && containerHeight < 500)) &&
+        subSpecs.length >= 4
       ? 48
       : 52
 
@@ -77,9 +81,13 @@ export function computeSubPaneHeightBudget(
   const rawNetAvailAfterExplicit =
     Math.floor(containerHeight) - 26 - separatorOverhead - explicitCollapsedSpecs.length * 22
   const baseAvailForRatio = Math.max(180, rawNetAvailAfterExplicit)
+  const protectedSingleChartFloor =
+    !isMultiPane && containerHeight >= 380
+      ? Math.min(258, Math.floor(containerHeight * 0.58))
+      : 150
   const targetMinCandle = isMultiPane
     ? Math.max(180, Math.floor(baseAvailForRatio * 0.58))
-    : Math.max(150, Math.floor(baseAvailForRatio * 0.52))
+    : Math.max(protectedSingleChartFloor, Math.floor(baseAvailForRatio * 0.52))
   // Ensure `minCandleHeightPx` never forces negative budget when all sub-panes collapse to `22px`
   const maxPossibleCandleWhenAll22 = Math.max(
     150,
@@ -87,7 +95,7 @@ export function computeSubPaneHeightBudget(
   )
   const minCandleHeightPx = isMultiPane
     ? Math.min(targetMinCandle, maxPossibleCandleWhenAll22)
-    : targetMinCandle
+    : Math.min(targetMinCandle, maxPossibleCandleWhenAll22)
 
   const totalSubBudget = Math.max(0, baseAvailForRatio - minCandleHeightPx)
 
@@ -335,6 +343,10 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
   paneQmvNonce: number
   fundamentalsVersion: number
   effectiveKlineVisible: boolean
+  adjustmentMode?: 'splits' | 'none'
+  finAdj1DBars?: ReadonlyArray<KLineData> | null
+  finRaw1DBars?: ReadonlyArray<KLineData> | null
+  corpEvents?: ReadonlyArray<CorporateEventMarker> | null
 }): {
   extendData: Record<string, unknown> | undefined
   signature: string
@@ -355,6 +367,10 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
     paneQmvNonce,
     fundamentalsVersion,
     effectiveKlineVisible,
+    adjustmentMode = curAdj === 'none' || curAdj === 'unadjusted' || curAdj === 'raw' ? 'none' : 'splits',
+    finAdj1DBars = null,
+    finRaw1DBars = null,
+    corpEvents = null,
   } = params
 
   const isSumiV4SigInd = isSumiV4SignatureIndicatorName(spec.name)
@@ -363,7 +379,12 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
 
   const asOfTag = effectiveAsOf ?? 'LIVE'
   const qmvRevKey = `${ticker}:${asOfTag}:${yumekoSeriesVersion}:${paneQmvNonce}:${fallbackSlotGearbox.maxSlots}`
-  const fundaRevKey = `${ticker}:${asOfTag}:${curAdj}:${fundamentalsVersion}`
+  const adj1DStamp = finAdj1DBars && finAdj1DBars.length > 0
+    ? `${finAdj1DBars.length}:${finAdj1DBars[0]?.timestamp ?? 0}:${finAdj1DBars[finAdj1DBars.length - 1]?.timestamp ?? 0}`
+    : '0'
+  const raw1DStamp = finRaw1DBars && finRaw1DBars.length > 0 ? `${finRaw1DBars.length}` : '0'
+  const corpEvStamp = corpEvents && corpEvents.length > 0 ? `${corpEvents.length}` : '0'
+  const fundaRevKey = `${ticker}:${asOfTag}:${interval}:${adjustmentMode}:${fundamentalsVersion}:${adj1DStamp}:${raw1DStamp}:${corpEvStamp}`
   const sumiV4CalcRev = `${qmvRevKey}:${interval}:${curAdj}:${isBlindPane ? 1 : 0}:${replayCursorMs ?? 'live'}`
 
   const extendData: Record<string, unknown> | undefined = isSumiV4SigInd
@@ -381,7 +402,16 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
     : isYumekoRealInd
       ? { ticker, asOf: effectiveAsOf ?? null, calcRev: qmvRevKey }
       : isFinInd
-        ? { ticker, asOf: effectiveAsOf ?? null, calcRev: fundaRevKey }
+        ? {
+            ticker,
+            asOf: effectiveAsOf ?? null,
+            interval,
+            adjustmentMode,
+            adj1DBars: finAdj1DBars,
+            raw1DBars: finRaw1DBars,
+            corpEvents,
+            calcRev: fundaRevKey,
+          }
         : undefined
 
   const signature = JSON.stringify({
@@ -539,7 +569,7 @@ export function computeSubPaneYAxisGap(
   const effH =
     Number.isFinite(subPaneHeightPx) && subPaneHeightPx > 0 ? Math.max(46, subPaneHeightPx) : 84
   const hasSecondRowFlowHud = isFlowPulse && effH >= 68
-  const minTopClearancePx = hasSecondRowFlowHud ? 45 : 26
+  const minTopClearancePx = hasSecondRowFlowHud ? 49 : 28
   const minBottomClearancePx = hasSecondRowFlowHud ? 12 : 5
   return invertKlineYAxisGapRates(minTopClearancePx, minBottomClearancePx, effH)
 }

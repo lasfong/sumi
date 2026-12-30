@@ -327,7 +327,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                       type="button"
                       disabled={syncingEod}
                       onClick={() => void syncUniverseEod()}
-                      className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#047857] text-white border-0 cursor-pointer shrink-0 disabled:opacity-50"
+                      className="inline-flex items-center min-h-[24px] px-2 py-0.5 rounded text-[11px] font-semibold bg-[#047857] text-white border-0 cursor-pointer shrink-0 disabled:opacity-50"
                     >
                       {syncingEod ? 'Đang đồng bộ...' : 'Đồng bộ EOD ngay'}
                     </button>
@@ -399,7 +399,7 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
                                   inspectRealCampaignOnChart(null)
                                   setActiveTicker(h.canonicalTicker)
                                 }}
-                                className="bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
+                                className="inline-flex items-center min-w-[24px] min-h-[24px] bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer text-left hover:underline"
                               >
                                 {h.symbol}
                               </button>

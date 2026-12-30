@@ -225,7 +225,7 @@ export const LabWorkspacePanel: React.FC = () => {
                 aria-selected={selected}
                 title={`${tool.fullTitleVi} — ${tool.descriptionVi}`}
                 onClick={() => setActiveLabTool(tool.key)}
-                className="px-2.5 py-1 rounded text-[11px] font-bold border cursor-pointer whitespace-nowrap transition-colors"
+                className="min-h-[26px] min-w-[24px] inline-flex items-center px-2.5 py-1 rounded text-[11px] font-bold border cursor-pointer whitespace-nowrap transition-colors"
                 style={{
                   backgroundColor: selected ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: selected ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -260,7 +260,7 @@ export const LabWorkspacePanel: React.FC = () => {
                 aria-selected={selected}
                 title={`${tool.fullTitleVi} — ${tool.descriptionVi}`}
                 onClick={() => setActiveLabTool(tool.key)}
-                className="px-2.5 py-1 rounded text-[11px] font-bold border cursor-pointer whitespace-nowrap transition-colors"
+                className="min-h-[26px] min-w-[24px] inline-flex items-center px-2.5 py-1 rounded text-[11px] font-bold border cursor-pointer whitespace-nowrap transition-colors"
                 style={{
                   backgroundColor: selected ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: selected ? 'var(--tv-accent)' : 'var(--tv-border)',

@@ -311,7 +311,7 @@ function MonthlyReturnsHeatmap({ cells }: { cells: MonthlyReturnCellDto[] }) {
                   })}
                   <td
                     className="text-right px-1.5 py-0.5 font-bold"
-                    style={{ color: yrPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                    style={{ color: yrPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                   >
                     {yrPct >= 0 ? '+' : ''}
                     {yrPct.toFixed(1)}%
@@ -966,7 +966,7 @@ export const StrategyTesterTab: React.FC = () => {
           style={{
             backgroundColor: showConfigPopover ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
             borderColor: showConfigPopover ? 'var(--tv-accent)' : 'var(--tv-border)',
-            color: showConfigPopover ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+            color: showConfigPopover ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
           }}
           title="Mở bảng Cấu hình Tham số, Kỷ luật QMV, Pyramiding, Ngày kiểm định & Playbook WFO tối ưu"
         >
@@ -1006,7 +1006,7 @@ export const StrategyTesterTab: React.FC = () => {
                 style={{
                   backgroundColor: backtestOverlay.visible ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: backtestOverlay.visible ? 'var(--tv-accent)' : 'var(--tv-border)',
-                  color: backtestOverlay.visible ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                  color: backtestOverlay.visible ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                 }}
               >
                 {backtestOverlay.visible ? <Eye className="w-2.5 h-2.5" /> : <EyeOff className="w-2.5 h-2.5" />}
@@ -1177,7 +1177,7 @@ export const StrategyTesterTab: React.FC = () => {
                   style={{
                     backgroundColor: 'var(--tv-accent-soft)',
                     borderColor: 'var(--tv-accent)',
-                    color: 'var(--tv-accent)',
+                    color: 'var(--tv-accent-text)',
                   }}
                   title="Lấy khoảng thời gian theo mốc Bar Replay hiện tại"
                 >
@@ -1219,7 +1219,7 @@ export const StrategyTesterTab: React.FC = () => {
 
           {/* Playbook WFO Tối ưu */}
           <div className="flex flex-wrap items-center gap-1.5 pb-1.5" style={{ borderBottom: '1px solid var(--tv-border)' }}>
-            <span className="font-semibold text-[#2962FF]">Playbook Đã Kiểm Chứng:</span>
+            <span className="font-semibold text-[var(--tv-accent-text)]">Playbook Đã Kiểm Chứng:</span>
             <button
               type="button"
               onClick={() => {
@@ -1235,7 +1235,7 @@ export const StrategyTesterTab: React.FC = () => {
               style={{
                 backgroundColor: 'rgba(8, 153, 129, 0.14)',
                 borderColor: 'rgba(8, 153, 129, 0.45)',
-                color: '#089981',
+                color: 'var(--tv-up-text)',
               }}
               title="Đạt 7/7 Cổng 2010–2026 (Holdout 2025–2026: PF 1.772 · MaxDD 6.62% · Receipt 5fe529d2...)"
             >
@@ -1280,7 +1280,7 @@ export const StrategyTesterTab: React.FC = () => {
               style={{
                 backgroundColor: 'rgba(242, 54, 69, 0.14)',
                 borderColor: 'rgba(242, 54, 69, 0.5)',
-                color: '#F23645',
+                color: 'var(--tv-down-text)',
               }}
               title="ĐỐI CHỨNG LƯU TRỮ (NGỪNG SỬ DỤNG THỰC CHIẾN): 15y PIT CAGR -2.28% trên rổ không thiên lệch sống sót · Chỉ giữ đối chứng lịch sử"
             >
@@ -1453,7 +1453,7 @@ export const StrategyTesterTab: React.FC = () => {
                 Bar Magnifier (1H)
               </span>
               {btResult && (btResult.barMagnifierBars ?? 0) > 0 && (
-                <span className="px-1 rounded text-[9.5px] bg-[#2962FF]/20 text-[#2962FF]">
+                <span className="px-1 rounded text-[9.5px] bg-[#2962FF]/20 text-[var(--tv-accent-text)]">
                   {btResult.barMagnifierBars} sub-bars
                 </span>
               )}
@@ -1463,7 +1463,7 @@ export const StrategyTesterTab: React.FC = () => {
           {/* QMV Playbook Dynamic Parameters & Risk Guards */}
           {isQmvPreset && (
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1 font-semibold text-[#089981]">
+              <span className="inline-flex items-center gap-1 font-semibold text-[var(--tv-up-text)]">
                 <ShieldCheck className="w-3.5 h-3.5" />
                 <span>Kỷ luật QMV:</span>
               </span>
@@ -1756,7 +1756,7 @@ export const StrategyTesterTab: React.FC = () => {
             return (
               <div className="flex flex-col gap-1.5">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 font-semibold text-[#2962FF]">
+                  <span className="inline-flex items-center gap-1 font-semibold text-[var(--tv-accent-text)]">
                     <SlidersHorizontal className="w-3 h-3" />
                     <span>Rule Engine ({catalogList.length || 142} tín hiệu):</span>
                   </span>
@@ -1855,7 +1855,7 @@ export const StrategyTesterTab: React.FC = () => {
                         className="flex flex-wrap items-center gap-1.5 px-2 py-1 rounded"
                         style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
                       >
-                        <span className="text-[10px] font-bold text-[#2962FF]">G{gIdx + 1}</span>
+                        <span className="text-[10px] font-bold text-[var(--tv-accent-text)]">G{gIdx + 1}</span>
                         <select
                           aria-label={`Toán tử nhóm ${gIdx + 1}`}
                           value={grp.combinator ?? 'and'}
@@ -1987,7 +1987,7 @@ export const StrategyTesterTab: React.FC = () => {
                                   style={{
                                     backgroundColor:
                                       (clause.boolExpected ?? true) ? 'rgba(8, 153, 129, 0.16)' : 'rgba(242, 54, 69, 0.16)',
-                                    color: (clause.boolExpected ?? true) ? '#089981' : '#F23645',
+                                    color: (clause.boolExpected ?? true) ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                                   }}
                                   title="Nhấn để đảo TRUE / FALSE"
                                 >
@@ -2126,7 +2126,7 @@ export const StrategyTesterTab: React.FC = () => {
                     className="font-bold text-[12.5px]"
                     style={{
                       color:
-                        (btResult?.inSampleTearsheet?.total_return_pct ?? 0) >= 0 ? 'var(--tv-up)' : 'var(--tv-down)',
+                        (btResult?.inSampleTearsheet?.total_return_pct ?? 0) >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                     }}
                   >
                     {btResult?.inSampleTearsheet
@@ -2140,7 +2140,7 @@ export const StrategyTesterTab: React.FC = () => {
                     className="font-bold text-[12.5px]"
                     style={{
                       color:
-                        (btResult?.outOfSampleTearsheet?.total_return_pct ?? 0) >= 0 ? 'var(--tv-up)' : 'var(--tv-down)',
+                        (btResult?.outOfSampleTearsheet?.total_return_pct ?? 0) >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                     }}
                   >
                     {btResult?.outOfSampleTearsheet
@@ -2151,8 +2151,8 @@ export const StrategyTesterTab: React.FC = () => {
                 <div>
                   <div style={{ color: 'var(--tv-text-secondary)' }}>Thắng / Thua (Win%)</div>
                   <div className="font-bold text-[12px]">
-                    <span style={{ color: 'var(--tv-up)' }}>{ts?.num_winners ?? 0}</span>/
-                    <span style={{ color: 'var(--tv-down)' }}>{ts?.num_losers ?? 0}</span>
+                    <span style={{ color: 'var(--tv-up-text)' }}>{ts?.num_winners ?? 0}</span>/
+                    <span style={{ color: 'var(--tv-down-text)' }}>{ts?.num_losers ?? 0}</span>
                     {ts ? ` (${ts.win_rate_pct.toFixed(0)}%)` : ''}
                   </div>
                 </div>
@@ -2168,16 +2168,16 @@ export const StrategyTesterTab: React.FC = () => {
                     {!ts || ts.num_trades === 0 ? (
                       '—'
                     ) : ts.cost_to_gross_edge_pct == null || (ts.gross_profit_before_costs ?? 0) <= 1e-9 ? (
-                      <span style={{ color: 'var(--tv-down)' }}>Âm trước phí</span>
+                      <span style={{ color: 'var(--tv-down-text)' }}>Âm trước phí</span>
                     ) : (
                       <span
                         style={{
                           color:
                             ts.cost_to_gross_edge_pct < 35
-                              ? 'var(--tv-up)'
+                              ? 'var(--tv-up-text)'
                               : ts.cost_to_gross_edge_pct <= 65
                                 ? 'var(--tv-warn-text)'
-                                : 'var(--tv-down)',
+                                : 'var(--tv-down-text)',
                         }}
                       >
                         {ts.cost_to_gross_edge_pct.toFixed(1)}%
@@ -2193,10 +2193,10 @@ export const StrategyTesterTab: React.FC = () => {
                         style={{
                           color:
                             ts.deflated_sharpe_prob_pct >= 75
-                              ? 'var(--tv-up)'
+                              ? 'var(--tv-up-text)'
                               : ts.deflated_sharpe_prob_pct >= 50
                                 ? 'var(--tv-warn-text)'
-                                : 'var(--tv-down)',
+                                : 'var(--tv-down-text)',
                         }}
                       >
                         {ts.deflated_sharpe_prob_pct.toFixed(1)}%
@@ -2213,7 +2213,7 @@ export const StrategyTesterTab: React.FC = () => {
                 className="rounded p-2 text-[10.5px] tabular-nums"
                 style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
               >
-                <div className="font-semibold mb-1 text-[#089981]">
+                <div className="font-semibold mb-1 text-[var(--tv-up-text)]">
                   Sổ Cái Đa Lô T+2/T+3 Đang Mở ({btResult.openPosition.tranches.length} lô · Tổng {btResult.openPosition.quantity.toLocaleString('en-US')} CP)
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -2245,8 +2245,8 @@ export const StrategyTesterTab: React.FC = () => {
               <>
                 <div className="flex flex-wrap items-center gap-4 p-2 rounded text-[11.5px] tabular-nums" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                   <span>Mẫu thống kê: <strong>{btResult.mfeOptimalR.sampleSize} lệnh</strong> (cắt trần 10R chống ngoại lai)</span>
-                  <span>Đích Fixed R tối ưu: <strong className="text-[#089981]">{btResult.mfeOptimalR.optimalTargetR.toFixed(1)}R</strong></span>
-                  <span>Kỳ vọng ròng tối đa: <strong style={{ color: btResult.mfeOptimalR.maxExpectedNetR >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>{btResult.mfeOptimalR.maxExpectedNetR >= 0 ? '+' : ''}{btResult.mfeOptimalR.maxExpectedNetR.toFixed(2)}R / lệnh</strong></span>
+                  <span>Đích Fixed R tối ưu: <strong className="text-[var(--tv-up-text)]">{btResult.mfeOptimalR.optimalTargetR.toFixed(1)}R</strong></span>
+                  <span>Kỳ vọng ròng tối đa: <strong style={{ color: btResult.mfeOptimalR.maxExpectedNetR >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>{btResult.mfeOptimalR.maxExpectedNetR >= 0 ? '+' : ''}{btResult.mfeOptimalR.maxExpectedNetR.toFixed(2)}R / lệnh</strong></span>
                   <span>Trung vị MFE: <strong>{btResult.mfeOptimalR.medianMfeR.toFixed(2)}R</strong></span>
                 </div>
                 <table className="tv-table tabular-nums">
@@ -2264,11 +2264,11 @@ export const StrategyTesterTab: React.FC = () => {
                       return (
                         <tr key={r.targetR} style={isBest ? { backgroundColor: 'rgba(8, 153, 129, 0.12)' } : undefined}>
                           <td className="font-bold">
-                            {r.targetR.toFixed(1)}R {isBest && <span className="text-[#089981] ml-1">★ Tối ưu</span>}
+                            {r.targetR.toFixed(1)}R {isBest && <span className="text-[var(--tv-up-text)] ml-1">★ Tối ưu</span>}
                           </td>
                           <td className="text-right">{r.hitCount}</td>
                           <td className="text-right">{r.hitRatePct.toFixed(1)}%</td>
-                          <td className="text-right font-semibold" style={{ color: r.expectedNetR >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                          <td className="text-right font-semibold" style={{ color: r.expectedNetR >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                             {r.expectedNetR >= 0 ? '+' : ''}{r.expectedNetR.toFixed(2)}R
                           </td>
                         </tr>
@@ -2359,7 +2359,7 @@ export const StrategyTesterTab: React.FC = () => {
                         return (
                           <tr key={v.variantId}>
                             <td className="font-semibold">{v.labelVi}</td>
-                            <td className="text-right font-bold" style={{ color: v.totalReturnPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                            <td className="text-right font-bold" style={{ color: v.totalReturnPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                               {v.totalReturnPct >= 0 ? '+' : ''}{v.totalReturnPct.toFixed(2)}%
                             </td>
                             <td
@@ -2368,8 +2368,8 @@ export const StrategyTesterTab: React.FC = () => {
                                 color: isFirstStep
                                   ? 'var(--tv-text-secondary)'
                                   : dRet >= 0
-                                    ? 'var(--tv-up)'
-                                    : 'var(--tv-down)',
+                                    ? 'var(--tv-up-text)'
+                                    : 'var(--tv-down-text)',
                               }}
                             >
                               {isFirstStep ? 'Gốc' : `${dRet >= 0 ? '+' : ''}${dRet.toFixed(2)}%`}
@@ -2379,17 +2379,17 @@ export const StrategyTesterTab: React.FC = () => {
                                 '—'
                               ) : (
                                 <>
-                                  <span style={{ color: dPf == null ? undefined : dPf >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                                  <span style={{ color: dPf == null ? undefined : dPf >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                                     {dPf != null ? `${dPf >= 0 ? '+' : ''}${dPf.toFixed(2)}` : '—'}
                                   </span>
                                   {' / '}
-                                  <span style={{ color: dSh == null ? undefined : dSh >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                                  <span style={{ color: dSh == null ? undefined : dSh >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                                     {dSh != null ? `${dSh >= 0 ? '+' : ''}${dSh.toFixed(2)}` : '—'}
                                   </span>
                                 </>
                               )}
                             </td>
-                            <td className="text-right text-[#F23645]">-{v.maxDrawdownPct.toFixed(2)}%</td>
+                            <td className="text-right text-[var(--tv-down-text)]">-{v.maxDrawdownPct.toFixed(2)}%</td>
                             <td className="text-right">
                               <strong>{v.numTrades}</strong> lệnh ({v.winRatePct.toFixed(1)}%)
                             </td>
@@ -2469,7 +2469,7 @@ export const StrategyTesterTab: React.FC = () => {
                   </div>
                   <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                     <div style={{ color: 'var(--tv-text-secondary)' }}>Alpha vs Buy & Hold</div>
-                    <div className="font-bold text-[14px]" style={{ color: sixPartResult.alphaVsBuyHoldPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                    <div className="font-bold text-[14px]" style={{ color: sixPartResult.alphaVsBuyHoldPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                       {sixPartResult.alphaVsBuyHoldPct >= 0 ? '+' : ''}{sixPartResult.alphaVsBuyHoldPct.toFixed(2)}%
                     </div>
                   </div>
@@ -2483,7 +2483,7 @@ export const StrategyTesterTab: React.FC = () => {
                   </div>
                   <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                     <div style={{ color: 'var(--tv-text-secondary)' }}>Max DD (Đảo vs B&H)</div>
-                    <div className="font-bold text-[#F23645]">-{sixPartResult.maxDrawdownPct.toFixed(1)}% vs -{sixPartResult.buyHoldMaxDrawdownPct.toFixed(1)}%</div>
+                    <div className="font-bold text-[var(--tv-down-text)]">-{sixPartResult.maxDrawdownPct.toFixed(1)}% vs -{sixPartResult.buyHoldMaxDrawdownPct.toFixed(1)}%</div>
                   </div>
                 </div>
                 {sixPartResult.events.length > 0 && (
@@ -2502,7 +2502,7 @@ export const StrategyTesterTab: React.FC = () => {
                       {sixPartResult.events.slice(-12).map((ev, idx) => (
                         <tr key={`${ev.barIndex}_${idx}`}>
                           <td>#{ev.barIndex}</td>
-                          <td className="font-bold" style={{ color: ev.action === 'SELL_ROTATE' ? 'var(--tv-warn-text)' : '#089981' }}>{ev.action}</td>
+                          <td className="font-bold" style={{ color: ev.action === 'SELL_ROTATE' ? 'var(--tv-warn-text)' : 'var(--tv-up-text)' }}>{ev.action}</td>
                           <td className="text-right">{ev.shares.toLocaleString('en-US')}</td>
                           <td className="text-right">{ev.execPrice.toLocaleString('en-US', { maximumFractionDigits: 1 })}</td>
                           <td className="text-right">{Math.round(ev.pocketCashAfter).toLocaleString('en-US')}</td>
@@ -2557,7 +2557,7 @@ export const StrategyTesterTab: React.FC = () => {
               <div className="grid grid-cols-2 md:grid-cols-6 gap-2 tabular-nums text-[11px]">
                 <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                   <div style={{ color: 'var(--tv-text-secondary)' }}>LN Ròng S11</div>
-                  <div className="font-bold text-[14px]" style={{ color: derivResult.tearsheet.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                  <div className="font-bold text-[14px]" style={{ color: derivResult.tearsheet.total_return_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                     {derivResult.tearsheet.total_return_pct >= 0 ? '+' : ''}{derivResult.tearsheet.total_return_pct.toFixed(2)}%
                   </div>
                 </div>
@@ -2571,7 +2571,7 @@ export const StrategyTesterTab: React.FC = () => {
                 </div>
                 <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                   <div style={{ color: 'var(--tv-text-secondary)' }}>Dời BE +1R</div>
-                  <div className="font-bold text-[#089981]">{derivResult.breakevenShifts} lần</div>
+                  <div className="font-bold text-[var(--tv-up-text)]">{derivResult.breakevenShifts} lần</div>
                 </div>
                 <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                   <div style={{ color: 'var(--tv-text-secondary)' }}>Hủy Limit ≥1.5R</div>
@@ -2631,10 +2631,10 @@ export const StrategyTesterTab: React.FC = () => {
                         #{tr.tradeId}
                       </button>
                     </td>
-                    <td style={{ color: tr.side === 'LONG' ? 'var(--tv-up)' : 'var(--tv-down)', fontWeight: 600 }}>
+                    <td style={{ color: tr.side === 'LONG' ? 'var(--tv-up-text)' : 'var(--tv-down-text)', fontWeight: 600 }}>
                       {tr.side}
                     </td>
-                    <td className="text-[#2962FF] underline">
+                    <td className="text-[var(--tv-accent-text)] underline">
                       {new Date(tr.entryTimestampMs).toLocaleDateString('vi-VN', {
                         year: 'numeric',
                         month: '2-digit',
@@ -2652,16 +2652,16 @@ export const StrategyTesterTab: React.FC = () => {
                       })}
                     </td>
                     <td>{tr.exitPrice.toLocaleString('en-US')}</td>
-                    <td style={{ color: tr.netPnl >= 0 ? 'var(--tv-up)' : 'var(--tv-down)', fontWeight: 600 }}>
+                    <td style={{ color: tr.netPnl >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)', fontWeight: 600 }}>
                       {Math.round(tr.netPnl).toLocaleString('en-US')}
                     </td>
-                    <td style={{ color: tr.returnPct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                    <td style={{ color: tr.returnPct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                       {tr.returnPct >= 0 ? '+' : ''}
                       {tr.returnPct.toFixed(2)}%
                     </td>
                     <td>
-                      <span style={{ color: 'var(--tv-down)' }}>{tr.maePct.toFixed(1)}%</span> /{' '}
-                      <span style={{ color: 'var(--tv-up)' }}>+{tr.mfePct.toFixed(1)}%</span>
+                      <span style={{ color: 'var(--tv-down-text)' }}>{tr.maePct.toFixed(1)}%</span> /{' '}
+                      <span style={{ color: 'var(--tv-up-text)' }}>+{tr.mfePct.toFixed(1)}%</span>
                     </td>
                     <td>{tr.exitReason}</td>
                   </tr>
@@ -2734,7 +2734,7 @@ export const StrategyTesterTab: React.FC = () => {
                 <div className="flex flex-wrap items-center gap-3 ml-auto tabular-nums">
                   <span>
                     <span style={{ color: 'var(--tv-text-secondary)' }}>LN Nhóm: </span>
-                    <strong style={{ color: portfolioResult.tearsheet.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                    <strong style={{ color: portfolioResult.tearsheet.total_return_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                       {portfolioResult.tearsheet.total_return_pct >= 0 ? '+' : ''}
                       {portfolioResult.tearsheet.total_return_pct.toFixed(2)}%
                     </strong>
@@ -2749,7 +2749,7 @@ export const StrategyTesterTab: React.FC = () => {
                   </span>
                   <span>
                     <span style={{ color: 'var(--tv-text-secondary)' }}>Max DD: </span>
-                    <strong style={{ color: 'var(--tv-down)' }}>-{portfolioResult.tearsheet.max_drawdown_pct.toFixed(2)}%</strong>
+                    <strong style={{ color: 'var(--tv-down-text)' }}>-{portfolioResult.tearsheet.max_drawdown_pct.toFixed(2)}%</strong>
                   </span>
                   <span>
                     <span style={{ color: 'var(--tv-text-secondary)' }}>Sharpe: </span>
@@ -2814,7 +2814,7 @@ export const StrategyTesterTab: React.FC = () => {
                           onClick={() => setActiveTicker(c.instrument_id || c.symbol)}
                           title={`Nhấp để mở biểu đồ ${c.instrument_id}`}
                         >
-                          <td className="font-bold text-[#2962FF]">
+                          <td className="font-bold text-[var(--tv-accent-text)]">
                             <button
                               type="button"
                               onClick={(e) => {
@@ -2829,17 +2829,17 @@ export const StrategyTesterTab: React.FC = () => {
                           <td className="text-right">{c.final_weight_pct.toFixed(1)}%</td>
                           <td
                             className="text-right font-semibold"
-                            style={{ color: c.standalone_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                            style={{ color: c.standalone_return_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {c.standalone_return_pct >= 0 ? '+' : ''}
                             {c.standalone_return_pct.toFixed(2)}%
                           </td>
-                          <td className="text-right" style={{ color: 'var(--tv-down)' }}>
+                          <td className="text-right" style={{ color: 'var(--tv-down-text)' }}>
                             -{c.standalone_max_dd_pct.toFixed(1)}%
                           </td>
                           <td
                             className="text-right font-semibold"
-                            style={{ color: c.weighted_return_contribution_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                            style={{ color: c.weighted_return_contribution_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                           >
                             {c.weighted_return_contribution_pct >= 0 ? '+' : ''}
                             {c.weighted_return_contribution_pct.toFixed(2)}%
@@ -2923,7 +2923,7 @@ export const StrategyTesterTab: React.FC = () => {
                     OOS Stitched Return:{' '}
                     <strong
                       style={{
-                        color: wfoResult.stitchedOosTearsheet.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)',
+                        color: wfoResult.stitchedOosTearsheet.total_return_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
                       }}
                     >
                       {wfoResult.stitchedOosTearsheet.total_return_pct >= 0 ? '+' : ''}
@@ -2947,10 +2947,10 @@ export const StrategyTesterTab: React.FC = () => {
                           wfoResult.returnDegradationPct == null
                             ? 'var(--tv-text-secondary)'
                             : wfoResult.returnDegradationPct <= 35
-                              ? 'var(--tv-up)'
+                              ? 'var(--tv-up-text)'
                               : wfoResult.returnDegradationPct <= 65
                                 ? 'var(--tv-warn-text)'
-                                : 'var(--tv-down)',
+                                : 'var(--tv-down-text)',
                       }}
                     >
                       {wfoResult.returnDegradationPct != null
@@ -2996,16 +2996,16 @@ export const StrategyTesterTab: React.FC = () => {
                               {f.is_start_bar}..{f.is_end_bar} / {f.oos_start_bar}..{f.oos_end_bar}
                             </td>
                             <td className="font-medium">{f.winning_label}</td>
-                            <td className="text-right" style={{ color: f.is_tearsheet.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                            <td className="text-right" style={{ color: f.is_tearsheet.total_return_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                               {f.is_tearsheet.total_return_pct >= 0 ? '+' : ''}{f.is_tearsheet.total_return_pct.toFixed(1)}%
                             </td>
-                            <td className="text-right font-semibold" style={{ color: f.oos_tearsheet.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                            <td className="text-right font-semibold" style={{ color: f.oos_tearsheet.total_return_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                               {f.oos_tearsheet.total_return_pct >= 0 ? '+' : ''}{f.oos_tearsheet.total_return_pct.toFixed(1)}%
                             </td>
                             <td className="text-right">
                               {f.oos_tearsheet.sharpe_ratio != null ? f.oos_tearsheet.sharpe_ratio.toFixed(2) : '—'}
                             </td>
-                            <td className="text-right text-[#F23645]">-{f.oos_tearsheet.max_drawdown_pct.toFixed(1)}%</td>
+                            <td className="text-right text-[var(--tv-down-text)]">-{f.oos_tearsheet.max_drawdown_pct.toFixed(1)}%</td>
                           </tr>
                         ))}
                       </tbody>
@@ -3049,13 +3049,13 @@ export const StrategyTesterTab: React.FC = () => {
                 <div className="grid grid-cols-2 md:grid-cols-5 gap-2 tabular-nums text-[11.5px]">
                   <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                     <div style={{ color: 'var(--tv-text-secondary)' }}>Xác suất có lãi</div>
-                    <div className="text-[15px] font-bold" style={{ color: 'var(--tv-up)' }}>
+                    <div className="text-[15px] font-bold" style={{ color: 'var(--tv-up-text)' }}>
                       {mcResult.metrics.prob_of_profit_pct.toFixed(1)}%
                     </div>
                   </div>
                   <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                     <div style={{ color: 'var(--tv-text-secondary)' }}>Xác suất sụt &gt;50%</div>
-                    <div className="text-[15px] font-bold" style={{ color: 'var(--tv-down)' }}>
+                    <div className="text-[15px] font-bold" style={{ color: 'var(--tv-down-text)' }}>
                       {mcResult.metrics.prob_of_ruin_pct.toFixed(2)}%
                     </div>
                   </div>
@@ -3069,14 +3069,14 @@ export const StrategyTesterTab: React.FC = () => {
                   <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                     <div style={{ color: 'var(--tv-text-secondary)' }}>Biên P5 — P95</div>
                     <div className="text-[13px] font-bold">
-                      <span style={{ color: 'var(--tv-down)' }}>{mcResult.metrics.terminal_return_pct.p5.toFixed(1)}%</span>
+                      <span style={{ color: 'var(--tv-down-text)' }}>{mcResult.metrics.terminal_return_pct.p5.toFixed(1)}%</span>
                       {' .. '}
-                      <span style={{ color: 'var(--tv-up)' }}>+{mcResult.metrics.terminal_return_pct.p95.toFixed(1)}%</span>
+                      <span style={{ color: 'var(--tv-up-text)' }}>+{mcResult.metrics.terminal_return_pct.p95.toFixed(1)}%</span>
                     </div>
                   </div>
                   <div className="p-2 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}>
                     <div style={{ color: 'var(--tv-text-secondary)' }}>Max DD VaR95 / CVaR95</div>
-                    <div className="text-[13px] font-bold" style={{ color: 'var(--tv-down)' }}>
+                    <div className="text-[13px] font-bold" style={{ color: 'var(--tv-down-text)' }}>
                       -{mcResult.metrics.max_drawdown_var_95_pct.toFixed(1)}% / -{mcResult.metrics.max_drawdown_cvar_95_pct.toFixed(1)}%
                     </div>
                   </div>
@@ -3158,7 +3158,7 @@ export const StrategyTesterTab: React.FC = () => {
                           {profV}/{totalV} cấu hình có lãi ({profPct.toFixed(1)}%)
                         </strong>{' '}
                         · Trung vị{' '}
-                        <strong style={{ color: medianRet >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                        <strong style={{ color: medianRet >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                           {medianRet >= 0 ? '+' : ''}
                           {medianRet.toFixed(2)}%
                         </strong>
@@ -3167,8 +3167,8 @@ export const StrategyTesterTab: React.FC = () => {
                         className="px-2 py-0.5 rounded text-[10px] font-bold"
                         style={
                           passed
-                            ? { backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981' }
-                            : { backgroundColor: 'rgba(242, 54, 69, 0.16)', color: '#F23645' }
+                            ? { backgroundColor: 'rgba(8, 153, 129, 0.16)', color: 'var(--tv-up-text)' }
+                            : { backgroundColor: 'rgba(242, 54, 69, 0.16)', color: 'var(--tv-down-text)' }
                         }
                       >
                         {passed ? 'CAO NGUYÊN BỀN (>=65%)' : 'CẢNH BÁO ĐỈNH NHỌN (<65%)'}
@@ -3194,10 +3194,10 @@ export const StrategyTesterTab: React.FC = () => {
                     <tr key={`${v.rank}_${v.label}`}>
                       <td className="font-bold">#{v.rank}</td>
                       <td className="font-medium">{v.label}</td>
-                      <td className="text-right font-semibold" style={{ color: v.tearsheet.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                      <td className="text-right font-semibold" style={{ color: v.tearsheet.total_return_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                         {v.tearsheet.total_return_pct >= 0 ? '+' : ''}{v.tearsheet.total_return_pct.toFixed(2)}%
                       </td>
-                      <td className="text-right text-[#F23645]">-{v.tearsheet.max_drawdown_pct.toFixed(1)}%</td>
+                      <td className="text-right text-[var(--tv-down-text)]">-{v.tearsheet.max_drawdown_pct.toFixed(1)}%</td>
                       <td className="text-right">{v.tearsheet.sharpe_ratio != null ? v.tearsheet.sharpe_ratio.toFixed(2) : '—'}</td>
                       <td className="text-right">{v.tearsheet.profit_factor != null ? v.tearsheet.profit_factor.toFixed(2) : '—'}</td>
                       <td className="text-right">
@@ -3266,10 +3266,10 @@ export const StrategyTesterTab: React.FC = () => {
                     <tr key={r.presetSlug}>
                       <td className="font-bold">#{r.rank}</td>
                       <td className="font-medium">{r.presetLabel}</td>
-                      <td className="text-right font-semibold" style={{ color: r.tearsheet.total_return_pct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                      <td className="text-right font-semibold" style={{ color: r.tearsheet.total_return_pct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                         {r.tearsheet.total_return_pct >= 0 ? '+' : ''}{r.tearsheet.total_return_pct.toFixed(2)}%
                       </td>
-                      <td className="text-right text-[#F23645]">-{r.tearsheet.max_drawdown_pct.toFixed(1)}%</td>
+                      <td className="text-right text-[var(--tv-down-text)]">-{r.tearsheet.max_drawdown_pct.toFixed(1)}%</td>
                       <td className="text-right">{r.tearsheet.win_rate_pct.toFixed(0)}% ({r.tearsheet.num_trades})</td>
                       <td className="text-right">{r.tearsheet.sharpe_ratio != null ? r.tearsheet.sharpe_ratio.toFixed(2) : '—'}</td>
                       <td className="text-right">{r.tearsheet.profit_factor != null ? r.tearsheet.profit_factor.toFixed(2) : '—'}</td>

@@ -27,8 +27,8 @@ function fmtPct(v: number | null | undefined): string {
 
 function pctColor(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return 'var(--tv-text-muted)'
-  if (v > 0.001) return 'var(--tv-up)'
-  if (v < -0.001) return 'var(--tv-down)'
+  if (v > 0.001) return 'var(--tv-up-text)'
+  if (v < -0.001) return 'var(--tv-down-text)'
   return 'var(--tv-text-secondary)'
 }
 
@@ -194,13 +194,13 @@ export const ForwardScorecardTab: React.FC = () => {
         return {
           bg: 'rgba(8, 153, 129, 0.14)',
           border: 'rgba(8, 153, 129, 0.55)',
-          color: '#089981',
+          color: 'var(--tv-up-text)',
         }
       case 'GATE_FAILED':
         return {
           bg: 'rgba(242, 54, 69, 0.14)',
           border: 'rgba(242, 54, 69, 0.55)',
-          color: '#F23645',
+          color: 'var(--tv-down-text)',
         }
       case 'DEFENSIVE_HALF_SIZE':
         return {
@@ -260,7 +260,7 @@ export const ForwardScorecardTab: React.FC = () => {
             type="button"
             disabled={busyAction !== null}
             onClick={() => void handleSealDailyBatch()}
-            className="h-[23px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-semibold bg-[#089981] text-white border-0 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            className="min-h-[24px] h-[24px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer disabled:opacity-50 whitespace-nowrap"
             title="Niêm phong trực tiếp vũ trụ PIT DT1 + DT2 (U1..U7 + Tờ Lệnh Sáng T+1) cuối phiên hôm nay bằng SHA-256 bất biến & đồng bộ Doraemi đa máy"
           >
             <ShieldCheck className="w-3 h-3 shrink-0" />
@@ -271,7 +271,7 @@ export const ForwardScorecardTab: React.FC = () => {
             type="button"
             disabled={busyAction !== null || activeTicker.startsWith('MÃ ẨN')}
             onClick={() => void handleSealSingleActive()}
-            className="h-[23px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            className="min-h-[24px] h-[24px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 whitespace-nowrap"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -287,7 +287,7 @@ export const ForwardScorecardTab: React.FC = () => {
             type="button"
             disabled={busyAction !== null}
             onClick={() => void handleSettleNow()}
-            className="h-[23px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            className="min-h-[24px] h-[24px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-50 whitespace-nowrap"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -303,7 +303,7 @@ export const ForwardScorecardTab: React.FC = () => {
             type="button"
             disabled={busyAction !== null}
             onClick={() => void handleRun60dAudit()}
-            className="h-[23px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            className="min-h-[24px] h-[24px] inline-flex items-center gap-1 px-2 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50 whitespace-nowrap"
             title="Chạy kiểm toán nhân quả 60 phiên lịch sử gần nhất (tách biệt hoàn toàn khỏi sổ Live EOD) để kiểm chứng ngay lập tức T+3/T+10/T+20"
           >
             <ShieldCheck className="w-3 h-3 shrink-0" />
@@ -358,7 +358,7 @@ export const ForwardScorecardTab: React.FC = () => {
                 </span>
                 <span>
                   <span style={{ color: 'var(--tv-text-secondary)' }}>Nến trễ: </span>
-                  <strong style={{ color: (dashboard.staleBarsCount ?? 0) === 0 ? '#089981' : '#F23645' }}>
+                  <strong style={{ color: (dashboard.staleBarsCount ?? 0) === 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                     {dashboard.staleBarsCount ?? 0}
                   </strong>
                 </span>
@@ -372,7 +372,7 @@ export const ForwardScorecardTab: React.FC = () => {
                 </span>
                 <span>
                   <span style={{ color: 'var(--tv-text-secondary)' }}>PF / E[R]: </span>
-                  <strong style={{ color: (dashboard.expectancyR ?? 0) >= 0.2 ? 'var(--tv-up)' : undefined }}>
+                  <strong style={{ color: (dashboard.expectancyR ?? 0) >= 0.2 ? 'var(--tv-up-text)' : undefined }}>
                     {dashboard.profitFactor != null ? dashboard.profitFactor.toFixed(2) : '—'} /{' '}
                     {dashboard.expectancyR != null
                       ? `${dashboard.expectancyR >= 0 ? '+' : ''}${dashboard.expectancyR.toFixed(2)}R`
@@ -385,7 +385,7 @@ export const ForwardScorecardTab: React.FC = () => {
                 </span>
                 <span>
                   <span style={{ color: 'var(--tv-text-secondary)' }}>Hard Veto đúng: </span>
-                  <strong style={{ color: '#089981' }}>
+                  <strong style={{ color: 'var(--tv-up-text)' }}>
                     {dashboard.hardVetoSettledCount > 0
                       ? `${dashboard.hardVetoTruePositivePct.toFixed(0)}% (${dashboard.hardVetoSettledCount})`
                       : `${dashboard.hardVetoCount} chờ chấm`}
@@ -410,12 +410,12 @@ export const ForwardScorecardTab: React.FC = () => {
                       {g.titleVi}
                     </span>
                     {g.passed ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#089981] shrink-0 mt-0.5" />
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[var(--tv-up-text)] shrink-0 mt-0.5" />
                     ) : (
                       <Clock className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--tv-warn-text)' }} />
                     )}
                   </div>
-                  <div className="text-[11px] font-bold truncate" style={{ color: g.passed ? '#089981' : 'var(--tv-text-primary)' }}>
+                  <div className="text-[11px] font-bold truncate" style={{ color: g.passed ? 'var(--tv-up-text)' : 'var(--tv-text-primary)' }}>
                     {g.metricLabel}
                   </div>
                   <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-muted)' }} title={`Chuẩn: ${g.targetLabel}`}>
@@ -436,7 +436,7 @@ export const ForwardScorecardTab: React.FC = () => {
               >
                 <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="font-bold flex items-center gap-1">
-                    <ShieldCheck className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+                    <ShieldCheck className="w-3.5 h-3.5 text-[var(--tv-up-text)] shrink-0" />
                     <span>Giám Sát Sức Khỏe Chiến Lược (Kill-Line 2.0× OOS MaxDD · Cố vấn Advisory-Only)</span>
                   </span>
                   <span style={{ color: 'var(--tv-text-muted)' }}>
@@ -446,6 +446,14 @@ export const ForwardScorecardTab: React.FC = () => {
                 <div className="space-y-1">
                   {(dashboard.strategyHealth ?? []).map((row) => {
                     const statusColor =
+                      row.healthStatus === 'KILL_LINE_ALERT'
+                        ? 'var(--tv-down-text)'
+                        : row.healthStatus === 'FREQ_DRIFT'
+                          ? 'var(--tv-amber-text)'
+                          : row.healthStatus === 'WATCH'
+                            ? 'var(--tv-warn-text)'
+                            : 'var(--tv-up-text)'
+                    const statusBarBg =
                       row.healthStatus === 'KILL_LINE_ALERT'
                         ? '#F23645'
                         : row.healthStatus === 'FREQ_DRIFT'
@@ -476,9 +484,9 @@ export const ForwardScorecardTab: React.FC = () => {
                             <span
                               className="px-1.5 py-0.2 rounded font-bold text-[11px] shrink-0"
                               style={{
-                                backgroundColor: `${statusColor}22`,
+                                backgroundColor: `${statusBarBg}22`,
                                 color: statusColor,
-                                border: `1px solid ${statusColor}66`,
+                                border: `1px solid ${statusBarBg}66`,
                               }}
                             >
                               {statusLabel}
@@ -521,7 +529,7 @@ export const ForwardScorecardTab: React.FC = () => {
                           >
                             <div
                               className="h-full rounded"
-                              style={{ width: `${barWidthPct}%`, backgroundColor: statusColor }}
+                              style={{ width: `${barWidthPct}%`, backgroundColor: statusBarBg }}
                             />
                           </div>
                           <span
@@ -529,7 +537,7 @@ export const ForwardScorecardTab: React.FC = () => {
                             style={{
                               color:
                                 row.healthStatus === 'KILL_LINE_ALERT'
-                                  ? '#F23645'
+                                  ? 'var(--tv-down-text)'
                                   : 'var(--tv-text-secondary)',
                             }}
                             title={row.advisoryNoteVi}
@@ -568,11 +576,11 @@ export const ForwardScorecardTab: React.FC = () => {
                     key={f.id}
                     type="button"
                     onClick={() => setVerdictFilter(f.id)}
-                    className="px-2 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
+                    className="min-h-[24px] px-2 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
                     style={{
                       backgroundColor: verdictFilter === f.id ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
                       borderColor: verdictFilter === f.id ? 'var(--tv-accent)' : 'var(--tv-border)',
-                      color: verdictFilter === f.id ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                      color: verdictFilter === f.id ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                     }}
                   >
                     {f.label}
@@ -582,7 +590,7 @@ export const ForwardScorecardTab: React.FC = () => {
 
               <span style={{ color: 'var(--tv-text-muted)' }}>
                 Nguồn BB Gốc Yumeko: <strong>{dashboard.qmvRealProvenancePct.toFixed(0)}%</strong> · Toàn vẹn SHA-256:{' '}
-                <strong style={{ color: dashboard.sha256AllVerified ? '#089981' : '#F23645' }}>
+                <strong style={{ color: dashboard.sha256AllVerified ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                   {dashboard.sha256AllVerified ? '100% Hợp lệ' : `CẢNH BÁO SỬA ĐỔI (${dashboard.tamperedEntriesCount})`}
                 </strong>
               </span>
@@ -687,7 +695,7 @@ export const ForwardScorecardTab: React.FC = () => {
                             zIndex: 1,
                             backgroundColor: 'var(--tv-bg-panel)',
                             borderBottom: '1px solid var(--tv-border)',
-                            color: '#2962FF',
+                            color: 'var(--tv-accent-text)',
                           }}
                         >
                           <button
@@ -707,7 +715,7 @@ export const ForwardScorecardTab: React.FC = () => {
                         <td className="px-2 py-1" style={{ borderBottom: '1px solid var(--tv-border)' }}>
                           {row.sealDate}{' '}
                           {!row.vnindexMatchedDate && (
-                            <span className="text-[#F23645] font-semibold" title="Lệch ngày so với VNINDEX">
+                            <span className="text-[var(--tv-down-text)] font-semibold" title="Lệch ngày so với VNINDEX">
                               ⚠ Trễ
                             </span>
                           )}
@@ -724,9 +732,9 @@ export const ForwardScorecardTab: React.FC = () => {
                                     : 'rgba(41, 98, 255, 0.16)',
                               color:
                                 row.verdictKind === 'HARD_VETO'
-                                  ? '#F23645'
+                                  ? 'var(--tv-down-text)'
                                   : row.verdictKind === 'ACTIONABLE_LONG'
-                                    ? '#089981'
+                                    ? 'var(--tv-up-text)'
                                     : 'var(--tv-cyan-text)',
                             }}
                           >
@@ -746,14 +754,14 @@ export const ForwardScorecardTab: React.FC = () => {
                           ) : (
                             <span>
                               {fmtPrice(row.plannedEntryPrice)} /{' '}
-                              <span style={{ color: 'var(--tv-down)' }}>{fmtPrice(row.stopLossPrice)}</span> /{' '}
-                              <span style={{ color: 'var(--tv-up)' }}>{fmtPrice(row.targetTp1Price)}</span>
+                              <span style={{ color: 'var(--tv-down-text)' }}>{fmtPrice(row.stopLossPrice)}</span> /{' '}
+                              <span style={{ color: 'var(--tv-up-text)' }}>{fmtPrice(row.targetTp1Price)}</span>
                             </span>
                           )}
                         </td>
                         <td className="px-2 py-1" style={{ borderBottom: '1px solid var(--tv-border)' }}>
                           {row.fillStatus === 'FILLED_LIMIT' ? (
-                            <span className="text-[#089981] font-medium">
+                            <span className="text-[var(--tv-up-text)] font-medium">
                               ✓ Khớp {fmtPrice(row.filledPrice)} ({row.filledDate})
                             </span>
                           ) : row.fillStatus === 'CANCELLED_GAP_ATO' ? (
@@ -761,7 +769,7 @@ export const ForwardScorecardTab: React.FC = () => {
                               🛡 Hủy Gap ATO &gt;+1.5%
                             </span>
                           ) : row.fillStatus === 'VETO_BENCHMARK' ? (
-                            <span style={{ color: row.vetoSavedLoss ? '#089981' : 'var(--tv-text-secondary)' }}>
+                            <span style={{ color: row.vetoSavedLoss ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)' }}>
                               {row.vetoSavedLoss ? '✓ Né sụt giảm thành công' : 'Đối chứng đứng ngoài'}
                             </span>
                           ) : (
@@ -795,8 +803,8 @@ export const ForwardScorecardTab: React.FC = () => {
                         <td className="px-2 py-1 text-right" style={{ borderBottom: '1px solid var(--tv-border)' }}>
                           {row.mae20dPct != null && row.mfe20dPct != null ? (
                             <>
-                              <span style={{ color: 'var(--tv-down)' }}>{row.mae20dPct.toFixed(1)}%</span> /{' '}
-                              <span style={{ color: 'var(--tv-up)' }}>+{row.mfe20dPct.toFixed(1)}%</span>
+                              <span style={{ color: 'var(--tv-down-text)' }}>{row.mae20dPct.toFixed(1)}%</span> /{' '}
+                              <span style={{ color: 'var(--tv-up-text)' }}>+{row.mfe20dPct.toFixed(1)}%</span>
                             </>
                           ) : (
                             '—'
@@ -814,7 +822,7 @@ export const ForwardScorecardTab: React.FC = () => {
                                 : '🔵 Proxy Chuẩn'}
                           </span>{' '}
                           ·{' '}
-                          <code style={{ color: row.sha256Valid ? '#089981' : '#F23645' }}>
+                          <code style={{ color: row.sha256Valid ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                             {row.payloadSha256.slice(0, 8)}
                           </code>
                         </td>

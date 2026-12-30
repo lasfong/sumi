@@ -1522,10 +1522,10 @@ export const TradePlannerModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setMaxPosPct('12.5')}
-                  className="px-1 rounded text-[10px] font-semibold border-0 cursor-pointer"
+                  className="min-h-[24px] px-1.5 rounded text-[10px] font-semibold border-0 cursor-pointer"
                   style={{
                     backgroundColor: Number(maxPosPct) === 12.5 ? 'var(--tv-accent-soft)' : 'var(--tv-hover)',
-                    color: Number(maxPosPct) === 12.5 ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                    color: Number(maxPosPct) === 12.5 ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                   }}
                   title="Chuẩn 1 Full Slot = 12.5% NAV (8 Slot tối đa)"
                 >
@@ -1536,7 +1536,7 @@ export const TradePlannerModal: React.FC = () => {
                   onClick={() =>
                     setMaxPosPct(String(Math.round(realShield?.maxSymbolAllocationPct ?? 20)))
                   }
-                  className="px-1 rounded text-[10px] font-semibold border-0 cursor-pointer"
+                  className="min-h-[24px] px-1.5 rounded text-[10px] font-semibold border-0 cursor-pointer"
                   style={{
                     backgroundColor:
                       Number(maxPosPct) === Math.round(realShield?.maxSymbolAllocationPct ?? 20)
@@ -1544,7 +1544,7 @@ export const TradePlannerModal: React.FC = () => {
                         : 'var(--tv-hover)',
                     color:
                       Number(maxPosPct) === Math.round(realShield?.maxSymbolAllocationPct ?? 20)
-                        ? 'var(--tv-accent)'
+                        ? 'var(--tv-accent-text)'
                         : 'var(--tv-text-secondary)',
                   }}
                   title="Trần tối đa trên 1 mã (20% NAV)"
@@ -1750,7 +1750,7 @@ export const TradePlannerModal: React.FC = () => {
             {/* Tick-snapped prices & Notional detail */}
             <div className={`grid grid-cols-2 ${isDocked ? '' : 'sm:grid-cols-4'} gap-2 text-[11px] tabular-nums px-1`} style={{ color: 'var(--tv-text-secondary)' }}>
               <div>Entry làm tròn: <strong style={{ color: 'var(--tv-text-primary)' }}>{activePlan.snappedEntry.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
-              <div>SL làm tròn: <strong style={{ color: 'var(--tv-down)' }}>{activePlan.snappedStop.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
+              <div>SL làm tròn: <strong style={{ color: 'var(--tv-down-text)' }}>{activePlan.snappedStop.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
               <div>Hòa vốn (BE): <strong style={{ color: 'var(--tv-text-primary)' }}>{activePlan.breakevenPrice.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
               <div>{isVn30Futures ? 'Ký quỹ yêu cầu:' : 'Giá trị giải ngân:'} <strong style={{ color: 'var(--tv-text-primary)' }}>{fmtMoney(isVn30Futures ? activePlan.marginRequired : activePlan.positionNotional)}</strong></div>
             </div>

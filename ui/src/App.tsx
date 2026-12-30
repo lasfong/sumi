@@ -5,7 +5,26 @@ import { KLineViewport } from './chart/KLineViewport'
 import { timeRangeBus } from './chart/crosshairBus'
 import { drawingSyncBus, type DrawingSyncEvent } from './chart/drawingSyncBus'
 import { ALL_INTERVALS } from './chart/periods'
-import type { DeepLinkPayload, IntervalKey, ReplaySnapshotResponse } from './types/market'
+import type {
+  DeepLinkPayload,
+  IntervalKey,
+  ReplaySnapshotResponse,
+  UiMode,
+} from './types/market'
+
+export function resolveWorkstationToastPositionClasses(params: {
+  uiMode: UiMode
+  replayBarVisible: boolean
+  companionZen?: boolean
+}): string {
+  if (params.uiMode === 'lab') {
+    return params.replayBarVisible ? 'top-[148px] left-[52%]' : 'top-[116px] left-[52%]'
+  }
+  if (params.uiMode === 'companion' && !params.companionZen) {
+    return 'top-[112px] left-[66%]'
+  }
+  return 'top-[112px] left-[38%]'
+}
 import { BottomTradingDock } from './components/BottomTradingDock'
 import { CompanionHomePanel } from './components/CompanionHomePanel'
 import { LeftDrawingRail } from './components/LeftDrawingRail'
@@ -117,6 +136,7 @@ export const App: React.FC = () => {
   const symbolPlanNotes = useWorkspaceStore((s) => s.symbolPlanNotes)
   const dataStatus = useWorkspaceStore((s) => s.dataStatus)
   const replay = useWorkspaceStore((s) => s.replay)
+  const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const toasts = useWorkspaceStore((s) => s.toasts)
   const uiMode = useWorkspaceStore((s) => s.uiMode)
   const companionPreset = useWorkspaceStore((s) => s.companionPreset)
@@ -975,14 +995,18 @@ export const App: React.FC = () => {
         {debriefModalOpen && <LazySessionDebriefModal />}
       </Suspense>
 
-      {/* Non-intrusive Bottom-Left Toast Stack (`[P1-VISION-05]`: clears 42px Left Rail, Lab top tabs, 42px Right Rail & P/E · P/B · ROE card!) */}
+      {/* Non-intrusive Workspace-Aware Top-Floating HUD Toast Stack (`[P2-03]`: clears TopHeader, TopDownContextStrip, [+ Kế hoạch @MÃ] pill, LabToolTabs, LabDescriptionBar, ReplayControlBar, LeftRail, CompanionHomePanel, RightWidgetBar, Split-Dock & Blind Dojo PaperBrokerTab!) */}
       {toasts.length > 0 && (
         <div
           role="region"
           aria-label="Thông báo hệ thống"
           aria-live="polite"
           data-testid="workstation-toast-stack"
-          className="fixed bottom-4 left-[54px] z-50 flex flex-col items-start gap-1.5 w-max max-w-[min(380px,calc(100vw-72px))] pointer-events-none"
+          className={`fixed ${resolveWorkstationToastPositionClasses({
+            uiMode,
+            replayBarVisible: Boolean(replay?.active || replaySelectingCut),
+            companionZen: companionPreset === 'zen_chart',
+          })} -translate-x-1/2 z-[110] flex flex-col items-center gap-1.5 w-max max-w-[min(380px,calc(100vw-72px))] pointer-events-none`}
         >
           {toasts.map((t) => (
             <div

@@ -13,17 +13,17 @@
   --tv-active-dark: #363A45;
   --tv-text-primary-dark: #D1D4DC;
   --tv-text-secondary-dark: #9498A4;
-  --tv-text-muted-dark: #5D606B;
+  --tv-text-muted-dark: #9498A4;
   --tv-vn-ceil-dark: #CE93D8;
   --tv-vn-floor-dark: #26C6DA;
   --tv-vn-ref-dark: #FBC02D;
   --tv-warn-text-dark: #FBC02D;
   --tv-amber-text-dark: #FF9800;
   --tv-cyan-text-dark: #00BCD4;
-  --tv-accent-text-dark: #60A5FA;
+  --tv-accent-text-dark: #82AAFF;
   --tv-up-text-dark: #34D399;
   --tv-up-badge-text-dark: #34D399;
-  --tv-down-text-dark: #F87171;
+  --tv-down-text-dark: #FF7A85;
   --tv-purple-text-dark: #D8B4FE;
   --tv-muted-badge-text-dark: #CBD5E1;
 
@@ -36,18 +36,18 @@
   --tv-hover-light: #F0F3FA;
   --tv-active-light: #E0E3EB;
   --tv-text-primary-light: #131722;
-  --tv-text-secondary-light: #575A65;
-  --tv-text-muted-light: #6A6D78;
+  --tv-text-secondary-light: #4B5563;
+  --tv-text-muted-light: #4B5563;
   --tv-vn-ceil-light: #7E22CE;
   --tv-vn-floor-light: #0E7490;
   --tv-vn-ref-light: #92400E;
   --tv-warn-text-light: #92400E;
-  --tv-amber-text-light: #B45309;
-  --tv-cyan-text-light: #0E7490;
-  --tv-accent-text-light: #1D4ED8;
-  --tv-up-text-light: #065F46;
-  --tv-up-badge-text-light: #065F46;
-  --tv-down-text-light: #B91C1C;
+  --tv-amber-text-light: #92400E;
+  --tv-cyan-text-light: #164E63;
+  --tv-accent-text-light: #1E3A8A;
+  --tv-up-text-light: #064E3B;
+  --tv-up-badge-text-light: #064E3B;
+  --tv-down-text-light: #991B1B;
   --tv-purple-text-light: #6B21A8;
   --tv-muted-badge-text-light: #334155;
 
@@ -192,7 +192,15 @@ svg.lucide {
   box-sizing: border-box;
 }
 
-html,
+html {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-size: 16px;
+}
+
 body,
 #root {
   margin: 0;
@@ -297,6 +305,13 @@ dialog.tv-dialog::backdrop {
 }
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+@layer base {
+  button {
+    min-width: 24px;
+    min-height: 24px;
+  }
 }
 
 @layer components {

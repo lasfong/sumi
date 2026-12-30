@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Briefcase, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Maximize2, Minimize2, Radar, ShieldCheck } from 'lucide-react'
+import { resolveEffectiveSplitBottomDockHeight } from '../store/layoutGeometryPersistence'
 import { useWorkspaceStore } from '../store/workspaceStore'
 import type { BottomDockTab } from '../types/market'
 import { MarketBreadthRrgTab } from './dock/MarketBreadthRrgTab'
@@ -45,6 +46,7 @@ export const BottomTradingDock: React.FC = () => {
   const bottomDockMaximized = useWorkspaceStore((s) => s.bottomDockMaximized)
   const bottomDockFullTableMode = useWorkspaceStore((s) => s.bottomDockFullTableMode)
   const bottomDockHeight = useWorkspaceStore((s) => s.bottomDockHeight)
+  const bottomDockResizedInSession = useWorkspaceStore((s) => s.bottomDockResizedInSession)
   const bottomDockTab = useWorkspaceStore((s) => s.bottomDockTab)
   const replayActive = useWorkspaceStore((s) => Boolean(s.replay?.active))
 
@@ -87,7 +89,7 @@ export const BottomTradingDock: React.FC = () => {
   }
 
   const [viewportH, setViewportH] = useState<number>(() =>
-    typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 780,
+    typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900,
   )
 
   useEffect(() => {
@@ -101,11 +103,11 @@ export const BottomTradingDock: React.FC = () => {
   }, [])
 
   const isDockMaximized = bottomDockOpen && (bottomDockMaximized || bottomDockFullTableMode)
-  const maxSplitDockPx = Math.max(
-    180,
-    Math.min(Math.round(viewportH * 0.44), viewportH - 360),
-  )
-  const clampedSplitDockHeight = Math.max(180, Math.min(bottomDockHeight, maxSplitDockPx))
+  const clampedSplitDockHeight = resolveEffectiveSplitBottomDockHeight({
+    persistedOrCurrentHeight: bottomDockHeight,
+    viewportH,
+    userResizedInCurrentSession: bottomDockResizedInSession,
+  })
 
   const heightStyle: React.CSSProperties = !bottomDockOpen
     ? { height: 32 }
@@ -138,7 +140,7 @@ export const BottomTradingDock: React.FC = () => {
             aria-label="Cuộn thanh công cụ sang trái"
             title="Cuộn sang các tab bên trái"
             onClick={() => scrollTabsBy(-220)}
-            className="tv-icon-btn w-5 h-6 shrink-0"
+            className="tv-icon-btn min-w-[24px] min-h-[24px] !w-[24px] !h-[24px] shrink-0"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
           </button>
@@ -215,7 +217,7 @@ export const BottomTradingDock: React.FC = () => {
             aria-label="Cuộn thanh công cụ sang phải"
             title="Cuộn sang các tab bên phải"
             onClick={() => scrollTabsBy(220)}
-            className="tv-icon-btn w-5 h-6 shrink-0"
+            className="tv-icon-btn min-w-[24px] min-h-[24px] !w-[24px] !h-[24px] shrink-0"
           >
             <ChevronRight className="w-3.5 h-3.5" />
           </button>

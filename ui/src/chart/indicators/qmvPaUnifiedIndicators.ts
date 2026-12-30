@@ -1971,7 +1971,7 @@ export const qmvBlackboxProxyV2Indicator: IndicatorTemplate<AsymmetricProxyPt> =
     const bw = Math.min(bounding.width - 18, tw + 12)
     const placeBelowWindowBar = bounding.height >= 48
     const bx = Math.max(6, bounding.width - bw - (placeBelowWindowBar ? 10 : 140))
-    const by = placeBelowWindowBar ? 30 : 5
+    const by = placeBelowWindowBar ? 32 : 5
     ctx.fillStyle = fomo ? 'rgba(242, 54, 69, 0.18)' : 'rgba(41, 98, 255, 0.16)'
     ctx.strokeStyle = fomo ? '#F23645' : '#2962FF'
     ctx.lineWidth = 1
@@ -1979,7 +1979,7 @@ export const qmvBlackboxProxyV2Indicator: IndicatorTemplate<AsymmetricProxyPt> =
     ctx.roundRect(bx, by, bw, 17, 3)
     ctx.fill()
     ctx.stroke()
-    ctx.fillStyle = fomo ? '#F23645' : '#5B8DEF'
+    ctx.fillStyle = fomo ? '#FF7A85' : '#82AAFF'
     ctx.textBaseline = 'middle'
     ctx.fillText(label, bx + 6, by + 8.5)
     ctx.restore()

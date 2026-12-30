@@ -8,6 +8,7 @@ import type {
   VnBandsDisplayMode,
   WatchlistQuoteSnapshot,
 } from '../types/market'
+import { formatVietnameseEnumBadge } from './vietnameseDisplaySanitizer'
 
 export type TimeframeVisibilityPreset = 'all' | 'intraday' | 'swing' | 'current'
 
@@ -387,7 +388,7 @@ export function resolveHoldingActionTierMeta(
         fullLabelVi: item.actionTierLabelVi || 'Tầng 1 · Ưu tiên xử lý SL trên hàng T+2.5',
         borderColor: isLight ? '#DC2626' : '#F23645',
         badgeBg: isLight ? 'rgba(220, 38, 38, 0.14)' : 'rgba(242, 54, 69, 0.22)',
-        badgeFg: isLight ? '#B91C1C' : '#FCA5A5',
+        badgeFg: isLight ? '#991B1B' : '#FCA5A5',
       }
     case 'ACTION_OVERWEIGHT_TRIM':
       return {
@@ -407,7 +408,7 @@ export function resolveHoldingActionTierMeta(
         fullLabelVi: item.actionTierLabelVi || 'Tầng 3 · Đang khóa lãi chống tàu lượn',
         borderColor: isLight ? 'rgba(4, 120, 87, 0.45)' : 'rgba(16, 185, 129, 0.45)',
         badgeBg: isLight ? 'rgba(4, 120, 87, 0.13)' : 'rgba(16, 185, 129, 0.20)',
-        badgeFg: isLight ? '#047857' : '#34D399',
+        badgeFg: isLight ? '#064E3B' : '#34D399',
       }
     default:
       return {
@@ -421,7 +422,7 @@ export function resolveHoldingActionTierMeta(
             : 'Tầng 4 · Giữ ổn định trên hỗ trợ Keylevel'),
         borderColor: 'var(--tv-border)',
         badgeBg: isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(59, 130, 246, 0.18)',
-        badgeFg: isLight ? '#1D4ED8' : '#93C5FD',
+        badgeFg: isLight ? '#1E3A8A' : '#93C5FD',
       }
   }
 }
@@ -436,25 +437,25 @@ export function formatFundamentalProvenanceBadge(
       return {
         label: 'Sumi PIT BCTC (59 cột)',
         bg: isLight ? 'rgba(4, 120, 87, 0.14)' : 'rgba(8, 153, 129, 0.18)',
-        fg: isLight ? '#047857' : '#089981',
+        fg: isLight ? '#064E3B' : '#34D399',
       }
     case 'yumeko_dn01':
       return {
         label: 'Yumeko DN01',
         bg: isLight ? 'rgba(4, 120, 87, 0.14)' : 'rgba(8, 153, 129, 0.16)',
-        fg: isLight ? '#047857' : '#089981',
+        fg: isLight ? '#064E3B' : '#34D399',
       }
     case 'tradingview_fundamental':
       return {
         label: 'TV Fundamental',
         bg: isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(41, 98, 255, 0.16)',
-        fg: isLight ? '#1D4ED8' : '#5B8DEF',
+        fg: isLight ? '#1E3A8A' : '#82AAFF',
       }
     default:
       return {
         label: 'TV Cache',
         bg: isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(41, 98, 255, 0.14)',
-        fg: isLight ? '#1D4ED8' : '#5B8DEF',
+        fg: isLight ? '#1E3A8A' : '#82AAFF',
       }
   }
 }
@@ -788,6 +789,7 @@ export function formatWeeklyFocusRoleTagVi(rawTag: string | null | undefined): s
     if (key.includes('avoid') || key.includes('aside') || key.includes('veto')) return 'Đứng ngoài'
     if (key.includes('hold')) return 'Nắm giữ'
     if (key.includes('watch')) return 'Quan sát'
+    return formatVietnameseEnumBadge(trimmed)
   }
   return trimmed
 }

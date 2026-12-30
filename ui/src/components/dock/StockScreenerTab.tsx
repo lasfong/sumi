@@ -1642,7 +1642,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           style={{
             backgroundColor: showAdvancedFilters ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
             borderColor: showAdvancedFilters ? 'var(--tv-accent)' : 'var(--tv-border)',
-            color: showAdvancedFilters ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+            color: showAdvancedFilters ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
           }}
           title="Mở bảng Bộ lọc nâng cao MTF 1W/1H, RSI/RVol, Cơ bản DN01, Bộ lọc đã lưu & Đồng bộ EOD"
         >
@@ -1712,7 +1712,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               onClick={() => scrollTableHorizontally(-280)}
               title="Cuộn ngang bảng sang trái (‹)"
               aria-label="Cuộn ngang bảng sang trái"
-              className="w-[24px] h-[22px] inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
+              className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
               style={{
                 color: hasScrollLeft ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                 borderRight: '1px solid var(--tv-border)',
@@ -1727,7 +1727,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               onClick={() => scrollTableHorizontally(280)}
               title="Cuộn ngang bảng sang phải để xem thêm cột kỹ thuật & định giá (›)"
               aria-label="Cuộn ngang bảng sang phải"
-              className="w-[24px] h-[22px] inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
+              className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
               style={{
                 color: hasScrollRight ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
               }}
@@ -2064,7 +2064,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               style={{
                 backgroundColor: enableMtf1h ? 'var(--tv-accent-soft)' : 'var(--tv-bg-input)',
                 border: `1px solid ${enableMtf1h ? 'var(--tv-accent)' : 'var(--tv-border)'}`,
-                color: enableMtf1h ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                color: enableMtf1h ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
               }}
             >
               <input type="checkbox" checked={enableMtf1h} onChange={(e) => setEnableMtf1h(e.target.checked)} className="m-0" />
@@ -2226,7 +2226,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                   </span>
                 </button>
               )}
-              <Bookmark className="w-3 h-3 text-[#2962FF]" />
+              <Bookmark className="w-3 h-3 text-[var(--tv-accent-text)]" />
               <select
                 aria-label="Bộ lọc đã lưu"
                 value={selectedSavedId}
@@ -2254,7 +2254,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                     void deleteScreenerPreset(selectedSavedId)
                     setSelectedSavedId('')
                   }}
-                  className="p-0.5 border-0 bg-transparent cursor-pointer text-[#F23645]"
+                  className="min-w-[24px] min-h-[24px] inline-flex items-center justify-center p-0.5 border-0 bg-transparent cursor-pointer text-[var(--tv-down-text)]"
                   title="Xóa bộ lọc đang chọn"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -2682,18 +2682,18 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           return (
             <span
               key={sigId}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold shrink-0 whitespace-nowrap"
+              className="inline-flex items-center gap-0.5 min-h-[24px] pl-1.5 pr-0 rounded font-semibold shrink-0 whitespace-nowrap"
               style={{
                 backgroundColor: 'rgba(41, 98, 255, 0.16)',
                 border: '1px solid rgba(41, 98, 255, 0.45)',
-                color: 'var(--tv-accent)',
+                color: 'var(--tv-accent-text)',
               }}
             >
               <span>{meta?.labelVi ?? sigId}</span>
               <button
                 type="button"
                 onClick={() => removeSignalChip(sigId)}
-                className="p-0 bg-transparent border-0 cursor-pointer text-current"
+                className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center p-0 bg-transparent border-0 cursor-pointer text-current rounded hover:bg-[var(--tv-hover)]"
                 title="Gỡ điều kiện này"
               >
                 <X className="w-3 h-3" />
@@ -2861,7 +2861,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                             e.stopPropagation()
                             setActiveTicker(row.ticker)
                           }}
-                          className="bg-transparent border-0 p-0 font-bold cursor-pointer text-left hover:underline"
+                          className="inline-flex items-center min-w-[24px] min-h-[24px] bg-transparent border-0 p-0 font-bold cursor-pointer text-left hover:underline"
                           style={{ color: 'var(--tv-accent-text)' }}
                         >
                           {row.symbol}
@@ -2931,7 +2931,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                     <td className="text-right font-medium">{row.lastClose.toLocaleString('en-US')}</td>
                     <td
                       className="text-right font-semibold"
-                      style={{ color: row.changePct >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                      style={{ color: row.changePct >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                     >
                       {row.changePct >= 0 ? '+' : ''}
                       {row.changePct.toFixed(2)}%
@@ -2942,7 +2942,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                       style={{
                         color:
                           row.rvol20 != null && row.rvol20 >= 1.5
-                            ? 'var(--tv-up)'
+                            ? 'var(--tv-up-text)'
                             : row.rvol20 != null && row.rvol20 <= 0.65
                               ? 'var(--tv-warn-text)'
                               : undefined,
@@ -2957,9 +2957,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                           style={{
                             color:
                               (row.nativeBbPriorityScore ?? 0) >= 65
-                                ? 'var(--tv-up)'
+                                ? 'var(--tv-up-text)'
                                 : (row.nativeBbPriorityScore ?? 0) <= 35
-                                  ? 'var(--tv-down)'
+                                  ? 'var(--tv-down-text)'
                                   : 'var(--tv-text-primary)',
                           }}
                         >
@@ -3059,9 +3059,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         style={{
                           color:
                             (row.starRating ?? 0) >= 4
-                              ? 'var(--tv-up)'
+                              ? 'var(--tv-up-text)'
                               : (row.starRating ?? 0) <= 1
-                                ? 'var(--tv-down)'
+                                ? 'var(--tv-down-text)'
                                 : 'var(--tv-warn-text)',
                         }}
                       >
@@ -3087,7 +3087,12 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         <span>
                           <strong
                             style={{
-                              color: z5 <= 30 ? 'var(--tv-up)' : z5 >= 70 ? 'var(--tv-down)' : 'var(--tv-text-primary)',
+                              color:
+                                z5 <= 30
+                                  ? 'var(--tv-up-text)'
+                                  : z5 >= 70
+                                    ? 'var(--tv-down-text)'
+                                    : 'var(--tv-text-primary)',
                             }}
                           >
                             {z5.toFixed(0)}
@@ -3097,9 +3102,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                             style={{
                               color:
                                 z20 != null && z20 <= 30
-                                  ? 'var(--tv-up)'
+                                  ? 'var(--tv-up-text)'
                                   : z20 != null && z20 >= 70
-                                    ? 'var(--tv-down)'
+                                    ? 'var(--tv-down-text)'
                                     : 'var(--tv-text-secondary)',
                             }}
                           >
@@ -3115,9 +3120,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                       style={{
                         color:
                           row.rsi14 != null && row.rsi14 <= 30
-                            ? 'var(--tv-up)'
+                            ? 'var(--tv-up-text)'
                             : row.rsi14 != null && row.rsi14 >= 70
-                              ? 'var(--tv-down)'
+                              ? 'var(--tv-down-text)'
                               : undefined,
                       }}
                     >
@@ -3128,7 +3133,6 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         {row.qmvRealProvenance ? (
                           <span
                             className="inline-flex items-center gap-1"
-                            style={{ opacity: row.qmvRealFresh5d === false ? 0.6 : 1 }}
                             title={`QMV Blackbox (${row.qmvRealContentDate ?? '—'})${
                               row.qmvRealStalenessSessions != null
                                 ? ` · trễ ${row.qmvRealStalenessSessions} phiên${row.qmvRealFresh5d === false ? ' (>5p: đã khóa cờ dòng tiền ngày)' : ''}`
@@ -3149,11 +3153,13 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                               className="font-semibold"
                               style={{
                                 color:
-                                  (row.qmvRealTmc ?? 0) > 0
-                                    ? 'var(--tv-up)'
-                                    : (row.qmvRealTmc ?? 0) < 0
-                                      ? 'var(--tv-down)'
-                                      : 'var(--tv-text-primary)',
+                                  row.qmvRealFresh5d === false
+                                    ? 'var(--tv-text-secondary)'
+                                    : (row.qmvRealTmc ?? 0) > 0
+                                      ? 'var(--tv-up-text)'
+                                      : (row.qmvRealTmc ?? 0) < 0
+                                        ? 'var(--tv-down-text)'
+                                        : 'var(--tv-text-primary)',
                               }}
                             >
                               {row.qmvRealTmc != null ? row.qmvRealTmc.toFixed(1) : '✓'}
@@ -3186,9 +3192,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                                   : 'var(--tv-bg-elevated)',
                             color:
                               row.regime === 'Uptrend' || row.regime === 'Recovery'
-                                ? 'var(--tv-up)'
+                                ? 'var(--tv-up-text)'
                                 : row.regime === 'Downtrend'
-                                  ? 'var(--tv-down)'
+                                  ? 'var(--tv-down-text)'
                                   : 'var(--tv-text-secondary)',
                           }}
                         >
@@ -3231,9 +3237,9 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                       style={{
                         color:
                           (row.healthScore ?? 0) >= 25
-                            ? 'var(--tv-up)'
+                            ? 'var(--tv-up-text)'
                             : (row.healthScore ?? 0) <= -25
-                              ? 'var(--tv-down)'
+                              ? 'var(--tv-down-text)'
                               : 'var(--tv-text-primary)',
                       }}
                     >
@@ -3257,7 +3263,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                       <div className="flex items-center gap-1 justify-end whitespace-nowrap">
                         {row.v4BuySignalKind === 'm2_breakout_lvn' && (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#059669] text-white shrink-0"
+                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#047857] text-white shrink-0"
                             title="M2 · Nổ Breakout 2/3 LVN (Điểm mua hành động Sumi v4)"
                           >
                             M2
@@ -3265,7 +3271,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.v4BuySignalKind === 'm3_flip_retest' && (
                           <span
-                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#0284C7] text-white shrink-0"
+                            className="px-1 py-0 rounded text-[10px] font-bold bg-[#0369A1] text-white shrink-0"
                             title="M3 · Retest Tiết Cung Flip-Zone (Điểm mua hành động Sumi v4)"
                           >
                             M3
@@ -3278,7 +3284,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                           >
                             <span>{row.pe != null ? `${row.pe.toFixed(1)}x` : '—'}</span>
                             <span style={{ color: 'var(--tv-text-muted)' }}> · </span>
-                            <span style={{ color: (row.roe ?? 0) >= 15 ? 'var(--tv-up)' : 'var(--tv-text-secondary)' }}>
+                            <span style={{ color: (row.roe ?? 0) >= 15 ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)' }}>
                               {row.roe != null ? `${row.roe.toFixed(0)}%` : '—'}
                             </span>
                           </span>

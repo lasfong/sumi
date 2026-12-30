@@ -368,7 +368,7 @@ export const SymbolSearchModal: React.FC = () => {
             onClick={() => selectFormula(formulaCandidate)}
           >
             <div className="min-w-0">
-              <div className="font-bold text-[13px] text-[#2962FF] truncate">
+              <div className="font-bold text-[13px] text-[var(--tv-accent-text)] truncate">
                 𝑓(x) {formulaCandidate}
               </div>
               <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>

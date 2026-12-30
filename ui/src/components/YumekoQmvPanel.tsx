@@ -24,6 +24,10 @@ import type {
   ResearchExportVerificationDto,
 } from '../types/market'
 import { resolveEffectiveCausalAsOf } from '../utils/indicatorSeriesCache'
+import {
+  formatVietnameseEnumBadge,
+  sanitizeAgentMarkdownForDisplay,
+} from '../utils/vietnameseDisplaySanitizer'
 import { isSyntheticFormulaTicker } from '../utils/vnMarket'
 
 function fmtVnd(v: number | null | undefined): string {
@@ -283,7 +287,7 @@ export const YumekoQmvPanel: React.FC = () => {
       pushToast(
         res.valid ? 'success' : 'warning',
         res.valid
-          ? `Xác thực SHA-256 hợp lệ (${res.verifiedFiles} tệp · as_of=${res.asOf ?? '—'})`
+          ? `Xác thực SHA-256 hợp lệ (${res.verifiedFiles} tệp · Mốc PIT: ${res.asOf ?? '—'})`
           : `Phát hiện ${res.failedFiles.length} lỗi kiểm chứng SHA-256`,
       )
     } catch (err) {
@@ -347,7 +351,7 @@ export const YumekoQmvPanel: React.FC = () => {
             className="px-1.5 py-0.5 rounded"
             style={{ backgroundColor: 'var(--tv-hover)', color: 'var(--tv-text-secondary)' }}
           >
-            as_of: {yumekoAsOf ?? yumekoContext?.effectiveAsOf ?? 'Mới nhất'}
+            Mốc PIT: {yumekoAsOf ?? yumekoContext?.effectiveAsOf ?? 'Mới nhất'}
           </span>
           {yumekoContext?.dnsePitAvailable && (
             <span
@@ -371,7 +375,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <button
             type="button"
             onClick={() => handleQuickAddQmvIndicator('QMV_STOCK_BB')}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
+            className="inline-flex items-center gap-0.5 min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -384,7 +388,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <button
             type="button"
             onClick={() => handleQuickAddQmvIndicator('QMV_ACTIVE_MONEY')}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
+            className="inline-flex items-center gap-0.5 min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -397,7 +401,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <button
             type="button"
             onClick={() => handleQuickAddQmvIndicator('QMV_FOREIGN_FLOW')}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
+            className="inline-flex items-center gap-0.5 min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -460,7 +464,7 @@ export const YumekoQmvPanel: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void handleCopyMarkdown()}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
+                className="inline-flex items-center gap-1 min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer"
                 style={{
                   backgroundColor: 'var(--tv-hover)',
                   borderColor: 'var(--tv-border)',
@@ -472,7 +476,9 @@ export const YumekoQmvPanel: React.FC = () => {
                 <span>Copy MD</span>
               </button>
             </div>
-            <div className="text-[11px] font-medium">{lastExportedReceipt.verdict.verdictLabelVi}</div>
+            <div className="text-[11px] font-medium">
+              {sanitizeAgentMarkdownForDisplay(lastExportedReceipt.verdict.verdictLabelVi)}
+            </div>
             <div className="grid grid-cols-3 gap-1 text-[11px] text-center">
               <div className="p-1 rounded" style={{ backgroundColor: 'var(--tv-bg-elevated)' }}>
                 <div style={{ color: 'var(--tv-text-secondary)' }}>Cắt lỗ SL</div>
@@ -530,7 +536,7 @@ export const YumekoQmvPanel: React.FC = () => {
                 <span style={{ color: 'var(--tv-text-secondary)' }}>Lãi / Lỗ tạm:</span>
                 <span
                   className="text-right font-semibold"
-                  style={{ color: holding.unrealizedPnlVnd >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                  style={{ color: holding.unrealizedPnlVnd >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
                 >
                   {holding.unrealizedPnlPct >= 0 ? '+' : ''}
                   {holding.unrealizedPnlPct.toFixed(2)}% ({fmtVnd(holding.unrealizedPnlVnd)})
@@ -552,9 +558,13 @@ export const YumekoQmvPanel: React.FC = () => {
                   <Star className="w-3 h-3" />
                   <span>DM01 · Watchlist Yumeko ★</span>
                 </span>
-                <span className="text-[11px]">{wl.strategyTag || 'Theo dõi'}</span>
+                <span className="text-[11px]">
+                  {wl.strategyTag ? formatVietnameseEnumBadge(wl.strategyTag) : 'Theo dõi'}
+                </span>
               </div>
-              {wl.note && <div className="text-[11px]">{wl.note}</div>}
+              {wl.note && (
+                <div className="text-[11px]">{sanitizeAgentMarkdownForDisplay(wl.note)}</div>
+              )}
               {(wl.targetBuyVnd || wl.invalidationLevelVnd) && (
                 <div className="flex justify-between text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                   <span>Vùng mua: {fmtVnd(wl.targetBuyVnd)}</span>
@@ -614,7 +624,7 @@ export const YumekoQmvPanel: React.FC = () => {
             {bb.divisionAllocationGroup && (
               <>
                 <span style={{ color: 'var(--tv-text-secondary)' }}>Nhóm phân bổ:</span>
-                <span className="text-right truncate">{bb.divisionAllocationGroup}</span>
+                <span className="text-right truncate">{formatVietnameseEnumBadge(bb.divisionAllocationGroup)}</span>
               </>
             )}
           </div>
@@ -626,7 +636,7 @@ export const YumekoQmvPanel: React.FC = () => {
                   className="px-1.5 py-0 rounded text-[11px] font-semibold"
                   style={{ backgroundColor: 'rgba(8, 153, 129, 0.16)', color: 'var(--tv-up-text)' }}
                 >
-                  {f}
+                  {formatVietnameseEnumBadge(f)}
                 </span>
               ))}
             </div>
@@ -685,7 +695,7 @@ export const YumekoQmvPanel: React.FC = () => {
               <span className="truncate pr-2">{s.icb2Name}</span>
               <span
                 className="font-semibold shrink-0"
-                style={{ color: (s.changePct ?? 0) >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}
+                style={{ color: (s.changePct ?? 0) >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}
               >
                 {s.changePct != null ? `${s.changePct >= 0 ? '+' : ''}${s.changePct.toFixed(2)}%` : '—'}
               </span>
@@ -699,7 +709,11 @@ export const YumekoQmvPanel: React.FC = () => {
                     {m.indicatorCode} ({m.periodDate})
                   </span>
                   <span className="font-medium shrink-0">
-                    {m.value != null ? `${m.value.toFixed(2)} ${m.unit}` : m.valueText ?? '—'}
+                    {m.value != null
+                      ? `${m.value.toFixed(2)} ${m.unit}`
+                      : m.valueText
+                        ? sanitizeAgentMarkdownForDisplay(m.valueText)
+                        : '—'}
                   </span>
                 </div>
               ))}
@@ -862,11 +876,11 @@ export const YumekoQmvPanel: React.FC = () => {
               style={{ backgroundColor: 'var(--tv-bg-panel)', border: '1px solid var(--tv-border)' }}
             >
               <div className="flex items-center justify-between text-[11px]">
-                <span className="font-semibold">{t.stance}</span>
+                <span className="font-semibold">{formatVietnameseEnumBadge(t.stance)}</span>
                 <span style={{ color: 'var(--tv-text-secondary)' }}>{t.asOf}</span>
               </div>
               <div className="text-[11px] leading-snug" style={{ color: 'var(--tv-text-secondary)' }}>
-                {t.thesisSummary}
+                {sanitizeAgentMarkdownForDisplay(t.thesisSummary)}
               </div>
             </div>
           ))}
@@ -927,7 +941,7 @@ export const YumekoQmvPanel: React.FC = () => {
           <button
             type="submit"
             disabled={checkingDir}
-            className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
+            className="min-h-[26px] px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
             style={{
               backgroundColor: 'var(--tv-hover)',
               borderColor: 'var(--tv-border)',
@@ -946,7 +960,7 @@ export const YumekoQmvPanel: React.FC = () => {
             )}
             <span>
               {exportCheckRes.valid
-                ? `Hợp lệ (${exportCheckRes.verifiedFiles} tệp · as_of=${exportCheckRes.asOf ?? '—'})`
+                ? `Hợp lệ (${exportCheckRes.verifiedFiles} tệp · Mốc PIT: ${exportCheckRes.asOf ?? '—'})`
                 : `Lỗi (${exportCheckRes.failedFiles.join(', ')})`}
             </span>
           </div>

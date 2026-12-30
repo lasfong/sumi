@@ -1124,7 +1124,7 @@ export const CompanionHomePanel: React.FC = () => {
                   inspectRealCampaignOnChart(null)
                   setActiveTicker('HOSE:VNINDEX', 'pane-0')
                 }}
-                className="inline-flex flex-wrap items-center gap-x-1 gap-y-0.5 bg-transparent border-0 p-0 cursor-pointer text-left min-w-0"
+                className="inline-flex flex-wrap items-center min-w-[24px] min-h-[24px] gap-x-1 gap-y-0.5 bg-transparent border-0 p-0 cursor-pointer text-left"
                 style={{ color: 'var(--tv-text-primary)' }}
                 title={
                   vniSnap && typeof vniSnap.volume === 'number' && vniSnap.volume > 0
@@ -1327,7 +1327,7 @@ export const CompanionHomePanel: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => void dismissDueCompanionReminder(rem.reminderId)}
-                    className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#FF9800] text-black border-0 cursor-pointer shrink-0"
+                    className="inline-flex items-center min-w-[24px] min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#FF9800] text-black border-0 cursor-pointer shrink-0"
                   >
                     Đã xem
                   </button>
@@ -1535,7 +1535,7 @@ export const CompanionHomePanel: React.FC = () => {
                                               .catch(() => {})
                                           }
                                         }}
-                                        className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer text-left tabular-nums"
+                                        className="inline-flex items-center min-w-[24px] min-h-[24px] px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer text-left tabular-nums"
                                         style={{
                                           backgroundColor: 'var(--tv-bg-elevated)',
                                           borderColor: 'var(--tv-border)',
@@ -1603,7 +1603,7 @@ export const CompanionHomePanel: React.FC = () => {
                         type="button"
                         disabled={pullingWeeklyPlan}
                         onClick={() => void handlePullWeeklyPlanNow()}
-                        className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+                        className="min-h-[24px] min-w-[24px] px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
                         style={{
                           backgroundColor: 'var(--tv-bg-elevated)',
                           borderColor: 'var(--tv-border)',
@@ -1668,7 +1668,7 @@ export const CompanionHomePanel: React.FC = () => {
                   >
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="font-bold text-[11.5px] inline-flex items-center gap-1">
-                        <Pin className="w-3.5 h-3.5 text-[#2962FF]" />
+                        <Pin className="w-3.5 h-3.5 text-[var(--tv-accent-text)]" />
                         <span>Ghi Chú Kế Hoạch Trên Đồ Thị (@{mainPaneShortSym})</span>
                       </span>
                       <select
@@ -1791,7 +1791,7 @@ export const CompanionHomePanel: React.FC = () => {
                             deleteSymbolPlanNote(mainPaneTicker)
                             pushToast('info', `Đã gỡ ghi chú kế hoạch @${mainPaneShortSym}`)
                           }}
-                          className="px-2 py-1 rounded text-[11px] border bg-transparent cursor-pointer shrink-0"
+                          className="min-h-[28px] min-w-[24px] inline-flex items-center px-2 py-1 rounded text-[11px] border bg-transparent cursor-pointer shrink-0"
                           style={{
                             borderColor: 'var(--tv-border)',
                             color: 'var(--tv-down-text)',
@@ -1826,7 +1826,7 @@ export const CompanionHomePanel: React.FC = () => {
                                   'pane-0',
                                 )
                               }}
-                              className="px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer tabular-nums"
+                              className="inline-flex items-center min-w-[24px] min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer tabular-nums"
                               style={{
                                 backgroundColor: stMeta.bgColor,
                                 borderColor: stMeta.borderColor,
@@ -1909,7 +1909,7 @@ export const CompanionHomePanel: React.FC = () => {
                         />
                         <span>
                           3. Cam kết hôm nay tránh tật số 1:{' '}
-                          <strong className="text-[#F23645]">
+                          <strong className="text-[var(--tv-down-text)]">
                             {chk?.topMistakeCode ?? topMistakeShort}
                           </strong>
                         </span>
@@ -1937,7 +1937,7 @@ export const CompanionHomePanel: React.FC = () => {
                               key={opt.code}
                               type="button"
                               onClick={() => void handleToggleChecklistStep('checkin_5s', opt.code)}
-                              className="py-1 px-1.5 rounded text-[11px] font-semibold border cursor-pointer"
+                              className="min-h-[26px] min-w-[24px] py-1 px-1.5 rounded text-[11px] font-semibold border cursor-pointer"
                               style={{
                                 backgroundColor:
                                   chk?.eod5sChoice === opt.code ? '#2962FF' : 'var(--tv-bg-panel)',
@@ -1980,7 +1980,7 @@ export const CompanionHomePanel: React.FC = () => {
                               chk.suggestedDojoReplay!.entryDate,
                             )
                           }}
-                          className="px-2 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0 flex items-center gap-1"
+                          className="min-h-[26px] min-w-[24px] px-2 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0 inline-flex items-center gap-1"
                         >
                           <Swords className="w-3 h-3" />
                           <span>Tập ngay</span>
@@ -2007,7 +2007,7 @@ export const CompanionHomePanel: React.FC = () => {
                       />
                       <button
                         type="submit"
-                        className="px-2 py-1 rounded text-[11px] font-semibold bg-[#047857] text-white border-0 cursor-pointer flex items-center gap-1"
+                        className="min-h-[26px] min-w-[24px] px-2 py-1 rounded text-[11px] font-semibold bg-[#047857] text-white border-0 cursor-pointer inline-flex items-center gap-1"
                       >
                         <Bell className="w-3 h-3" />
                         <span>Hẹn</span>
@@ -2031,7 +2031,7 @@ export const CompanionHomePanel: React.FC = () => {
                               .companionDismissReminder(rem.reminderId)
                               .then(() => refreshCompanionData(false))
                           }
-                          className="bg-transparent border-0 cursor-pointer opacity-70 hover:opacity-100 text-[#F23645]"
+                          className="min-w-[24px] min-h-[24px] inline-flex items-center justify-center rounded bg-transparent border-0 cursor-pointer opacity-70 hover:opacity-100 text-[var(--tv-down-text)]"
                           title="Xóa lời nhắc"
                         >
                           <Trash2 className="w-3 h-3" />
@@ -2117,7 +2117,7 @@ export const CompanionHomePanel: React.FC = () => {
                             type="button"
                             disabled={syncingEod}
                             onClick={() => void syncUniverseEod()}
-                            className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                            className="min-h-[24px] min-w-[24px] px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
                             style={{
                               backgroundColor:
                                 'color-mix(in srgb, var(--tv-warn-text) 16%, transparent)',
@@ -2135,7 +2135,7 @@ export const CompanionHomePanel: React.FC = () => {
                           type="button"
                           disabled={oauthBusy}
                           onClick={() => void handleUpgradePersonalScopeOauth()}
-                          className="px-2 py-1 rounded text-[11px] font-semibold bg-[#FF9800] text-black border-0 cursor-pointer flex items-center gap-1"
+                          className="min-h-[24px] min-w-[24px] px-2 py-1 rounded text-[11px] font-semibold bg-[#FF9800] text-black border-0 cursor-pointer inline-flex items-center gap-1"
                         >
                           <LogIn className="w-3 h-3" />
                           <span>Cấp quyền personal:read</span>
@@ -2145,7 +2145,7 @@ export const CompanionHomePanel: React.FC = () => {
                         type="button"
                         disabled={syncingRealPortfolio}
                         onClick={() => void syncRealPortfolioNow(false)}
-                        className="px-2 py-1 rounded text-[11px] font-semibold bg-[#047857] text-white border-0 cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                        className="min-h-[24px] min-w-[24px] px-2 py-1 rounded text-[11px] font-semibold bg-[#047857] text-white border-0 cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
                       >
                         <RefreshCw
                           className={`w-3 h-3 ${syncingRealPortfolio ? 'animate-spin' : ''}`}
@@ -2309,7 +2309,7 @@ export const CompanionHomePanel: React.FC = () => {
                                   inspectRealCampaignOnChart(null)
                                   setActiveTicker(h.canonicalTicker, 'pane-0')
                                 }}
-                                className="text-left bg-transparent border-0 p-0 cursor-pointer flex-1 min-w-0 flex items-center gap-1.5 flex-wrap"
+                                className="min-w-[24px] min-h-[24px] text-left bg-transparent border-0 p-0 cursor-pointer flex-1 flex items-center gap-1.5 flex-wrap"
                                 style={{ color: 'var(--tv-text-primary)' }}
                               >
                                 <span className="font-bold text-[12px]">{h.symbol}</span>
@@ -2396,7 +2396,7 @@ export const CompanionHomePanel: React.FC = () => {
                                         : undefined,
                                   })
                                 }}
-                                className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 shrink-0"
+                                className="min-h-[24px] min-w-[24px] px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 shrink-0"
                                 style={{
                                   backgroundColor: 'rgba(41, 98, 255, 0.14)',
                                   borderColor: 'rgba(41, 98, 255, 0.45)',
@@ -2627,7 +2627,7 @@ export const CompanionHomePanel: React.FC = () => {
                                 stopLoss: item.stopLossVnd,
                               })
                             }}
-                            className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
+                            className="min-h-[26px] min-w-[24px] inline-flex items-center px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
                             style={{
                               backgroundColor: 'rgba(41, 98, 255, 0.14)',
                               borderColor: 'rgba(41, 98, 255, 0.45)',
@@ -2700,7 +2700,7 @@ export const CompanionHomePanel: React.FC = () => {
                       />
                       <button
                         type="submit"
-                        className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1 shrink-0"
+                        className="min-h-[26px] min-w-[24px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1 shrink-0"
                       >
                         <Plus className="w-3 h-3" />
                         <span>Thêm</span>
@@ -2744,7 +2744,7 @@ export const CompanionHomePanel: React.FC = () => {
                                 inspectRealCampaignOnChart(null)
                                 setActiveTicker(tk, 'pane-0')
                               }}
-                              className="text-left bg-transparent border-0 p-0 cursor-pointer flex-1 min-w-0 flex items-center justify-between gap-2"
+                              className="min-w-[24px] min-h-[24px] text-left bg-transparent border-0 p-0 cursor-pointer flex-1 flex items-center justify-between gap-2"
                               style={{ color: 'var(--tv-text-primary)' }}
                             >
                               <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
@@ -2793,7 +2793,7 @@ export const CompanionHomePanel: React.FC = () => {
                               type="button"
                               aria-label={`Gỡ ${sym} khỏi Watchlist`}
                               onClick={() => void removeSymbolFromWatchlist(tk)}
-                              className="bg-transparent border-0 p-0.5 cursor-pointer opacity-60 hover:opacity-100 text-[#F23645]"
+                              className="min-w-[24px] min-h-[24px] inline-flex items-center justify-center rounded bg-transparent border-0 p-0.5 cursor-pointer opacity-60 hover:opacity-100 text-[var(--tv-down-text)]"
                               title={`Gỡ ${sym} khỏi Watchlist`}
                             >
                               <X className="w-3.5 h-3.5" />
@@ -2822,7 +2822,7 @@ export const CompanionHomePanel: React.FC = () => {
                           setBottomDockOpen(true)
                           setBottomDockTab('screener')
                         }}
-                        className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 shrink-0"
+                        className="min-h-[24px] min-w-[24px] px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 shrink-0"
                         style={{
                           backgroundColor: 'var(--tv-bg-panel)',
                           borderColor: 'var(--tv-border)',
@@ -2926,7 +2926,7 @@ export const CompanionHomePanel: React.FC = () => {
                                 setActiveTicker(row.ticker, 'pane-0')
                                 setCompanionCard('plan')
                               }}
-                              className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
+                              className="min-h-[26px] min-w-[24px] inline-flex items-center px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
                               style={{
                                 backgroundColor: 'rgba(41, 98, 255, 0.14)',
                                 borderColor: 'rgba(41, 98, 255, 0.45)',
@@ -2988,7 +2988,7 @@ export const CompanionHomePanel: React.FC = () => {
                         type="button"
                         onClick={() => void handleInspectCompanionPastLoss(loss0)}
                         title="Xem vết xe đổ 2021–2026 trên biểu đồ"
-                        className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 border-0 cursor-pointer shrink-0 whitespace-nowrap"
+                        className="inline-flex items-center min-w-[24px] min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF]/15 border-0 cursor-pointer shrink-0 whitespace-nowrap"
                         style={{ color: 'var(--tv-accent-text)' }}
                       >
                         🪞 Vết xe đổ
@@ -2999,7 +2999,7 @@ export const CompanionHomePanel: React.FC = () => {
                       data-testid="companion-dejavu-toggle"
                       aria-expanded={dejaVuExpanded}
                       onClick={() => setDejaVuExpanded((v) => !v)}
-                      className="px-1.5 py-0.5 rounded text-[11px] font-semibold border bg-transparent cursor-pointer shrink-0"
+                      className="inline-flex items-center min-w-[24px] min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold border bg-transparent cursor-pointer shrink-0"
                       style={{
                         borderColor: 'var(--tv-border)',
                         color: 'var(--tv-text-primary)',
@@ -3025,7 +3025,7 @@ export const CompanionHomePanel: React.FC = () => {
                               <strong>
                                 {loss.entryDate} → {loss.exitDate ?? 'Đang giữ'}:
                               </strong>{' '}
-                              <span className="font-semibold" style={{ color: 'var(--tv-down)' }}>
+                              <span className="font-semibold" style={{ color: 'var(--tv-down-text)' }}>
                                 {fmtMillionVnd(loss.realizedNetPnlVnd)} (
                                 {loss.realizedReturnPct.toFixed(1)}%)
                               </span>

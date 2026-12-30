@@ -79,7 +79,7 @@ export const LeftDrawingRail: React.FC = () => {
           color: 'var(--tv-text-primary)',
         }}
       >
-        <ChevronsRight className="w-3.5 h-3.5 text-[#2962FF]" />
+        <ChevronsRight className="w-3.5 h-3.5 text-[var(--tv-accent-text)]" />
         <span>Vẽ</span>
       </button>
     )
@@ -204,7 +204,7 @@ export const LeftDrawingRail: React.FC = () => {
         {magnetMode === 'strong_magnet' && (
           <span
             aria-hidden="true"
-            className="absolute -top-0.5 right-0.5 text-[11px] font-extrabold leading-none text-[#2962FF]"
+            className="absolute -top-0.5 right-0.5 text-[11px] font-extrabold leading-none text-[var(--tv-accent-text)]"
           >
             +
           </span>
@@ -239,7 +239,7 @@ export const LeftDrawingRail: React.FC = () => {
       <button
         type="button"
         aria-label="Xóa toàn bộ hình vẽ trên mã đang xem"
-        className="tv-icon-btn w-[32px] h-[32px] min-w-[32px] min-h-[32px] hover:text-[#F23645] shrink-0"
+        className="tv-icon-btn w-[32px] h-[32px] min-w-[32px] min-h-[32px] hover:text-[var(--tv-down-text)] shrink-0"
         onClick={triggerClearDrawings}
         title="Xóa toàn bộ hình vẽ trên mã đang xem"
       >
@@ -292,10 +292,10 @@ export const LeftDrawingRail: React.FC = () => {
                 <button
                   key={item.key}
                   type="button"
-                  className="w-full flex items-center gap-2.5 px-2 py-1.5 rounded text-left text-[12px] border-0 cursor-pointer hover:bg-[var(--tv-hover)]"
+                  className="w-full min-h-[28px] flex items-center gap-2.5 px-2 py-1.5 rounded text-left text-[12px] border-0 cursor-pointer hover:bg-[var(--tv-hover)]"
                   style={{
                     backgroundColor: selected ? 'var(--tv-accent-soft)' : 'transparent',
-                    color: selected ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+                    color: selected ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
                   }}
                   onClick={() => {
                     setGroupChoice((prev) => ({ ...prev, [openGroup.id]: item.key }))

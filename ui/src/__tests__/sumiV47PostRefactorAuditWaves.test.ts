@@ -14,9 +14,14 @@ vi.mock('klinecharts', () => ({
   },
 }))
 
+import { resolveWorkstationToastPositionClasses } from '../App'
 import * as api from '../api/tauri'
 import { webFallbackApi } from '../api/webFallback'
-import { KLineViewport, shouldSuppressChartViewportKeydown } from '../chart/KLineViewport'
+import {
+  KLineViewport,
+  computeSubPaneHeightBudget,
+  shouldSuppressChartViewportKeydown,
+} from '../chart/KLineViewport'
 import {
   MAX_VRVP_PROFILE_BARS,
   computeVrvpProfile,
@@ -37,15 +42,20 @@ import {
   sumiV4PaStructureIndicator,
 } from '../chart/indicators/sumiV4SignatureIndicators'
 import {
+  DEFAULT_INTRADAY_BAR_LIMIT,
+  FULL_HISTORY_DAILY_BAR_LIMIT,
   SUMI_DRAWING_REDO_EVENT,
   SUMI_DRAWING_UNDO_EVENT,
   buildWeeklyScenarioPlanOverlaySpecs,
+  computeMinOppositeAdjustmentDrawingTimestamp,
   extractRecordDrawnAdjustment,
   formatCompactWeekCode,
+  needsDeepDrawingAdjustmentPairFetch,
   normalizeDrawingAdjustment,
   overlayToRecord,
   recordToOverlayCreate,
   rescaleDrawingPointsForAdjustment,
+  resolveInitialBarLimitForInterval,
 } from '../chart/klineDrawingPersistence'
 import { drawingSyncBus } from '../chart/drawingSyncBus'
 import { highlighter } from '../chart/overlays/proOverlays'
@@ -54,10 +64,12 @@ import { LAB_DOJO_THEME_OPTIONS, LabWorkspacePanel } from '../components/LabWork
 import { LeftDrawingRail } from '../components/LeftDrawingRail'
 import { ReplayControlBar } from '../components/ReplayControlBar'
 import { RightWidgetBar } from '../components/RightWidgetBar'
+import { FormattedAgentMarkdown } from '../components/SumiAgentDrawer'
 import { TopDownContextStrip } from '../components/TopDownContextStrip'
 import { TopHeader, resolveCloudSyncIndicatorMeta } from '../components/TopHeader'
+import { YumekoQmvPanel } from '../components/YumekoQmvPanel'
 import { MarketBreadthRrgTab } from '../components/dock/MarketBreadthRrgTab'
-import { PaperBrokerTab } from '../components/dock/PaperBrokerTab'
+import { PaperBrokerTab, resolvePaperBrokerQuickQtySteps } from '../components/dock/PaperBrokerTab'
 import {
   DEFAULT_V45_QMV_SCREENER_FILTER,
   SCREENER_COMPACT_VIEWPORT_HEIGHT_CUTOFF_PX,
@@ -85,6 +97,10 @@ import {
 } from '../components/modals/TradePlannerModal'
 import { BUILTIN_SUMI_V4_INDICATOR_TEMPLATES } from '../store/indicatorTemplatesCatalog'
 import {
+  defaultSplitBottomDockHeight,
+  resolveEffectiveSplitBottomDockHeight,
+} from '../store/layoutGeometryPersistence'
+import {
   CLOUD_AUTO_PUSH_DEBOUNCE_MS,
   CLOUD_REMOTE_CHECK_COOLDOWN_MS,
   buildWorkspaceSettingsPayload,
@@ -95,6 +111,7 @@ import {
 } from '../store/workspaceStore'
 import type {
   ChartContextMenuState,
+  CorporateEventDto,
   DoraemiRemoteSyncCheckDto,
   MarketSlotGearboxSnapshotDto,
   ReplaySnapshotResponse,
@@ -122,6 +139,11 @@ import {
   setFundamentalsCache,
   setQmvRealSeriesCache,
 } from '../utils/indicatorSeriesCache'
+import { applyPriceAdjustment } from '../utils/priceAdjustment'
+import {
+  formatVietnameseEnumBadge,
+  sanitizeAgentMarkdownForDisplay,
+} from '../utils/vietnameseDisplaySanitizer'
 import { formatWeeklyFocusRoleTagVi } from '../utils/vnMarket'
 
 function renderSsrWithStorePatch(
@@ -615,9 +637,26 @@ describe('Sumi v4.7 Post-Refactor Audit — Wave A (Financial Math, Causal PIT, 
         },
       },
     )
-    expect(replayViewportHtml).toContain('⏪ Replay PIT: 2023-06-07')
+    expect(replayViewportHtml).toContain('data-quick-strip-mode="floating-pill"')
     expect(replayViewportHtml).not.toContain('130,000')
     expect(replayViewportHtml).not.toContain('Kế hoạch mua năm 2026')
+
+    const replayExpandedViewportHtml = renderSsrWithStorePatch(
+      React.createElement(KLineViewport, {
+        pane: { ...basePane, ticker: 'HOSE:FPT', interval: '1D' },
+        isActive: true,
+        isMultiPane: false,
+        gridLayout: '1',
+        onActivate: () => {},
+      }),
+      {
+        uiMode: 'pro',
+        replay: replay2023,
+        compareTickersBySlot: { [basePane.slotId]: ['HOSE:VNINDEX'] },
+      },
+    )
+    expect(replayExpandedViewportHtml).toContain('data-quick-strip-mode="expanded"')
+    expect(replayExpandedViewportHtml).toContain('⏪ Replay PIT: 2023-06-07')
 
     const replayRightBarHtml = renderSsrWithStorePatch(React.createElement(RightWidgetBar), {
       uiMode: 'pro',
@@ -2075,20 +2114,23 @@ describe('Sumi v4.7 Post-Refactor Audit — Wave E ([P1-VISION-05..07] & [P1-WCA
       return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
     }
 
-    // 1. Verify WCAG 2.1 contrast ratios for `[ADJ]` (`--tv-accent-text`) and `Yumeko RO` (`--tv-up-badge-text`)
+    // 1. Verify WCAG 2.1 contrast ratios for `[ADJ]` (`--tv-accent-text` `#1E3A8A` Light) and `Yumeko RO` / `DM01 ✓` (`--tv-up-text` & `--tv-up-badge-text` `#064E3B` Light)
     const adjDarkBg = blendRgbaOnRgb(parseHexRgb('#2962FF'), 0.12, parseHexRgb('#1E222D'))
-    const adjLightBg = blendRgbaOnRgb(parseHexRgb('#2962FF'), 0.12, parseHexRgb('#F8F9FD'))
+    const adjLightBg = blendRgbaOnRgb(parseHexRgb('#2962FF'), 0.18, parseHexRgb('#F8F9FD'))
     expect(contrastRatio(parseHexRgb('#60A5FA'), adjDarkBg)).toBeGreaterThanOrEqual(5.3)
-    expect(contrastRatio(parseHexRgb('#1D4ED8'), adjLightBg)).toBeGreaterThanOrEqual(5.3)
+    expect(contrastRatio(parseHexRgb('#1E3A8A'), adjLightBg)).toBeGreaterThanOrEqual(6.1)
 
-    const yumekoLightBg = blendRgbaOnRgb([8, 153, 129], 0.16, parseHexRgb('#F8F9FD'))
+    const yumekoLightBg = blendRgbaOnRgb([8, 153, 129], 0.2, parseHexRgb('#F8F9FD'))
     const yumekoDarkBg = blendRgbaOnRgb([8, 153, 129], 0.16, parseHexRgb('#1E222D'))
-    expect(contrastRatio(parseHexRgb('#065F46'), yumekoLightBg)).toBeGreaterThanOrEqual(5.8)
+    expect(contrastRatio(parseHexRgb('#064E3B'), yumekoLightBg)).toBeGreaterThanOrEqual(6.2)
     expect(contrastRatio(parseHexRgb('#34D399'), yumekoDarkBg)).toBeGreaterThanOrEqual(6.5)
 
-    // 2. Verify `index.css` declares `--tv-up-badge-text` (`#065F46` light / `#34D399` dark)
+    // 2. Verify `index.css` declares strengthened Light contrast tokens (`#064E3B`, `#1E3A8A`, `#991B1B`)
     const cssSrc = fs.readFileSync(path.resolve(__dirname, '../index.css'), 'utf8')
-    expect(cssSrc).toContain('--tv-up-badge-text-light: #065F46;')
+    expect(cssSrc).toContain('--tv-up-text-light: #064E3B;')
+    expect(cssSrc).toContain('--tv-up-badge-text-light: #064E3B;')
+    expect(cssSrc).toContain('--tv-accent-text-light: #1E3A8A;')
+    expect(cssSrc).toContain('--tv-down-text-light: #991B1B;')
     expect(cssSrc).toContain('--tv-up-badge-text-dark: #34D399;')
 
     // 3. SSR verify `KLineViewport` `[ADJ]` button uses `var(--tv-accent-text)` (0 `color:var(--tv-accent)`)
@@ -2233,18 +2275,18 @@ describe('Sumi v4.7 Post-Refactor Audit — Wave E ([P1-VISION-05..07] & [P1-WCA
         },
       } as never)
       expect(roundRects.length).toBe(1)
-      expect(roundRects[0]!.y).toBe(30)
+      expect(roundRects[0]!.y).toBe(32)
       expect(texts.length).toBe(1)
-      expect(texts[0]!.y).toBe(38.5)
+      expect(texts[0]!.y).toBe(40.5)
     }
   })
 
-  it('[P1-VISION-05 & P1-VISION-07] renders ReplayControlBar as a dedicated 32px non-overlapping strip without 1280px ticker/date truncation, relocates Toast to bottom-left, and widens opaque Screener sticky forensic column without [U3 clipping', async () => {
+  it('[P1-VISION-05 & P1-VISION-07] renders ReplayControlBar as a dedicated 32px non-overlapping strip without 1280px ticker/date truncation, relocates Toast to bottom-left above dock, and widens opaque Screener sticky forensic column without [U3 clipping', async () => {
     const fs = await import('node:fs')
     const path = await import('node:path')
 
-    // 1. `ReplayControlBar` renders a dedicated `h-[32px]` toolbar strip (`0px` absolute canvas overlay or `h-0` overlap)
-    //    and shows full `FPT · 1D · 412/1200 · 14/06/2019` with `BAR REPLAY` hidden `< 1400px` and date picker hidden `< 1520px`!
+    // 1. `ReplayControlBar` renders a dedicated `h-[32px]` `@container` toolbar strip (`0px` absolute canvas overlay or `h-0` overlap)
+    //    and shows full `FPT · 1D · 412/1200 · 14/06/2019` with `BAR REPLAY` & date picker gated by `@container` / `min-[1760px]`!
     const cutMs = Date.parse('2019-06-14T02:00:00Z')
     const replayHtml = renderSsrWithStorePatch(
       React.createElement(ReplayControlBar, { dockPosition: 'bottom-strip' }),
@@ -2265,6 +2307,7 @@ describe('Sumi v4.7 Post-Refactor Audit — Wave E ([P1-VISION-05..07] & [P1-WCA
       },
     )
     expect(replayHtml).toContain('h-[32px]')
+    expect(replayHtml).toContain('@container')
     expect(replayHtml).toContain('background-color:var(--tv-bg-toolbar)')
     expect(replayHtml).not.toContain('absolute bottom-8')
     expect(replayHtml).not.toContain('h-0 w-full overflow-visible')
@@ -2272,22 +2315,601 @@ describe('Sumi v4.7 Post-Refactor Audit — Wave E ([P1-VISION-05..07] & [P1-WCA
     expect(replayHtml).toContain('>1D</span>')
     expect(replayHtml).toContain('412/1200')
     expect(replayHtml).toContain('14/06/2019')
-    expect(replayHtml).toContain('hidden min-[1400px]:inline">BAR REPLAY')
-    expect(replayHtml).toContain('hidden min-[1520px]:inline-flex')
+    expect(replayHtml).toContain('hidden @[1180px]:inline min-[1760px]:inline">BAR REPLAY')
+    expect(replayHtml).toContain('hidden @[1120px]:inline-flex min-[1760px]:inline-flex')
 
-    // 2. `App.tsx` places `workstation-toast-stack` at `fixed bottom-4 left-[54px] z-50` and `ReplayControlBar` as `bottom-strip`
+    // 2. `App.tsx` anchors `workstation-toast-stack` with workspace-aware top/left offsets (`[P2-03]`) for `0.0 px²` overlap across Lab/Dojo (`148px`/`116px`), Companion (`112px` `left-[66%]`), and Pro (`112px` `left-[38%]`)
+    expect(
+      resolveWorkstationToastPositionClasses({
+        uiMode: 'lab',
+        replayBarVisible: true,
+      }),
+    ).toBe('top-[148px] left-[52%]')
+    expect(
+      resolveWorkstationToastPositionClasses({
+        uiMode: 'lab',
+        replayBarVisible: false,
+      }),
+    ).toBe('top-[116px] left-[52%]')
+    expect(
+      resolveWorkstationToastPositionClasses({
+        uiMode: 'companion',
+        replayBarVisible: false,
+        companionZen: false,
+      }),
+    ).toBe('top-[112px] left-[66%]')
+    expect(
+      resolveWorkstationToastPositionClasses({
+        uiMode: 'pro',
+        replayBarVisible: false,
+      }),
+    ).toBe('top-[112px] left-[38%]')
+
     const appSrc = fs.readFileSync(path.resolve(__dirname, '../App.tsx'), 'utf8')
-    expect(appSrc).toContain('fixed bottom-4 left-[54px] z-50')
+    expect(appSrc).toContain('resolveWorkstationToastPositionClasses')
+    expect(appSrc).not.toContain('fixed bottom-[76px] left-[54px]')
     expect(appSrc).not.toContain('fixed top-11 left-1/2')
     expect(appSrc).toContain('<ReplayControlBar dockPosition="bottom-strip" />')
     expect(appSrc).not.toContain('dockPosition="bottom-overlay"')
 
-    // 3. `StockScreenerTab` sticky right column uses `min-w-[256px] w-[256px]` (no `max-w-[224px]`) and keeps `[U3]` intact
+    // 3. `StockScreenerTab` sticky right column uses `min-w-[256px] w-[256px]`, `>= 24×24px` ticker button, and `0` opacity dimming on colored numeric cells
     const screenerSrc = fs.readFileSync(
       path.resolve(__dirname, '../components/dock/StockScreenerTab.tsx'),
       'utf8',
     )
     expect(screenerSrc).toContain('min-w-[256px] w-[256px] whitespace-nowrap')
     expect(screenerSrc).not.toContain('max-w-[224px]')
+    expect(screenerSrc).not.toContain('opacity: row.qmvRealFresh5d === false ? 0.6 : 1')
+    expect(screenerSrc).toContain('inline-flex items-center min-w-[24px] min-h-[24px] bg-transparent border-0 p-0 font-bold')
+
+    // 4. `TopHeader.tsx` raises all optional verbose text labels to `min-[2200px]:inline` (`0` `2xl:inline` overflow at `1440px–1920px`)
+    const topHeaderSrc = fs.readFileSync(
+      path.resolve(__dirname, '../components/TopHeader.tsx'),
+      'utf8',
+    )
+    expect(topHeaderSrc).not.toContain('2xl:inline')
+    expect(topHeaderSrc).toContain('min-[2200px]:inline')
+  })
+})
+
+describe('Sumi v4.6.0 Wave F — 0.0000% Split-Invariant FIN_PE/FIN_PB + priceEvalDate, Vietnamese Display Sanitizer, Pre-2022 Deep Drawing Rescaling & Dojo 100-Lot Parity', () => {
+  beforeEach(() => {
+    clearIndicatorCalcMemoCaches()
+    clearFundamentalsCache()
+    setActiveCausalAsOf(null)
+    vi.restoreAllMocks()
+  })
+
+  it('[Wave F / P0-01a] maintains 0.000000% FIN_PE & FIN_PB invariance across mid-quarter splits (2021-01-26, 2021-09-08, 2022-06-15) AND anchors latest quarter idx == 0 to priceEvalDate (8.18x on 2026-12-30, NOT 6.92x)', () => {
+    const ymdToTs = (ymd: string) => Date.parse(`${ymd}T02:00:00Z`)
+
+    // Construct a realistic multi-split 1D series with TWO mid-quarter splits:
+    // - Split 1 on `2021-09-08`: 2:1 split (`step_factor = 2.0`, raw drops by 1/2)
+    // - Split 2 on `2022-06-15` (mid-Q1->Q2 window!): 1.25:1 bonus/split (`step_factor = 1.25`, raw drops by 1/1.25 = 0.8)
+    // - Latest quarter Q3/2026: `contentDate = "2026-10-29"` (`close = 52,700`) while `priceEvalDate = "2026-12-30"` (`close = 44,600`, `pe = 8.18`, `pb = 1.92`)!
+    const tradingDates = [
+      '2021-01-26',
+      '2021-07-28', // Q2/2021 report contentDate
+      '2021-09-07', // Day before 2:1 split
+      '2021-09-08', // Mid-quarter ex-split day (2:1)
+      '2021-10-15', // Still inside Q2/2021 report window after split!
+      '2022-04-25', // Q1/2022 report contentDate
+      '2022-06-14', // Day before 1.25:1 split
+      '2022-06-15', // Mid-quarter ex-split day (1.25:1 — HOSE:FPT QA repro date!)
+      '2022-07-10', // Still inside Q1/2022 report window after split!
+      '2026-10-29', // Q3/2026 report contentDate (price = 52,700)
+      '2026-11-20', // Intermediate bar (price = 48,650)
+      '2026-12-30', // Latest close = priceEvalDate (price = 44,600 -> PE must equal 8.18x!)
+    ]
+
+    const rawCloses = [
+      80_000, // 2021-01-26 (pre both splits: adj = 80_000 / 2.5 = 32_000)
+      100_000, // 2021-07-28 (pre both splits: adj = 100_000 / 2.5 = 40_000)
+      110_000, // 2021-09-07 (pre both splits: adj = 110_000 / 2.5 = 44_000)
+      55_000, // 2021-09-08 (ex 2:1 split, pre 1.25x split: adj = 55_000 / 1.25 = 44_000 — 0% real move!)
+      60_000, // 2021-10-15 (adj = 60_000 / 1.25 = 48_000)
+      115_000, // 2022-04-25 (pre 1.25x split: adj = 92_000)
+      116_600, // 2022-06-14 (pre 1.25x split: adj = 93_280)
+      93_280, // 2022-06-15 (ex 1.25x split: raw = adj = 93_280 — 0% real move!)
+      96_600, // 2022-07-10 (post both splits: raw = adj = 96_600)
+      52_700, // 2026-10-29 (contentDate of Q3/2026)
+      48_650, // 2026-11-20
+      44_600, // 2026-12-30 (priceEvalDate of Q3/2026 -> PE = 8.18x)
+    ]
+
+    const makeBar = (ts: number, close: number) => ({
+      timestamp: ts,
+      open: close,
+      high: close,
+      low: close,
+      close,
+      volume: 1_500_000,
+    })
+
+    const raw1DBars = tradingDates.map((d, i) => makeBar(ymdToTs(d), rawCloses[i]!))
+    const corpEvents: CorporateEventDto[] = [
+      {
+        date: '2021-09-08',
+        timestampMs: ymdToTs('2021-09-08'),
+        kind: 'S',
+        label: 'Chia tách 2:1',
+        detail: 'Tỷ lệ 2:1',
+        factor: 2.0,
+      },
+      {
+        date: '2022-06-15',
+        timestampMs: ymdToTs('2022-06-15'),
+        kind: 'S',
+        label: 'Cổ tức CP 25%',
+        detail: 'Tỷ lệ 4:1',
+        factor: 1.25,
+      },
+      // Include an Earnings ('E') marker whose `factor` is `eps_ttm` (`5452.32`) to prove `applyPriceAdjustment` ignores non-split markers!
+      {
+        date: '2026-10-29',
+        timestampMs: ymdToTs('2026-10-29'),
+        kind: 'E',
+        label: 'Q3/2026',
+        detail: 'EPS TTM 5,452',
+        factor: 5452.32,
+      },
+    ]
+
+    const adj1DBars = applyPriceAdjustment(raw1DBars, 'splits', corpEvents)
+    expect(adj1DBars[0]!.close).toBeCloseTo(32_000, 6)
+    expect(adj1DBars[2]!.close).toBeCloseTo(44_000, 6)
+    expect(adj1DBars[3]!.close).toBeCloseTo(44_000, 6)
+    expect(adj1DBars[6]!.close).toBeCloseTo(93_280, 6)
+    expect(adj1DBars[7]!.close).toBeCloseTo(93_280, 6)
+    expect(adj1DBars[11]!.close).toBeCloseTo(44_600, 6)
+
+    const quarters: ValuationQuarterDto[] = [
+      {
+        period: 'Q3/2026',
+        contentDate: '2026-10-29',
+        priceEvalDate: '2026-12-30',
+        sourceFamily: 'sumi_pit_bctc',
+        pe: 8.18,
+        pb: 1.92,
+        ps: null,
+        evEbitda: null,
+        roe: 24.5,
+        roa: 11.2,
+        eps: 5452,
+        bvps: 23229,
+        debtToEquity: null,
+      },
+      {
+        period: 'Q1/2022',
+        contentDate: '2022-04-25',
+        priceEvalDate: '2022-04-25',
+        sourceFamily: 'sumi_pit_bctc',
+        pe: 21.0,
+        pb: 4.5,
+        ps: null,
+        evEbitda: null,
+        roe: 25.0,
+        roa: 11.5,
+        eps: 4380,
+        bvps: 20444,
+        debtToEquity: null,
+      },
+      {
+        period: 'Q2/2021',
+        contentDate: '2021-07-28',
+        priceEvalDate: '2021-07-28',
+        sourceFamily: 'sumi_pit_bctc',
+        pe: 16.0,
+        pb: 3.4,
+        ps: null,
+        evEbitda: null,
+        roe: 23.0,
+        roa: 10.8,
+        eps: 2500,
+        bvps: 11765,
+        debtToEquity: null,
+      },
+    ]
+
+    setFundamentalsCache('HOSE:FPT', {
+      ticker: 'HOSE:FPT',
+      symbol: 'FPT',
+      exchange: 'HOSE',
+      source: 'sumi_pit_bctc',
+      sector: 'Công nghệ',
+      industry: 'Phần mềm',
+      marketCapBasic: null,
+      pe: 8.18,
+      pb: 1.92,
+      ps: null,
+      evEbitda: null,
+      roe: 24.5,
+      roa: 11.2,
+      eps: 5452,
+      bvps: 23229,
+      debtToEquity: null,
+      totalRevenue: null,
+      totalSharesOutstanding: null,
+      earningsReleaseDate: null,
+      businessDescription: null,
+      quarterlyValuations: quarters,
+    })
+
+    // 1. Evaluate `FIN_PE` & `FIN_PB` on `[ADJ]` bars vs `[RAW]` bars + `adj1DBars` vs `[RAW]` bars + `corpEvents` fallback
+    type FinCalcPoint = { val?: number; hasData: number }
+    const peAdj = finPeIndicator.calc(adj1DBars as never, {
+      extendData: { ticker: 'HOSE:FPT', adjustmentMode: 'splits', adj1DBars: adj1DBars as never, interval: '1D' },
+    } as never) as FinCalcPoint[]
+    const peRawWithAdj1D = finPeIndicator.calc(raw1DBars as never, {
+      extendData: {
+        ticker: 'HOSE:FPT',
+        adjustmentMode: 'none',
+        adj1DBars: adj1DBars as never,
+        raw1DBars: raw1DBars as never,
+        corpEvents,
+        interval: '1D',
+      },
+    } as never) as FinCalcPoint[]
+    const peRawWithCorpEventsOnly = finPeIndicator.calc(raw1DBars as never, {
+      extendData: {
+        ticker: 'HOSE:FPT',
+        adjustmentMode: 'none',
+        corpEvents,
+        interval: '1D',
+      },
+    } as never) as FinCalcPoint[]
+
+    const pbAdj = finPbIndicator.calc(adj1DBars as never, {
+      extendData: { ticker: 'HOSE:FPT', adjustmentMode: 'splits', adj1DBars: adj1DBars as never, interval: '1D' },
+    } as never) as FinCalcPoint[]
+    const pbRawWithAdj1D = finPbIndicator.calc(raw1DBars as never, {
+      extendData: {
+        ticker: 'HOSE:FPT',
+        adjustmentMode: 'none',
+        adj1DBars: adj1DBars as never,
+        raw1DBars: raw1DBars as never,
+        corpEvents,
+        interval: '1D',
+      },
+    } as never) as FinCalcPoint[]
+
+    // 0.000000% drift across 100% of bars (including 2021-01-26, 2021-09-08 split, 2022-06-15 split, and 2026-12-30!)
+    for (let i = 0; i < tradingDates.length; i++) {
+      expect(peRawWithAdj1D[i]!.hasData).toBe(peAdj[i]!.hasData)
+      expect(pbRawWithAdj1D[i]!.hasData).toBe(pbAdj[i]!.hasData)
+      if (peAdj[i]!.hasData) {
+        expect(Math.abs((peRawWithAdj1D[i]!.val ?? 0) - (peAdj[i]!.val ?? 0))).toBeLessThan(1e-10)
+        expect(Math.abs((peRawWithCorpEventsOnly[i]!.val ?? 0) - (peAdj[i]!.val ?? 0))).toBeLessThan(1e-10)
+        expect(Math.abs((pbRawWithAdj1D[i]!.val ?? 0) - (pbAdj[i]!.val ?? 0))).toBeLessThan(1e-10)
+      }
+    }
+
+    // Mid-quarter split continuity: 2021-09-07 -> 2021-09-08 and 2022-06-14 -> 2022-06-15 had 0% real price change, so P/E & P/B must NOT drop!
+    expect(peRawWithAdj1D[3]!.val).toBeCloseTo(peRawWithAdj1D[2]!.val!, 6)
+    expect(peRawWithAdj1D[7]!.val).toBeCloseTo(peRawWithAdj1D[6]!.val!, 6)
+    expect(peRawWithAdj1D[7]!.val).toBeCloseTo(21.0 * (93_280 / 92_000), 6) // 21.292x, NOT 17.03x!
+
+    // Latest quarter `idx == 0`: anchored at `priceEvalDate = "2026-12-30"` (`44,600`), while visible from `contentDate = "2026-10-29"` (`52,700`)!
+    expect(peAdj[9]!.val).toBeCloseTo(8.18 * (52_700 / 44_600), 6) // 2026-10-29 reflects higher 52,700 price
+    expect(peAdj[11]!.val).toBeCloseTo(8.18, 6) // 2026-12-30 equals 8.18x (matches RightWidgetBar 8.2x, NOT 6.92x!)
+    expect(pbAdj[11]!.val).toBeCloseTo(1.92, 6)
+
+    // Intraday (`1h`) RAW bar on `2022-06-14` (`116,600` raw vs `93,280` adj) also scales onto the split-adjusted plane!
+    const intraday1hRaw = [makeBar(Date.parse('2022-06-14T04:00:00Z'), 116_600)]
+    const pe1hRaw = buildQuarterlyStepSeries(intraday1hRaw as never, quarters, 'pe', {
+      adjustmentMode: 'none',
+      adj1DBars: adj1DBars as never,
+      raw1DBars: raw1DBars as never,
+      interval: '1h',
+    })
+    expect(pe1hRaw[0]).toBeCloseTo(21.0 * (93_280 / 92_000), 6)
+  })
+
+  it('[Wave F / P0-05 & P2-01] scrubs legacy programmer tokens in FormattedAgentMarkdown and localizes shakeout_stage_d & hold_core_favorable badges across RightWidgetBar panels', () => {
+    const legacySqliteReply = [
+      '### Tóm tắt phiên cho HOSE:FPT & VN30F1M',
+      '- actionStance: STAND_ASIDE_OR_REDUCE do `vnindex_below_sma50` và `vnindex_bear_defense`.',
+      '- Kiểm tra vốn: cashBufferOk: false, lockedT2Qty = 0, nineBallMaxHoldings = 2.',
+      '- Tầng bảo vệ: `ACTION_BREACH_SL`, candleLagsVnindex = true, chiến thuật `DEFENSE_S8`.',
+      '- Trạng thái VPA: `shakeout_stage_d` | Luận điểm Yumeko: `hold_core_favorable`.',
+      '| Mã | Chỉ báo | Định giá |',
+      '| :--- | :---: | ---: |',
+      '| HOSE:FPT | SMA50 / EMA20 / RSI / MACD / VP60 / VRVP | P/E 8.2x · P/B 1.9x · ROE 24% · NAV · CAGR · WFO · WFE |',
+    ].join('\n')
+
+    const cleaned = sanitizeAgentMarkdownForDisplay(legacySqliteReply)
+    for (const bannedToken of [
+      'actionStance',
+      'STAND_ASIDE_OR_REDUCE',
+      'vnindex_below_sma50',
+      'vnindex_bear_defense',
+      'cashBufferOk',
+      'lockedT2Qty',
+      'ACTION_BREACH_SL',
+      'candleLagsVnindex',
+      'nineBallMaxHoldings',
+      'DEFENSE_S8',
+      'shakeout_stage_d',
+      'hold_core_favorable',
+    ]) {
+      expect(cleaned).not.toContain(bannedToken)
+    }
+
+    // Preserves tickers, technical/quant acronyms, and GFM table pipes
+    for (const kept of [
+      'HOSE:FPT',
+      'VN30F1M',
+      'SMA50',
+      'EMA20',
+      'RSI',
+      'MACD',
+      'VP60',
+      'VRVP',
+      'P/E 8.2x',
+      'P/B 1.9x',
+      'ROE 24%',
+      'NAV',
+      'CAGR',
+      'WFO',
+      'WFE',
+    ]) {
+      expect(cleaned).toContain(kept)
+    }
+
+    const mdHtml = renderToStaticMarkup(
+      React.createElement(FormattedAgentMarkdown, { text: legacySqliteReply }),
+    )
+    expect(mdHtml).not.toContain('STAND_ASIDE_OR_REDUCE')
+    expect(mdHtml).not.toContain('vnindex_below_sma50')
+    expect(mdHtml).not.toContain('cashBufferOk')
+    expect(mdHtml).toContain('<table')
+    expect(mdHtml).toContain('Rũ bỏ Pha D')
+    expect(mdHtml).toContain('Nắm giữ cốt lõi')
+
+    // Direct enum badge & chip/thesis prose sanitizer checks (`P0-05 + P2-01`)
+    expect(formatVietnameseEnumBadge('shakeout_stage_d')).toBe('Rũ bỏ Pha D')
+    expect(formatVietnameseEnumBadge('hold_core_favorable')).toBe('Nắm giữ cốt lõi')
+    expect(formatVietnameseEnumBadge('trim_or_exit')).toBe('Canh hạ / Thoát')
+    expect(formatVietnameseEnumBadge('DEFENSE_S8')).toBe('Phòng thủ S8')
+    expect(formatVietnameseEnumBadge('advisory_watch')).toBe('Theo dõi quan sát')
+    expect(formatVietnameseEnumBadge('unrealized_pnl_percentage')).toBe('% Lãi/lỗ tạm tính')
+    expect(formatVietnameseEnumBadge('spring_stage_c')).not.toContain('_')
+    expect(
+      sanitizeAgentMarkdownForDisplay('🧪 Kiểm Định Backtest DEFENSE_S8 Tại Dock Dưới'),
+    ).toBe('🧪 Kiểm Định Backtest Phòng thủ S8 Tại Phòng Lab')
+    const proseSanitized = sanitizeAgentMarkdownForDisplay(
+      'Khuyến nghị: advisory_watch do unrealized_pnl_percentage âm nhẹ, sector_rotation_signal tốt (as_of: 2026-12-30, kho sumi_market.db).',
+    )
+    expect(proseSanitized).toContain('Theo dõi quan sát')
+    expect(proseSanitized).toContain('% Lãi/lỗ tạm tính')
+    expect(proseSanitized).toContain('Mốc PIT: 2026-12-30')
+    expect(proseSanitized).toContain('sumi_market.db')
+    expect(proseSanitized).not.toContain('advisory_watch')
+    expect(proseSanitized).not.toContain('unrealized_pnl_percentage')
+    expect(proseSanitized).not.toContain('sector_rotation_signal')
+    expect(proseSanitized).not.toContain('as_of:')
+
+    // SSR check on YumekoQmvPanel with `hold_core_favorable` thesis, `advisory_watch` / `unrealized_pnl_percentage` prose & `Mốc PIT:`
+    const yumekoHtml = renderSsrWithStorePatch(React.createElement(YumekoQmvPanel), {
+      uiMode: 'pro',
+      replay: null,
+      yumekoContext: {
+        bridgeAvailable: true,
+        symbol: 'FPT',
+        requestedAsOf: null,
+        effectiveAsOf: '2026-12-30',
+        flowProvenance: 'qmv_real',
+        vm01Market: {
+          effectiveAsOf: '2026-12-30',
+          marketSentiment: 58,
+          marketBbm05: 12,
+          marketBbm20: 15,
+          marketBbmz05: 0.8,
+          marketBbmz20: 0.6,
+          marketForeignNetValue: 120,
+          topSectors: [],
+          macroHighlights: [],
+        },
+        hp01Blackbox: null,
+        dn01Valuations: [],
+        dm01RealHolding: null,
+        dm01YumekoWatchlist: {
+          symbol: 'FPT',
+          strategyTag: 'shakeout_stage_d',
+          note: 'Theo dõi rũ bỏ advisory_watch',
+          targetBuyVnd: 44_000,
+          invalidationLevelVnd: 41_500,
+          updatedAt: '2026-12-30',
+        },
+        episodicTheses: [
+          {
+            decisionId: 'dec_1',
+            asOf: '2026-12-30',
+            functionName: 'kt01_review',
+            gateStep: 'Step 6',
+            stance: 'hold_core_favorable',
+            confidence: 'HIGH',
+            thesisSummary: 'Dòng tiền giữ nền advisory_watch dù unrealized_pnl_percentage nhẹ.',
+          },
+        ],
+        dnsePitAvailable: true,
+        gaps: [],
+      },
+    })
+    expect(yumekoHtml).toContain('Nắm giữ cốt lõi')
+    expect(yumekoHtml).toContain('Rũ bỏ Pha D')
+    expect(yumekoHtml).toContain('Mốc PIT:')
+    expect(yumekoHtml).toContain('Theo dõi quan sát')
+    expect(yumekoHtml).toContain('% Lãi/lỗ tạm tính')
+    expect(yumekoHtml).not.toContain('as_of:')
+    expect(yumekoHtml).not.toContain('hold_core_favorable')
+    expect(yumekoHtml).not.toContain('shakeout_stage_d')
+    expect(yumekoHtml).not.toContain('advisory_watch')
+    expect(yumekoHtml).not.toContain('unrealized_pnl_percentage')
+  })
+
+  it('[Wave F / P1-14, P1-15, P1-01 & NEW-P2-DOJO-02] loads 6,500 full-history 1D bars, triggers deep split-pair fetch for pre-2022 drawings, clamps 760px Split-Dock height, and enforces [100, 500] 100-lot Dojo quick chips', () => {
+    // 1. Full-history `6,500`-bar `1D` initial load (`hasOlder = false` for 26y VN equities)
+    expect(FULL_HISTORY_DAILY_BAR_LIMIT).toBe(6500)
+    expect(DEFAULT_INTRADAY_BAR_LIMIT).toBe(1000)
+    expect(resolveInitialBarLimitForInterval('1D')).toBe(6500)
+    expect(resolveInitialBarLimitForInterval('1W')).toBe(6500)
+    expect(resolveInitialBarLimitForInterval('1M')).toBe(6500)
+    expect(resolveInitialBarLimitForInterval('1h')).toBe(1000)
+    expect(resolveInitialBarLimitForInterval('15m')).toBe(1000)
+
+    // 2. Deep pre-2022 (`2021-01-26` & `2022-06-15`) `[ADJ] <-> [RAW]` drawing rescaling detection & accuracy
+    const ts2021 = Date.parse('2021-01-26T02:00:00Z')
+    const ts2022Split = Date.parse('2022-06-15T02:00:00Z')
+    const ts2022Dec = Date.parse('2022-12-14T02:00:00Z')
+    const ts2026 = Date.parse('2026-12-30T02:00:00Z')
+
+    const pre2022Drawing: SavedDrawingRecord = {
+      id: 'drw_pre2022_fpt',
+      ticker: 'HOSE:FPT',
+      name: 'segment',
+      paneId: 'candle_pane',
+      groupId: 'user_drawings',
+      points: [
+        { timestamp: ts2021, value: 32_000 },
+        { timestamp: ts2022Split, value: 93_280 },
+      ],
+      styles: { drawnAdjustment: 'splits' },
+      extendData: null,
+      lock: false,
+      visible: true,
+      mode: 'weak_magnet',
+      updatedAtMs: ts2026,
+    }
+
+    expect(computeMinOppositeAdjustmentDrawingTimestamp([pre2022Drawing], 'none')).toBe(ts2021)
+    expect(computeMinOppositeAdjustmentDrawingTimestamp([pre2022Drawing], 'splits')).toBe(
+      Number.POSITIVE_INFINITY,
+    )
+
+    // Shallow 1,000-bar cache starting at `2022-12-14` MUST trigger deep 7,500-bar pair fetch!
+    const shallowAdj = [{ timestamp: ts2022Dec, close: 58_000 }]
+    const shallowRaw = [{ timestamp: ts2022Dec, close: 77_000 }]
+    expect(
+      needsDeepDrawingAdjustmentPairFetch({
+        records: [pre2022Drawing],
+        targetAdjustment: 'none',
+        adjBars: shallowAdj,
+        rawBars: shallowRaw,
+      }).needsFetch,
+    ).toBe(true)
+
+    // Once full 2010–2026 pair is hydrated, `needsDeepDrawingAdjustmentPairFetch` is satisfied and points rescale accurately
+    const deepAdj = [
+      { timestamp: ts2021, close: 32_000 },
+      { timestamp: ts2022Split, close: 74_624 },
+      { timestamp: ts2026, close: 44_600 },
+    ]
+    const deepRaw = [
+      { timestamp: ts2021, close: 80_000 },
+      { timestamp: ts2022Split, close: 93_280 },
+      { timestamp: ts2026, close: 44_600 },
+    ]
+    expect(
+      needsDeepDrawingAdjustmentPairFetch({
+        records: [pre2022Drawing],
+        targetAdjustment: 'none',
+        adjBars: deepAdj,
+        rawBars: deepRaw,
+      }).needsFetch,
+    ).toBe(false)
+
+    const rescaledToRaw = recordToOverlayCreate(pre2022Drawing, {
+      targetAdjustment: 'none',
+      adjBars: deepAdj,
+      rawBars: deepRaw,
+    })
+    expect(rescaledToRaw.points?.[0]?.value).toBeCloseTo(80_000, 6)
+    expect(rescaledToRaw.points?.[1]?.value).toBeCloseTo(93_280 * (93_280 / 74_624), 6)
+
+    // 3. Responsive Split-Dock height (`<= 800px` screen height -> default & persisted non-resized clamped `208px`) + `>= 256px` (`> 20.1%` occupancy) `candle_pane` with 4 active sub-panes at `1280×760`
+    expect(defaultSplitBottomDockHeight(760)).toBe(208)
+    expect(defaultSplitBottomDockHeight(800)).toBe(208)
+    expect(defaultSplitBottomDockHeight(900)).toBe(276)
+    expect(
+      resolveEffectiveSplitBottomDockHeight({
+        persistedOrCurrentHeight: 334,
+        viewportH: 760,
+        userResizedInCurrentSession: false,
+      }),
+    ).toBe(208)
+    expect(
+      resolveEffectiveSplitBottomDockHeight({
+        persistedOrCurrentHeight: 300,
+        viewportH: 760,
+        userResizedInCurrentSession: true,
+      }),
+    ).toBe(300)
+
+    const splitReplay1280Budget = computeSubPaneHeightBudget({
+      containerHeight: 456,
+      isMultiPane: false,
+      subSpecs: [
+        { id: 'vol', visible: true, collapsed: false, paneHeightPx: 84 },
+        { id: 'flow', visible: true, collapsed: false, paneHeightPx: 84 },
+        { id: 'am', visible: true, collapsed: false, paneHeightPx: 84 },
+        { id: 'ff', visible: true, collapsed: false, paneHeightPx: 84 },
+      ],
+    })
+    expect(splitReplay1280Budget.estimatedCandleHeightPx).toBeGreaterThanOrEqual(256)
+    expect((777 * splitReplay1280Budget.estimatedCandleHeightPx) / (1280 * 760)).toBeGreaterThan(
+      0.204,
+    )
+
+    // 4. `[NEW-P2-DOJO-02]` 100-lot `[100, 500]` quick-qty steps in Blind Dojo (`0` odd-lot `125 CP` errors!)
+    expect(
+      resolvePaperBrokerQuickQtySteps({
+        lotStep: 100,
+        isBlindMoney: true,
+        enforceVnT2LotLock: true,
+      }),
+    ).toEqual([100, 500])
+    expect(
+      resolvePaperBrokerQuickQtySteps({
+        lotStep: 1,
+        isBlindMoney: true,
+        enforceVnT2LotLock: false,
+      }),
+    ).toEqual([25, 100])
+    expect(
+      resolvePaperBrokerQuickQtySteps({
+        lotStep: 1,
+        isBlindMoney: false,
+        enforceVnT2LotLock: false,
+      }),
+    ).toEqual([1, 5])
+
+    const blindDojoBrokerHtml = renderSsrWithStorePatch(React.createElement(PaperBrokerTab), {
+      uiMode: 'lab',
+      replay: {
+        active: true,
+        status: 'Paused',
+        ticker: 'MÃ ẨN #9398',
+        interval: '1D',
+        cursorIndex: 40,
+        totalBars: 120,
+        cutoffTimestampMs: ts2022Dec,
+        speedMultiplier: 1,
+        visibleBars: [],
+        steppedBar: null,
+        broker: null,
+        blindDrill: {
+          enabled: true,
+          aliasCode: 'MÃ ẨN #9398',
+          priceScale: 1,
+          revealed: false,
+          realTicker: '',
+          cutDate: '',
+        },
+      },
+    })
+    expect(blindDojoBrokerHtml).toContain('>+100</button>')
+    expect(blindDojoBrokerHtml).toContain('>+500</button>')
+    expect(blindDojoBrokerHtml).not.toContain('>+25</button>')
   })
 })

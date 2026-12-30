@@ -73,7 +73,7 @@ function drawProvenanceBadge(
   const placeBelowWindowBar = boundingHeight >= 48
   const rightInset = placeBelowWindowBar ? 8 : 140
   const bx = Math.max(6, boundingWidth - bw - rightInset)
-  const by = placeBelowWindowBar ? (tone === 'missing' ? 32 : 30) : 4
+  const by = placeBelowWindowBar ? 32 : 4
   const bg =
     tone === 'real'
       ? isLight

@@ -209,7 +209,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
         }}
       >
         <span className="flex items-center gap-2">
-          <Scissors aria-hidden="true" className="w-3.5 h-3.5 text-[#2962FF]" />
+          <Scissors aria-hidden="true" className="w-3.5 h-3.5 text-[var(--tv-accent-text)]" />
           <span>Cắt nến Replay tại vị trí này</span>
         </span>
       </button>
@@ -229,10 +229,10 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
               }}
             >
               <span className="flex items-center gap-2">
-                <SlidersHorizontal aria-hidden="true" className="w-3.5 h-3.5 text-[#089981]" />
+                <SlidersHorizontal aria-hidden="true" className="w-3.5 h-3.5 text-[var(--tv-up-text)]" />
                 <span>Đường Trần / TC / Sàn</span>
               </span>
-              {showVnBands && <Check aria-hidden="true" className="w-3.5 h-3.5 text-[#089981]" />}
+              {showVnBands && <Check aria-hidden="true" className="w-3.5 h-3.5 text-[var(--tv-up-text)]" />}
             </button>
           )}
           {canTogglePositionPlanLines && onTogglePositionPlanLines && (
@@ -247,11 +247,11 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
               }}
             >
               <span className="flex items-center gap-2">
-                <Eye aria-hidden="true" className="w-3.5 h-3.5 text-[#2962FF]" />
+                <Eye aria-hidden="true" className="w-3.5 h-3.5 text-[var(--tv-accent-text)]" />
                 <span>Đường Vị thế &amp; Kế hoạch (GV/SL/KH)</span>
               </span>
               {showPositionPlanLines && (
-                <Check aria-hidden="true" className="w-3.5 h-3.5 text-[#089981]" />
+                <Check aria-hidden="true" className="w-3.5 h-3.5 text-[var(--tv-up-text)]" />
               )}
             </button>
           )}
@@ -288,7 +288,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
             }}
           >
             <span className="flex items-center gap-2 truncate">
-              <TrendingUp aria-hidden="true" className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+              <TrendingUp aria-hidden="true" className="w-3.5 h-3.5 text-[var(--tv-up-text)] shrink-0" />
               <span className="truncate">
                 {isReplayActive
                   ? `Đặt lệnh [Giả lập] MUA (LO) @ ${menu.priceLabel}`
@@ -308,7 +308,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
             }}
           >
             <span className="flex items-center gap-2 truncate">
-              <TrendingDown aria-hidden="true" className="w-3.5 h-3.5 text-[#F23645] shrink-0" />
+              <TrendingDown aria-hidden="true" className="w-3.5 h-3.5 text-[var(--tv-down-text)] shrink-0" />
               <span className="truncate">
                 {isReplayActive
                   ? `Đặt lệnh [Giả lập] BÁN (LO) @ ${menu.priceLabel}`
@@ -339,7 +339,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
             }}
           >
             <span className="flex items-center gap-2 truncate">
-              <ShieldAlert aria-hidden="true" className="w-3.5 h-3.5 text-[#F23645] shrink-0" />
+              <ShieldAlert aria-hidden="true" className="w-3.5 h-3.5 text-[var(--tv-down-text)] shrink-0" />
               <span className="truncate">Đặt [Giả lập] Cắt lỗ (SL) @ {menu.priceLabel}</span>
             </span>
           </button>
@@ -354,7 +354,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
             }}
           >
             <span className="flex items-center gap-2 truncate">
-              <Target aria-hidden="true" className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+              <Target aria-hidden="true" className="w-3.5 h-3.5 text-[var(--tv-up-text)] shrink-0" />
               <span className="truncate">Đặt [Giả lập] Chốt lời (TP) @ {menu.priceLabel}</span>
             </span>
           </button>
@@ -367,7 +367,7 @@ export const ChartContextMenu: React.FC<ChartContextMenuProps> = ({
         <button
           type="button"
           role={itemRole}
-          className={`${itemCls} text-[#F23645]`}
+          className={`${itemCls} text-[var(--tv-down-text)]`}
           onClick={() => {
             onDeleteSelectedDrawing()
             onClose()

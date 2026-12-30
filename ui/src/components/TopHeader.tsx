@@ -312,7 +312,7 @@ export const TopHeader: React.FC = () => {
   return (
     <header
       ref={headerRef}
-      className="relative z-40 flex items-center justify-between px-1.5 min-[1440px]:px-2 shrink-0 overflow-visible"
+      className="relative z-40 flex items-center justify-between px-[6px] shrink-0 overflow-visible"
       style={{
         height: 38,
         backgroundColor: 'var(--tv-bg-panel)',
@@ -320,12 +320,12 @@ export const TopHeader: React.FC = () => {
       }}
     >
       {/* Left Cluster: Dual-Mode Switch + Symbol Search + Timeframes + Style + Indicators + Replay + Undo/Redo + Axis Menu */}
-      <div className="flex items-center gap-0.5 shrink-0 pr-0.5 min-w-0">
+      <div className="flex items-center gap-[2px] shrink-0 pr-[2px] min-w-0">
         {/* Sumi v4.4.0 3-Workspace Segmented Switch (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`) */}
         <div
           role="tablist"
           aria-label="3 Không gian làm việc Sumi v4.4"
-          className="inline-flex items-center rounded p-0.5 mr-0.5 min-[1440px]:mr-1 shrink-0"
+          className="inline-flex items-center rounded p-[2px] mr-[3px] shrink-0"
           style={{
             backgroundColor: 'var(--tv-bg-chart)',
             border: '1px solid var(--tv-border)',
@@ -337,7 +337,7 @@ export const TopHeader: React.FC = () => {
             aria-selected={uiMode === 'companion'}
             onClick={() => setUiMode('companion')}
             data-testid="mode-switch-companion"
-            className={`min-h-[26px] px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap ${
+            className={`min-h-[26px] px-[6px] min-[2200px]:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap ${
               uiMode === 'companion' ? 'bg-[#047857] hover:bg-[#065F46] text-white' : ''
             }`}
             style={
@@ -355,14 +355,14 @@ export const TopHeader: React.FC = () => {
             aria-selected={uiMode === 'pro'}
             onClick={() => setUiMode('pro')}
             data-testid="mode-switch-pro"
-            className="min-h-[26px] px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
+            className="min-h-[26px] px-[6px] min-[2200px]:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: uiMode === 'pro' ? '#2962FF' : 'transparent',
               color: uiMode === 'pro' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
             title="Không gian 2 — 📈 Phân Tích & Lọc Mã (Đa biểu đồ Supercharts, 41 chỉ báo, 43 công cụ vẽ, Bộ lọc QMV & Bản đồ RRG)"
           >
-            📈 Phân Tích<span className="hidden 2xl:inline"> &amp; Lọc Mã</span>
+            📈 Phân Tích<span className="hidden min-[2200px]:inline"> &amp; Lọc Mã</span>
           </button>
           <button
             type="button"
@@ -370,21 +370,21 @@ export const TopHeader: React.FC = () => {
             aria-selected={uiMode === 'lab'}
             onClick={() => setUiMode('lab')}
             data-testid="mode-switch-lab"
-            className="min-h-[26px] px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
+            className="min-h-[26px] px-[6px] min-[2200px]:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: uiMode === 'lab' ? '#7E22CE' : 'transparent',
               color: uiMode === 'lab' ? '#FFFFFF' : 'var(--tv-text-secondary)',
             }}
             title="Không gian 3 — 🧪 Luyện Tập & Lab (Phòng Tập Mù Dojo T+2, So Găng Người vs Máy, Kiểm Định WFO/MC, Khảo Nghiệm 16 Năm, Sổ Tiền Kiểm & AI Skill Lab)"
           >
-            🧪 Luyện Tập<span className="hidden 2xl:inline"> &amp; Lab</span>
+            🧪 Luyện Tập<span className="hidden min-[2200px]:inline"> &amp; Lab</span>
           </button>
         </div>
 
         {/* Symbol Search Trigger */}
         <button
           type="button"
-          className="tv-btn font-semibold px-1.5 min-[1440px]:px-2"
+          className="tv-btn font-semibold px-[6px]"
           onClick={() => openSymbolSearch('')}
           title="Tìm kiếm mã chứng khoán / Crypto / Phái sinh (gõ chữ cái bất kỳ)"
         >
@@ -392,7 +392,7 @@ export const TopHeader: React.FC = () => {
           <span className="text-[12.5px] tracking-tight">{shortSymbol}</span>
           {exchangeLabel && (
             <span
-              className="hidden min-[1440px]:inline text-[10px] px-1 py-0.2 rounded font-medium"
+              className="hidden min-[1560px]:inline text-[10px] px-1 py-0.2 rounded font-medium"
               style={{
                 backgroundColor: 'var(--tv-hover)',
                 color: 'var(--tv-text-secondary)',
@@ -561,12 +561,12 @@ export const TopHeader: React.FC = () => {
         <div className="tv-divider-v" />
 
         {/* Quick Timeframe Pills (`15m · 1H · 1D · 1W` + active badge + full dropdown) */}
-        <div className="flex items-center gap-0.5 shrink-0">
+        <div className="flex items-center gap-[2px] shrink-0">
           {QUICK_INTERVALS.map((iv) => (
             <button
               key={iv}
               type="button"
-              className="tv-btn px-1 min-[1440px]:px-1.5 text-[11.5px]"
+              className="tv-btn px-[5px] text-[11.5px]"
               data-active={activePane.interval === iv}
               onClick={() => setActiveInterval(iv)}
             >
@@ -670,12 +670,12 @@ export const TopHeader: React.FC = () => {
         <button
           type="button"
           aria-label="Chỉ báo kỹ thuật"
-          className="tv-btn px-1.5"
+          className="tv-btn px-[6px]"
           onClick={() => setIndicatorsModalOpen(true)}
           title={`Chỉ báo kỹ thuật (${INDICATOR_CATALOG.length} chỉ báo QMV, Price Action Medio/Nukida & BCTC PIT 59 cột)`}
         >
           <Activity className="w-4 h-4" />
-          <span className="hidden 2xl:inline">Chỉ báo</span>
+          <span className="hidden min-[2200px]:inline">Chỉ báo</span>
           {activePane.indicators.length > 0 && (
             <span
               className="px-1.5 py-0 rounded-full text-[11px] font-semibold"
@@ -752,7 +752,7 @@ export const TopHeader: React.FC = () => {
                 />
                 <button
                   type="button"
-                  className="px-2 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                  className="min-h-[26px] px-2 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
                   onClick={() => {
                     if (!tplNameInput.trim()) return
                     void saveCurrentIndicatorTemplate(tplNameInput.trim())
@@ -771,7 +771,7 @@ export const TopHeader: React.FC = () => {
                     >
                       <button
                         type="button"
-                        className="flex-1 min-w-0 text-left border-0 bg-transparent p-0 cursor-pointer"
+                        className="flex-1 min-w-0 min-h-[24px] text-left border-0 bg-transparent p-0 cursor-pointer"
                         onClick={() => {
                           applyIndicatorTemplate(tpl)
                           setOpenMenu(null)
@@ -789,7 +789,7 @@ export const TopHeader: React.FC = () => {
                       <button
                         type="button"
                         aria-label={`Xóa mẫu ${tpl.name}`}
-                        className="border-0 bg-transparent p-1 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[#F23645]"
+                        className="min-w-[24px] min-h-[24px] inline-flex items-center justify-center rounded border-0 bg-transparent p-1 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-down-text)]"
                         onClick={() => void deleteIndicatorTemplate(tpl.id)}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -806,7 +806,7 @@ export const TopHeader: React.FC = () => {
         <button
           type="button"
           aria-label="Phát lại nến nhân quả"
-          className="tv-btn px-1.5"
+          className="tv-btn px-[6px]"
           data-active={Boolean(replay?.active) || replaySelectingCut}
           onClick={() => {
             if (replay?.active) {
@@ -818,7 +818,7 @@ export const TopHeader: React.FC = () => {
           title="Phát lại nến nhân quả (Bar Replay — kéo rèm cắt chọn điểm bất kỳ trên biểu đồ)"
         >
           <History className="w-4 h-4" />
-          <span className="hidden 2xl:inline">Phát lại</span>
+          <span className="hidden min-[2200px]:inline">Phát lại</span>
         </button>
 
         {/* `[↶]` Undo & `[↷]` Redo Drawing / Indicator Toolbar Buttons (`28×28px`, `[P0-06]`) */}
@@ -843,20 +843,20 @@ export const TopHeader: React.FC = () => {
           <Redo2 className="w-3.5 h-3.5" />
         </button>
 
-        <div className="tv-divider-v hidden min-[1440px]:block" />
+        <div className="tv-divider-v hidden min-[1560px]:block" />
 
         {/* Compact Axis, VN Bands, Session Breaks & Timezone Menu (`BUG-V32-006`) */}
         <div className="relative shrink-0">
           <button
             type="button"
-            className={`tv-btn px-1.5 text-[11px] ${openMenu === 'axis' || activePane.priceScale !== 'normal' ? 'inline-flex' : 'hidden min-[1440px]:inline-flex'}`}
+            className={`tv-btn px-[6px] text-[11px] ${openMenu === 'axis' || activePane.priceScale !== 'normal' ? 'inline-flex' : 'hidden min-[1560px]:inline-flex'}`}
             data-active={openMenu === 'axis' || activePane.priceScale !== 'normal'}
             onClick={() => setOpenMenu(openMenu === 'axis' ? null : 'axis')}
             title="Cài đặt Thang giá (TĐ / % / Log), Biên độ Trần/TC/Sàn, Vạch Phiên & Múi giờ"
             aria-label="Cài đặt Trục giá và Phiên giao dịch"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">Trục &amp; Phiên</span>
+            <span className="hidden min-[2200px]:inline">Trục &amp; Phiên</span>
             <ChevronDown className="w-3 h-3" style={{ color: 'var(--tv-text-secondary)' }} />
           </button>
           {openMenu === 'axis' && (
@@ -977,12 +977,12 @@ export const TopHeader: React.FC = () => {
       </div>
 
       {/* Right Cluster: Direct Trade Planner + Ask Yumeko AI + Layout + Data & Backup + More `[⋯]` + Sumi AI */}
-      <div className="flex items-center gap-0.5 shrink-0 pl-0.5">
+      <div className="flex items-center gap-[2px] shrink-0 pl-[2px]">
         {/* Direct 1-Click Trade Planner & Deja-Vu Gate (`🎯 Lập Lệnh`) */}
         <button
           type="button"
           data-testid="topheader-open-trade-planner-btn"
-          className="tv-btn px-1.5 min-[1440px]:px-2 text-[11.5px] font-bold"
+          className="tv-btn px-[6px] text-[11.5px] font-bold"
           style={{
             backgroundColor: 'rgba(41, 98, 255, 0.16)',
             color: 'var(--tv-accent-text)',
@@ -995,11 +995,11 @@ export const TopHeader: React.FC = () => {
           <span className="whitespace-nowrap">Lập Lệnh</span>
         </button>
 
-        {/* 1-Click Companion Bridge: Ask Yumeko AI (grouped into `[⋯]` below 1440px) */}
+        {/* 1-Click Companion Bridge: Ask Yumeko AI (grouped into `[⋯]` below 1560px) */}
         <button
           type="button"
           disabled={askingYumeko || isBlindMasked}
-          className="tv-btn hidden min-[1440px]:inline-flex px-2 text-[11.5px] font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
+          className="tv-btn hidden min-[1560px]:inline-flex px-[6px] text-[11.5px] font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
           style={{
             backgroundColor: 'rgba(8, 153, 129, 0.14)',
             color: 'var(--tv-up-text)',
@@ -1027,7 +1027,7 @@ export const TopHeader: React.FC = () => {
           }
         >
           <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden 2xl:inline">
+          <span className="hidden min-[2200px]:inline">
             {isBlindMasked ? 'Đã khóa (Luyện Mù)' : askingYumeko ? 'Đang gửi...' : 'Hỏi Yumeko AI'}
           </span>
         </button>
@@ -1166,12 +1166,12 @@ export const TopHeader: React.FC = () => {
         <div className="relative">
           <button
             type="button"
-            className={`tv-btn px-1.5 ${openMenu === 'saved' ? 'inline-flex' : 'hidden min-[1440px]:inline-flex'}`}
+            className={`tv-btn px-[6px] ${openMenu === 'saved' ? 'inline-flex' : 'hidden min-[1440px]:inline-flex'}`}
             onClick={() => setOpenMenu(openMenu === 'saved' ? null : 'saved')}
             title="Lưu & Khôi phục Bố cục (SQLite)"
           >
             <Save className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">Lưu</span>
+            <span className="hidden min-[2200px]:inline">Lưu</span>
           </button>
           {openMenu === 'saved' && (
             <div
@@ -1200,7 +1200,7 @@ export const TopHeader: React.FC = () => {
                 />
                 <button
                   type="button"
-                  className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                  className="min-h-[26px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
                   onClick={() => {
                     if (!layoutNameInput.trim()) return
                     void saveCurrentLayout(layoutNameInput)
@@ -1223,7 +1223,7 @@ export const TopHeader: React.FC = () => {
                     >
                       <button
                         type="button"
-                        className="flex-1 text-left bg-transparent border-0 text-[var(--tv-text-primary)] cursor-pointer text-[12px] truncate"
+                        className="flex-1 min-h-[24px] text-left bg-transparent border-0 text-[var(--tv-text-primary)] cursor-pointer text-[12px] truncate"
                         onClick={() => {
                           applySavedLayout(l)
                           setOpenMenu(null)
@@ -1233,7 +1233,7 @@ export const TopHeader: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        className="p-1 bg-transparent border-0 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[#F23645]"
+                        className="min-w-[24px] min-h-[24px] inline-flex items-center justify-center rounded p-1 bg-transparent border-0 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-down-text)]"
                         onClick={() => void deleteSavedLayout(l.id)}
                         title="Xóa bố cục"
                       >
@@ -1247,14 +1247,14 @@ export const TopHeader: React.FC = () => {
           )}
         </div>
 
-        <div className="tv-divider-v hidden min-[1440px]:block" />
+        <div className="tv-divider-v hidden min-[1560px]:block" />
           </>
         ) : null}
 
-        {/* Export PNG (grouped into `[⋯]` below 1440px) */}
+        {/* Export PNG (grouped into `[⋯]` below 1560px) */}
         <button
           type="button"
-          className="tv-icon-btn hidden min-[1440px]:inline-flex"
+          className="tv-icon-btn hidden min-[1560px]:inline-flex"
           onClick={triggerExportPng}
           title="Chụp ảnh biểu đồ PNG"
         >
@@ -1339,10 +1339,10 @@ export const TopHeader: React.FC = () => {
                     )}
                   </span>
                 </span>
-                <span className="2xl:hidden whitespace-nowrap">
+                <span className="min-[2200px]:hidden whitespace-nowrap">
                   {shortDdMm ?? 'Data'}
                 </span>
-                <span className="hidden 2xl:inline whitespace-nowrap">
+                <span className="hidden min-[2200px]:inline whitespace-nowrap">
                   Dữ Liệu{shortDdMm ? ` (${shortDdMm})` : ''}
                 </span>
               </button>
@@ -1350,7 +1350,7 @@ export const TopHeader: React.FC = () => {
           })()}
           <button
             type="button"
-            className={`tv-icon-btn ${dataStatus?.offlineMode ? 'inline-flex' : 'hidden min-[1440px]:inline-flex'}`}
+            className={`tv-icon-btn ${dataStatus?.offlineMode ? 'inline-flex' : 'hidden min-[1560px]:inline-flex'}`}
             data-active={dataStatus?.offlineMode}
             aria-pressed={Boolean(dataStatus?.offlineMode)}
             aria-label={dataStatus?.offlineMode ? 'Bật lại chế độ Online Realtime' : 'Chuyển sang chế độ Offline SQLite'}
@@ -1470,7 +1470,7 @@ export const TopHeader: React.FC = () => {
                         }}
                         title="Làm mới siêu tốc (< 3 giây) cặp Splits + Raw cho VNINDEX, VN30F1M, Danh mục & Watchlist đang mở"
                       >
-                        <RefreshCw className={`w-3 h-3 ${miniSyncingPriority ? 'animate-spin text-[#089981]' : ''}`} />
+                        <RefreshCw className={`w-3 h-3 ${miniSyncingPriority ? 'animate-spin text-[var(--tv-up-text)]' : ''}`} />
                         <span>{miniSyncingPriority ? 'Đang kéo <3s...' : 'Nhóm ưu tiên (<3s)'}</span>
                       </button>
                       <button
@@ -1907,7 +1907,7 @@ export const TopHeader: React.FC = () => {
                     >
                       <div className="flex items-center justify-between gap-1 font-semibold">
                         <span className="inline-flex items-center gap-1 text-[var(--tv-text-primary)]">
-                          <Cloud className="w-3.5 h-3.5 text-[#089981]" />
+                          <Cloud className="w-3.5 h-3.5 text-[var(--tv-up-text)]" />
                           <span>Đồng Bộ Đa Máy (Mac ↔ Windows PC)</span>
                         </span>
                         <span
@@ -2255,7 +2255,7 @@ export const TopHeader: React.FC = () => {
           aria-label="Cẩm Nang (F1)"
           onClick={() => setHelpGuideModalOpen(true)}
           data-testid="open-help-guide-btn"
-          className="hidden min-[1440px]:flex min-h-[28px] items-center gap-1 px-1.5 2xl:px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
+          className="hidden min-[1440px]:flex min-w-[28px] min-h-[28px] items-center justify-center gap-1 px-[6px] min-[2200px]:px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
           style={{
             borderColor: 'var(--tv-border)',
             color: 'var(--tv-text-primary)',
@@ -2263,7 +2263,7 @@ export const TopHeader: React.FC = () => {
           title="Mở Cẩm nang hướng dẫn sử dụng Sumi 5 tập bằng tiếng Việt đời thường (Phím tắt F1)"
         >
           <HelpCircle className="w-3.5 h-3.5" style={{ color: 'var(--tv-up-text)' }} />
-          <span className="hidden 2xl:inline">Cẩm Nang (F1)</span>
+          <span className="hidden min-[2200px]:inline">Cẩm Nang (F1)</span>
         </button>
 
         {/* Dark / Light Theme Toggle (grouped into `[⋯]` below 1440px) */}
@@ -2312,8 +2312,8 @@ export const TopHeader: React.FC = () => {
           </>
         )}
 
-        {/* Compact `[⋯]` Secondary Tools Menu on `< 1440px` (`1280px`) ensuring `0px` TopHeader overflow (`[P0-06]`) */}
-        <div className="relative min-[1440px]:hidden shrink-0">
+        {/* Compact `[⋯]` Secondary Tools Menu on `< 1560px` (`1280px–1536px`) ensuring `0px` TopHeader overflow (`[P0-06]`) */}
+        <div className="relative min-[1560px]:hidden shrink-0">
           <button
             type="button"
             data-testid="topheader-more-tools-btn"
@@ -2505,7 +2505,7 @@ export const TopHeader: React.FC = () => {
           title={`Mở/Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Toàn màn hình ${formatShortcut('J', { mod: true, shift: true })} / ${formatShortcut('C', { alt: true })})`}
         >
           <Bot className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden 2xl:inline">Sumi&nbsp;</span>
+          <span className="hidden min-[2200px]:inline">Sumi&nbsp;</span>
           <span>AI</span>
         </button>
       </div>

@@ -694,9 +694,9 @@ export const CommandPaletteModal: React.FC = () => {
       case 'Replay':
         return <Dice5 className="w-3.5 h-3.5 text-[#FBC02D]" />
       case 'Yumeko KT01':
-        return <FileCheck2 className="w-3.5 h-3.5 text-[#089981]" />
+        return <FileCheck2 className="w-3.5 h-3.5 text-[var(--tv-up-text)]" />
       case 'Thực thi':
-        return <Calculator className="w-3.5 h-3.5 text-[#2962FF]" />
+        return <Calculator className="w-3.5 h-3.5 text-[var(--tv-accent-text)]" />
       case 'Bộ lọc':
         return <Filter className="w-3.5 h-3.5 text-[#00BCD4]" />
       case 'Kiểm định':
@@ -704,13 +704,13 @@ export const CommandPaletteModal: React.FC = () => {
       case 'Bố cục':
         return <Grid2x2 className="w-3.5 h-3.5 text-[#5B8DEF]" />
       case 'Giao diện':
-        return theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-[#FBC02D]" /> : <Moon className="w-3.5 h-3.5 text-[#2962FF]" />
+        return theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-[#FBC02D]" /> : <Moon className="w-3.5 h-3.5 text-[var(--tv-accent-text)]" />
       case 'Dữ liệu':
-        return <RefreshCw className="w-3.5 h-3.5 text-[#089981]" />
+        return <RefreshCw className="w-3.5 h-3.5 text-[var(--tv-up-text)]" />
       case 'Thị trường':
         return <Activity className="w-3.5 h-3.5 text-[#FF9800]" />
       default:
-        return <Bot className="w-3.5 h-3.5 text-[#2962FF]" />
+        return <Bot className="w-3.5 h-3.5 text-[var(--tv-accent-text)]" />
     }
   }
 
@@ -777,7 +777,7 @@ export const CommandPaletteModal: React.FC = () => {
           className="flex items-center gap-2 px-3 py-2.5 shrink-0"
           style={{ borderBottom: '1px solid var(--tv-border)' }}
         >
-          <Command className="w-4 h-4 text-[#2962FF] shrink-0" />
+          <Command className="w-4 h-4 text-[var(--tv-accent-text)] shrink-0" />
           <input
             ref={inputRef}
             type="text"
@@ -858,7 +858,7 @@ export const CommandPaletteModal: React.FC = () => {
                     }}
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      <Search className="w-3.5 h-3.5 text-[#2962FF]" />
+                      <Search className="w-3.5 h-3.5 text-[var(--tv-accent-text)]" />
                       <div className="min-w-0">
                         <div className="text-[12px] font-semibold truncate">
                           {row.sym.symbol}{' '}

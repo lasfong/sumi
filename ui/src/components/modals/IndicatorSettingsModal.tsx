@@ -350,7 +350,7 @@ export const IndicatorSettingsModal: React.FC = () => {
           >
             <button
               type="button"
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded text-[11.5px] font-medium border cursor-pointer text-[#F23645]"
+              className="flex items-center gap-1 min-h-[28px] px-2.5 py-1.5 rounded text-[11.5px] font-medium border cursor-pointer text-[var(--tv-down-text)]"
               style={{ backgroundColor: 'transparent', borderColor: 'rgba(242, 54, 69, 0.45)' }}
               onClick={handleDelete}
             >

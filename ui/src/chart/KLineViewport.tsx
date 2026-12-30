@@ -102,6 +102,8 @@ import {
   type SubPaneHeightBudgetResult,
 } from './subPaneWindowBudget'
 import {
+  DEFAULT_INTRADAY_BAR_LIMIT,
+  FULL_HISTORY_DAILY_BAR_LIMIT,
   MULTI_PANE_INTERVALS,
   SUMI_DRAWING_REDO_EVENT,
   SUMI_DRAWING_UNDO_EVENT,
@@ -113,12 +115,14 @@ import {
   buildRealHoldingOverlaySpecs,
   buildSymbolPlanNoteOverlaySpecs,
   buildWeeklyScenarioPlanOverlaySpecs,
+  computeMinOppositeAdjustmentDrawingTimestamp,
   extractRecordDrawnAdjustment,
   extractSelectedState,
   formatCompactWeekCode,
   formatScissorDate,
   guessPrecision,
   hexToRgba,
+  needsDeepDrawingAdjustmentPairFetch,
   normalizeDrawingAdjustment,
   overlayToRecord,
   planNoteStanceShortVi,
@@ -126,6 +130,7 @@ import {
   rescaleDrawingPointsForAdjustment,
   resolveDataSourceBadgeLabel,
   resolveEffectiveTimezone,
+  resolveInitialBarLimitForInterval,
   resolveSplitRatioAtTimestamp,
   snapNearestBarByTimestamp,
   type AutonomousEventPinOverlaySpec,
@@ -137,6 +142,8 @@ import {
 
 export {
   BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS,
+  DEFAULT_INTRADAY_BAR_LIMIT,
+  FULL_HISTORY_DAILY_BAR_LIMIT,
   MULTI_PANE_INTERVALS,
   SUMI_DRAWING_REDO_EVENT,
   SUMI_DRAWING_UNDO_EVENT,
@@ -149,6 +156,7 @@ export {
   buildRealHoldingOverlaySpecs,
   buildSymbolPlanNoteOverlaySpecs,
   buildWeeklyScenarioPlanOverlaySpecs,
+  computeMinOppositeAdjustmentDrawingTimestamp,
   computeSubPaneHeightBudget,
   deriveFailClosedFallbackSlotGearbox,
   extractRecordDrawnAdjustment,
@@ -158,6 +166,7 @@ export {
   formatScissorDate,
   guessPrecision,
   hexToRgba,
+  needsDeepDrawingAdjustmentPairFetch,
   normalizeDrawingAdjustment,
   overlayToRecord,
   planNoteStanceShortVi,
@@ -166,6 +175,7 @@ export {
   resolveDataSourceBadgeLabel,
   resolveEffectiveShowVnBands,
   resolveEffectiveTimezone,
+  resolveInitialBarLimitForInterval,
   resolveSplitRatioAtTimestamp,
   resolveValidMaximizedPaneId,
   shouldShowDailyVnPriceBands,
@@ -297,7 +307,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const dragBeforeRef = useRef<Map<string, SavedDrawingRecord>>(new Map())
   const undoStackRef = useRef<UndoEntry[]>([])
   const redoStackRef = useRef<UndoEntry[]>([])
-  const historyLimitRef = useRef<number>(1000)
+  const historyLimitRef = useRef<number>(resolveInitialBarLimitForInterval(pane.interval))
   const pendingScrollTsRef = useRef<number | null>(null)
   const hasOlderRef = useRef<boolean>(false)
   const lastFocusedTargetTsRef = useRef<{
@@ -512,6 +522,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     adjBars: KLineData[] | null
     rawBars: KLineData[] | null
   }>({ key: '', adjBars: null, rawBars: null })
+  const [finSplitPairRev, setFinSplitPairRev] = useState<number>(0)
   const replaySelectingCutRef = useRef(replaySelectingCut)
   replaySelectingCutRef.current = replaySelectingCut
   const replayActiveRef = useRef(isThisPaneReplaying)
@@ -706,12 +717,18 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     const pairKey = `${paneRef.current.ticker.toUpperCase()}|${effectiveCausalAsOfRef.current ?? 'LIVE'}`
     const cached =
       drawingSplitPairCacheRef.current.key === pairKey ? drawingSplitPairCacheRef.current : null
-    if (paneRef.current.interval === '1D' && chartBars.length > 0) {
+    if (paneRef.current.interval === '1D' && chartBars.length > 0 && paneRef.current.chartStyle !== 'heikin_ashi') {
+      const preferDeeper = (a: KLineData[] | null, b: KLineData[]): KLineData[] => {
+        if (!a || a.length === 0) return b
+        const aOldest = a[0]?.timestamp ?? Number.POSITIVE_INFINITY
+        const bOldest = b[0]?.timestamp ?? Number.POSITIVE_INFINITY
+        return aOldest < bOldest ? a : b
+      }
       return {
         targetNorm,
         pairKey,
-        adjBars: targetNorm === 'splits' ? chartBars : (cached?.adjBars ?? null),
-        rawBars: targetNorm === 'none' ? chartBars : (cached?.rawBars ?? null),
+        adjBars: targetNorm === 'splits' ? preferDeeper(cached?.adjBars ?? null, chartBars) : (cached?.adjBars ?? null),
+        rawBars: targetNorm === 'none' ? preferDeeper(cached?.rawBars ?? null, chartBars) : (cached?.rawBars ?? null),
       }
     }
     return {
@@ -1176,7 +1193,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
     if (!hasVnindexBenchmarkBars()) {
       void api
-        .getBars({ ticker: 'HOSE:VNINDEX', interval: '1D', mode: 'init', limit: 2500 })
+        .getBars({ ticker: 'HOSE:VNINDEX', interval: '1D', mode: 'init', limit: FULL_HISTORY_DAILY_BAR_LIMIT })
         .then((benchPage) => {
           if (benchPage.bars.length > 0) {
             setVnindexBenchmarkBars(benchPage.bars)
@@ -1303,6 +1320,33 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           }
 
           if (queryMode === 'init') {
+            if (cur.interval === '1D' && page.bars.length > 0) {
+              const loadedNormAdj = normalizeDrawingAdjustment(cur.adjustment)
+              const pairKey = `${cur.ticker.toUpperCase()}|${effectiveCausalAsOfRef.current ?? 'LIVE'}`
+              const prevCache =
+                drawingSplitPairCacheRef.current.key === pairKey
+                  ? drawingSplitPairCacheRef.current
+                  : { key: pairKey, adjBars: null, rawBars: null }
+              const rawOhlcv = page.bars as unknown as KLineData[]
+              drawingSplitPairCacheRef.current = {
+                key: pairKey,
+                adjBars:
+                  loadedNormAdj === 'splits'
+                    ? prevCache.adjBars &&
+                      (prevCache.adjBars[0]?.timestamp ?? Infinity) < (rawOhlcv[0]?.timestamp ?? Infinity)
+                      ? prevCache.adjBars
+                      : rawOhlcv
+                    : prevCache.adjBars,
+                rawBars:
+                  loadedNormAdj === 'none'
+                    ? prevCache.rawBars &&
+                      (prevCache.rawBars[0]?.timestamp ?? Infinity) < (rawOhlcv[0]?.timestamp ?? Infinity)
+                      ? prevCache.rawBars
+                      : rawOhlcv
+                    : prevCache.rawBars,
+              }
+              setFinSplitPairRev((v) => v + 1)
+            }
             const lastRaw = page.bars[page.bars.length - 1]
             lastLiveBarTsRef.current = lastRaw ? lastRaw.timestamp : 0
             if (!page.replayActive && cur.interval === '1D' && lastRaw) {
@@ -1737,9 +1781,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         : null
     const threeYearsAgoMs = Date.now() - 3 * 365 * 86_400_000
 
+    const baseIntervalLimit = resolveInitialBarLimitForInterval(pane.interval)
     if (matchingScrollCmd) {
       consumedScrollNonceRef.current = matchingScrollCmd.nonce
-      const minDeep = matchingScrollCmd.timestampMs < threeYearsAgoMs ? 7500 : 1000
+      const minDeep = matchingScrollCmd.timestampMs < threeYearsAgoMs ? 7500 : baseIntervalLimit
       historyLimitRef.current = Math.max(minDeep, matchingScrollCmd.requiredHistoryBars ?? 7500)
       pendingScrollTsRef.current = matchingScrollCmd.timestampMs
       recordFocusedScrollTarget(pane.ticker, pane.interval, matchingScrollCmd.timestampMs)
@@ -1750,11 +1795,14 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       pendingScrollTsRef.current = autoTs
       recordFocusedScrollTarget(pane.ticker, pane.interval, autoTs)
     } else if (matchingRealInsp) {
-      historyLimitRef.current = matchingRealInsp.entryTimestampMs < threeYearsAgoMs ? 7500 : 1800
+      historyLimitRef.current = Math.max(
+        baseIntervalLimit,
+        matchingRealInsp.entryTimestampMs < threeYearsAgoMs ? 7500 : 1800,
+      )
       pendingScrollTsRef.current = matchingRealInsp.entryTimestampMs
       recordFocusedScrollTarget(pane.ticker, pane.interval, matchingRealInsp.entryTimestampMs)
     } else if (!adjChanged || tickerChanged || intervalChanged) {
-      historyLimitRef.current = 1000
+      historyLimitRef.current = baseIntervalLimit
       pendingScrollTsRef.current = null
       lastFocusedTargetTsRef.current = null
     }
@@ -1838,7 +1886,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     if (replayActiveRef.current) return
     clearAfcForecastCache()
     void api
-      .getBars({ ticker: 'HOSE:VNINDEX', interval: '1D', mode: 'init', limit: 2500 })
+      .getBars({ ticker: 'HOSE:VNINDEX', interval: '1D', mode: 'init', limit: FULL_HISTORY_DAILY_BAR_LIMIT })
       .then((benchPage) => {
         if (benchPage.bars.length > 0) {
           setVnindexBenchmarkBars(benchPage.bars)
@@ -2014,6 +2062,29 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     })
     openSubPaneSlotsRef.current = budget.openSlotsCount
     const validMaxPaneId = resolveValidMaximizedPaneId(pane.maximizedPaneId, desiredSubSpecs)
+    const normalizedAdjMode = normalizeDrawingAdjustment(pane.adjustment)
+    const activePairKey = `${pane.ticker.toUpperCase()}|${effectiveCausalAsOf ?? 'LIVE'}`
+    const cachedSplitPairForFin =
+      drawingSplitPairCacheRef.current.key === activePairKey
+        ? drawingSplitPairCacheRef.current
+        : null
+    const liveChartBars = chart.getDataList()
+    const finAdj1DBars =
+      cachedSplitPairForFin?.adjBars ??
+      (pane.interval === '1D' &&
+      normalizedAdjMode === 'splits' &&
+      pane.chartStyle !== 'heikin_ashi' &&
+      liveChartBars.length > 0
+        ? liveChartBars
+        : null)
+    const finRaw1DBars =
+      cachedSplitPairForFin?.rawBars ??
+      (pane.interval === '1D' &&
+      normalizedAdjMode === 'none' &&
+      pane.chartStyle !== 'heikin_ashi' &&
+      liveChartBars.length > 0
+        ? liveChartBars
+        : null)
 
     for (const spec of mountableIndicators) {
       const mergedStyles = {
@@ -2071,6 +2142,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         paneQmvNonce,
         fundamentalsVersion,
         effectiveKlineVisible,
+        adjustmentMode: normalizedAdjMode,
+        finAdj1DBars,
+        finRaw1DBars,
+        corpEvents,
       })
       const existing = activeMap.get(spec.id)
       if (!existing) {
@@ -2119,7 +2194,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       order: 0,
       minHeight: subPaneMaximizedActive
         ? 0
-        : Math.min(budget.minCandleHeightPx, Math.max(80, Math.floor(liveContainerH * 0.42))),
+        : Math.min(budget.minCandleHeightPx, Math.max(80, Math.floor(liveContainerH * 0.52))),
       state: validMaxPaneId === 'candle_pane' ? 'maximize' : 'normal',
     })
     chart.overrideYAxis({
@@ -2263,7 +2338,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     focusedSubPaneSpecId,
     pane.ticker,
     pane.interval,
+    pane.chartStyle,
     curAdj,
+    corpEvents,
+    finSplitPairRev,
+    dataReadyNonce,
     isMultiPane,
     gridLayout,
     containerHeightPx,
@@ -2427,6 +2506,102 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     loadFundamentalsForTicker,
   ])
 
+  // 5a2b. Ensure full-history `1D` `'splits'` (`adj1DBars`) is hydrated whenever `FIN_PE` or `FIN_PB` is mounted
+  // in `[RAW]` (`adjustmentMode === 'none'`), Heikin-Ashi, or intraday/weekly mode (`[P0-01a]`) so mid-quarter splits
+  // and latest-quarter `priceEvalDate` evaluate with `0.000000%` drift across `[ADJ] <-> [RAW]`!
+  useEffect(() => {
+    const hasFinPeOrPb = pane.indicators.some(
+      (i) => i.name === 'FIN_PE' || i.name === 'FIN_PB',
+    )
+    const blindLocked = Boolean(
+      (isThisPaneReplaying && replay?.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+        pane.ticker.startsWith('MÃ ẨN'),
+    )
+    if (!hasFinPeOrPb || !pane.ticker || blindLocked || isSyntheticFormulaTicker(pane.ticker)) {
+      return
+    }
+    const normAdj = normalizeDrawingAdjustment(pane.adjustment)
+    const needsSeparateAdj1D =
+      normAdj === 'none' || pane.interval !== '1D' || pane.chartStyle === 'heikin_ashi'
+    if (!needsSeparateAdj1D) {
+      return
+    }
+    const pairKey = `${pane.ticker.toUpperCase()}|${effectiveCausalAsOf ?? 'LIVE'}`
+    const chartBars = chartRef.current?.getDataList() ?? []
+    const cachedPair =
+      drawingSplitPairCacheRef.current.key === pairKey ? drawingSplitPairCacheRef.current : null
+    const cachedAdj = cachedPair?.adjBars ?? null
+    const chartOldestTs =
+      chartBars.length > 0 ? chartBars[0]!.timestamp : Number.POSITIVE_INFINITY
+    const hasFullAdjCoverage = Boolean(
+      cachedAdj &&
+        cachedAdj.length > 0 &&
+        (pane.interval !== '1D' ||
+          (cachedAdj.length >= chartBars.length &&
+            (cachedAdj[0]?.timestamp ?? Number.POSITIVE_INFINITY) <= chartOldestTs)),
+    )
+    if (hasFullAdjCoverage) {
+      return
+    }
+
+    let cancelled = false
+    const pAdj = api
+      .getBars({
+        ticker: pane.ticker,
+        interval: '1D',
+        mode: 'init',
+        limit: Math.max(historyLimitRef.current, 7500),
+        adjustment: 'splits',
+        asOfDate: effectiveCausalAsOf,
+      })
+      .then((res) => res.bars as unknown as KLineData[])
+      .catch(() => null)
+    const pRaw =
+      pane.interval !== '1D' && normAdj === 'none' && !cachedPair?.rawBars
+        ? api
+            .getBars({
+              ticker: pane.ticker,
+              interval: '1D',
+              mode: 'init',
+              limit: Math.max(historyLimitRef.current, 7500),
+              adjustment: 'none',
+              asOfDate: effectiveCausalAsOf,
+            })
+            .then((res) => res.bars as unknown as KLineData[])
+            .catch(() => null)
+        : Promise.resolve(cachedPair?.rawBars ?? null)
+
+    void Promise.all([pAdj, pRaw]).then(([loadedAdj, loadedRaw]) => {
+      if (cancelled || !loadedAdj || loadedAdj.length === 0) return
+      const curPair =
+        drawingSplitPairCacheRef.current.key === pairKey
+          ? drawingSplitPairCacheRef.current
+          : { key: pairKey, adjBars: null, rawBars: null }
+      drawingSplitPairCacheRef.current = {
+        key: pairKey,
+        adjBars: loadedAdj,
+        rawBars: loadedRaw && loadedRaw.length > 0 ? loadedRaw : curPair.rawBars,
+      }
+      setFinSplitPairRev((v) => v + 1)
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [
+    pane.indicators,
+    pane.ticker,
+    pane.interval,
+    pane.adjustment,
+    pane.chartStyle,
+    effectiveCausalAsOf,
+    dataReadyNonce,
+    isThisPaneReplaying,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
+    unadjSyncedNonce,
+  ])
+
   // 5a3. Multi-Symbol Causal Rebased Comparison Overlay (`COMPARE_OVERLAY`, Wave 4)
   useEffect(() => {
     const chart = chartRef.current
@@ -2522,15 +2697,18 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           pane.ticker.startsWith('MÃ ẨN'),
       )
       const { targetNorm, pairKey, adjBars, rawBars } = resolveDrawingAdjustmentPair()
+      const deepPairCheck = needsDeepDrawingAdjustmentPairFetch({
+        records: visibleCandleRecords,
+        targetAdjustment: targetNorm,
+        adjBars,
+        rawBars,
+      })
       const needsSplitPair =
-        !isBlindNow &&
-        isVietnamTicker(pane.ticker) &&
-        visibleCandleRecords.some((r) => extractRecordDrawnAdjustment(r) !== targetNorm) &&
-        (!adjBars || !rawBars)
+        !isBlindNow && isVietnamTicker(pane.ticker) && deepPairCheck.needsFetch
       if (needsSplitPair) {
-        const limit1D = Math.max(historyLimitRef.current, 1800)
+        const limit1D = Math.max(historyLimitRef.current, 7500)
         const asOf1D = effectiveCausalAsOfRef.current
-        const pAdj = adjBars
+        const pAdj = !deepPairCheck.needsAdjFetch && adjBars
           ? Promise.resolve(adjBars)
           : api
               .getBars({
@@ -2543,7 +2721,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               })
               .then((r) => r.bars as unknown as KLineData[])
               .catch(() => null)
-        const pRaw = rawBars
+        const pRaw = !deepPairCheck.needsRawFetch && rawBars
           ? Promise.resolve(rawBars)
           : api
               .getBars({
@@ -2564,6 +2742,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             adjBars: loadedAdj,
             rawBars: loadedRaw,
           }
+          setFinSplitPairRev((v) => v + 1)
           for (const rec of visibleCandleRecords) {
             if (extractRecordDrawnAdjustment(rec) === targetNorm) continue
             chartRef.current.overrideOverlay({
@@ -4017,7 +4196,6 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
   const hasActiveQuickStripChips = Boolean(
     showZenRestoreHere ||
-      (replay?.active && !isBlindUnrevealedNow && replayQuickAsOf) ||
       savedNote ||
       planNotePopoverOpen ||
       (compareTickers && compareTickers.length > 0) ||
@@ -4047,7 +4225,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         <div
           className="flex items-center justify-between gap-1.5 px-2 shrink-0 select-none"
           style={{
-            height: 24,
+            height: 26,
             backgroundColor: isActive
               ? 'color-mix(in srgb, var(--tv-accent) 12%, var(--tv-bg-panel))'
               : 'var(--tv-bg-panel)',
@@ -4072,7 +4250,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 type="button"
                 data-testid="multipane-header-plan-note-add-btn"
                 onClick={openEditor}
-                className="inline-flex items-center gap-0.5 h-[20px] px-1.5 rounded text-[10px] font-semibold border cursor-pointer shrink-0"
+                className="inline-flex items-center gap-0.5 min-w-[24px] min-h-[24px] h-[24px] px-1.5 rounded text-[10px] font-semibold border cursor-pointer shrink-0"
                 style={{
                   backgroundColor: 'var(--tv-bg-elevated)',
                   borderColor: 'var(--tv-border)',
@@ -4081,7 +4259,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 title={`Ghim ghi chú kế hoạch chiến thuật & đường mốc giá cho @${rawShort}`}
                 aria-label={`Thêm kế hoạch cho ${rawShort}`}
               >
-                <Pin className="w-2.5 h-2.5 text-[#2962FF]" />
+                <Pin className="w-2.5 h-2.5 text-[var(--tv-accent-text)]" />
                 <span>+ Kế hoạch</span>
               </button>
             )}
@@ -4097,7 +4275,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   onActivate()
                   setActiveInterval(iv, pane.slotId)
                 }}
-                className="px-1 py-0 rounded text-[10px] border-0 cursor-pointer bg-transparent min-h-[20px]"
+                className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] h-[24px] px-1 py-0 rounded text-[10px] border-0 cursor-pointer bg-transparent"
                 style={{
                   color: pane.interval === iv ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                   backgroundColor: pane.interval === iv ? 'var(--tv-accent-soft)' : 'transparent',
@@ -4126,7 +4304,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   e.stopPropagation()
                   toggleChartSubPaneMaximized(pane.slotId, 'candle_pane')
                 }}
-                className="ml-0.5 inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] rounded border cursor-pointer p-0"
+                className="ml-0.5 inline-flex items-center justify-center min-w-[24px] w-[24px] min-h-[24px] h-[24px] rounded border cursor-pointer p-0"
                 style={{
                   backgroundColor: isCandleMaximized ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: isCandleMaximized ? 'var(--tv-accent)' : 'transparent',
@@ -4146,7 +4324,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 e.stopPropagation()
                 toggleMaximizeSlot(pane.slotId)
               }}
-              className="ml-0.5 inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] rounded border-0 cursor-pointer bg-transparent text-[var(--tv-text-secondary)] hover:text-[var(--tv-accent)]"
+              className="ml-0.5 inline-flex items-center justify-center min-w-[24px] w-[24px] min-h-[24px] h-[24px] rounded border-0 cursor-pointer bg-transparent text-[var(--tv-text-secondary)] hover:text-[var(--tv-accent-text)]"
               title={maximizedSlotId === pane.slotId ? 'Thu gọn về lưới (Alt+Enter)' : 'Phóng to ô này (Alt+Enter)'}
               aria-label={maximizedSlotId === pane.slotId ? 'Thu gọn ô biểu đồ' : 'Phóng to ô biểu đồ'}
             >
@@ -4171,7 +4349,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             data-quick-strip-mode="expanded"
             className="relative z-25 flex items-center justify-between gap-1.5 px-2 shrink-0 select-none text-[11px]"
             style={{
-              height: 25,
+              height: 26,
               backgroundColor: 'var(--tv-bg-panel)',
               borderBottom: '1px solid var(--tv-border)',
             }}
@@ -4186,7 +4364,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                     e.stopPropagation()
                     toggleZenChartMode()
                   }}
-                  className="inline-flex items-center gap-1 h-[20px] px-2 rounded text-[11px] font-semibold cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1 min-w-[24px] min-h-[24px] h-[24px] px-2 rounded text-[11px] font-semibold cursor-pointer shrink-0"
                   style={{
                     backgroundColor: 'var(--tv-bg-elevated)',
                     border: '1px solid var(--tv-accent)',
@@ -4202,7 +4380,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               {replay?.active && !isBlindUnrevealedNow && replayQuickAsOf && (
                 <span
                   data-testid="chart-replay-pit-badge"
-                  className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded text-[11px] font-semibold shrink-0 tabular-nums"
+                  className="inline-flex items-center gap-1 h-[24px] px-1.5 rounded text-[11px] font-semibold shrink-0 tabular-nums"
                   style={{
                     backgroundColor: 'var(--tv-accent-soft)',
                     color: 'var(--tv-accent-text)',
@@ -4222,7 +4400,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 >
                   {savedNote ? (
                     <div
-                      className={`inline-flex items-center gap-1 h-[20px] px-1.5 rounded text-[11px] min-w-0 ${
+                      className={`inline-flex items-center gap-1 h-[24px] pl-1.5 pr-0.5 rounded text-[11px] min-w-0 ${
                         isMultiPane
                           ? 'max-w-[180px]'
                           : activeRealCamp || activeAutoCamp
@@ -4257,7 +4435,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         type="button"
                         data-testid="chart-sticky-plan-note-edit-btn"
                         onClick={openEditor}
-                        className="inline-flex items-center gap-0.5 px-1 py-0 rounded text-[11px] font-semibold border-0 bg-transparent cursor-pointer shrink-0"
+                        className="inline-flex items-center justify-center gap-0.5 min-w-[24px] min-h-[24px] h-[24px] px-1 py-0 rounded text-[11px] font-semibold border-0 bg-transparent cursor-pointer shrink-0"
                         style={{ color: 'var(--tv-accent-text)' }}
                         title={`Sửa ghi chú kế hoạch @${rawShort}`}
                         aria-label={`Sửa ghi chú kế hoạch ${rawShort}`}
@@ -4271,7 +4449,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                       type="button"
                       data-testid="chart-sticky-plan-note-add-btn"
                       onClick={openEditor}
-                      className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 hover:opacity-100"
+                      className="inline-flex items-center gap-1 min-w-[24px] min-h-[24px] h-[24px] px-1.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 hover:opacity-100"
                       style={{
                         backgroundColor: 'var(--tv-bg-elevated)',
                         borderColor: 'var(--tv-border)',
@@ -4280,7 +4458,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                       title={`Ghim ghi chú kế hoạch chiến thuật & đường mốc giá cho @${rawShort}`}
                       aria-label={`Thêm ghi chú kế hoạch cho ${rawShort}`}
                     >
-                      <Pin className="w-3 h-3 text-[#2962FF]" />
+                      <Pin className="w-3 h-3 text-[var(--tv-accent-text)]" />
                       <span>{isMultiPane ? `+ KH @${rawShort}` : `+ Ghi kế hoạch @${rawShort}`}</span>
                     </button>
                   )}
@@ -4316,7 +4494,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         setPlanNotePopoverOpen(false)
                         pushToast('success', `📌 Đã lưu kế hoạch @${rawShort} lên biểu đồ!`)
                       }}
-                      className="absolute top-full left-0 mt-1 z-40 w-80 rounded-md p-2.5 shadow-2xl space-y-2 text-[11px]"
+                      className="absolute top-full left-0 mt-1 z-40 w-[320px] rounded-md p-2.5 shadow-2xl space-y-2 text-[11px]"
                       style={{
                         backgroundColor: 'var(--tv-bg-elevated)',
                         border: '1px solid var(--tv-border)',
@@ -4331,7 +4509,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                           onChange={(e) =>
                             setPlanDraftStance(e.target.value as SymbolPlanNoteStance)
                           }
-                          className="px-1.5 py-0.5 rounded text-[11px] font-semibold"
+                          className="min-h-[24px] px-1.5 py-0.5 rounded text-[11px] font-semibold"
                           style={{
                             backgroundColor: 'var(--tv-bg-input)',
                             color: 'var(--tv-text-primary)',
@@ -4410,7 +4588,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                               setPlanNotePopoverOpen(false)
                               pushToast('info', `Đã gỡ kế hoạch @${rawShort}`)
                             }}
-                            className="px-2 py-1 rounded text-[11px] font-semibold border bg-transparent cursor-pointer"
+                            className="inline-flex items-center justify-center min-w-[24px] min-h-[26px] px-2.5 py-1 rounded text-[11px] font-semibold border bg-transparent cursor-pointer"
                             style={{
                               borderColor: 'var(--tv-border)',
                               color: 'var(--tv-down-text)',
@@ -4425,7 +4603,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                           <button
                             type="button"
                             onClick={() => setPlanNotePopoverOpen(false)}
-                            className="px-2 py-1 rounded text-[11px] border bg-transparent cursor-pointer"
+                            className="inline-flex items-center justify-center min-w-[24px] min-h-[26px] px-2.5 py-1 rounded text-[11px] border bg-transparent cursor-pointer"
                             style={{
                               borderColor: 'var(--tv-border)',
                               color: 'var(--tv-text-secondary)',
@@ -4435,7 +4613,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                           </button>
                           <button
                             type="submit"
-                            className="px-2.5 py-1 rounded text-[11px] font-bold bg-[#089981] text-white border-0 cursor-pointer"
+                            className="inline-flex items-center justify-center min-w-[24px] min-h-[26px] px-2.5 py-1 rounded text-[11px] font-bold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer"
                           >
                             Lưu
                           </button>
@@ -4451,7 +4629,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 {(compareTickers ?? []).map((tk, idx) => (
                   <span
                     key={tk}
-                    className="inline-flex items-center gap-0.5 h-[22px] pl-1.5 pr-0.5 rounded text-[11px] font-semibold shrink-0"
+                    className="inline-flex items-center gap-0.5 min-h-[24px] h-[24px] pl-1.5 pr-0 rounded text-[11px] font-semibold shrink-0"
                     style={{
                       backgroundColor: 'var(--tv-bg-elevated)',
                       border: `1px solid ${COMPARE_COLORS[idx % COMPARE_COLORS.length]}`,
@@ -4465,7 +4643,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         e.stopPropagation()
                         removeCompareTicker(tk, pane.slotId)
                       }}
-                      className="min-w-[22px] min-h-[22px] inline-flex items-center justify-center rounded border-0 bg-transparent p-0 cursor-pointer text-current leading-none hover:bg-[var(--tv-hover)]"
+                      className="min-w-[24px] min-h-[24px] w-[24px] h-[24px] inline-flex items-center justify-center rounded border-0 bg-transparent p-0 cursor-pointer text-current leading-none hover:bg-[var(--tv-hover)]"
                       aria-label={`Gỡ so sánh ${tk}`}
                       title={`Gỡ mã so sánh ${tk}`}
                     >
@@ -4477,7 +4655,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 {activeRealCamp && (
                   <div
                     data-testid="quick-strip-real-campaign-chip"
-                    className="inline-flex items-center gap-1.5 h-[20px] px-2 rounded text-[11px] min-w-0 max-w-[390px] xl:max-w-[560px]"
+                    className="inline-flex items-center gap-1.5 h-[24px] pl-2 pr-0.5 rounded text-[11px] min-w-0 max-w-[390px] xl:max-w-[560px]"
                     style={{
                       backgroundColor: 'var(--tv-bg-elevated)',
                       border: '1px solid var(--tv-border)',
@@ -4534,7 +4712,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                           activeRealCamp.entryDate,
                         )
                       }}
-                      className="px-1.5 py-0 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0"
+                      className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] h-[24px] px-1.5 py-0 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer shrink-0"
                       title="Đánh lại chiến dịch này trong Phòng Tập Mù Dojo"
                     >
                       🥋 Dojo
@@ -4545,7 +4723,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         e.stopPropagation()
                         inspectRealCampaignOnChart(null)
                       }}
-                      className="px-1 py-0 rounded text-[11px] border-0 bg-transparent cursor-pointer shrink-0"
+                      className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] w-[24px] h-[24px] p-0 rounded text-[11px] border-0 bg-transparent cursor-pointer shrink-0"
                       style={{ color: 'var(--tv-text-secondary)' }}
                       aria-label="Đóng ghim chiến dịch trên biểu đồ"
                       title="Đóng ghim chiến dịch"
@@ -4567,7 +4745,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   return (
                     <div
                       data-testid="quick-strip-autonomous-campaign-chip"
-                      className="inline-flex items-center gap-1.5 h-[20px] px-2 rounded text-[11px] shrink-0 tabular-nums"
+                      className="inline-flex items-center gap-1.5 h-[24px] pl-2 pr-0.5 rounded text-[11px] shrink-0 tabular-nums"
                       style={{
                         backgroundColor: 'var(--tv-bg-elevated)',
                         border: '1px solid var(--tv-border)',
@@ -4575,7 +4753,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                       }}
                       title={focusedEv.rationaleVi}
                     >
-                      <span className="font-bold text-[#2962FF]">
+                      <span className="font-bold text-[var(--tv-accent-text)]">
                         🏛️ 16 Năm #{focusedEv.seq}
                       </span>
                       <span className="font-semibold">
@@ -4602,7 +4780,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                           openLabTool('dojo_t2')
                           void startCampaignDojoBlindDrill(camp, sigTs)
                         }}
-                        className="px-1.5 py-0 rounded text-[11px] font-semibold border cursor-pointer"
+                        className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] h-[24px] px-1.5 py-0 rounded text-[11px] font-semibold border cursor-pointer"
                         style={{
                           backgroundColor: 'rgba(139, 92, 246, 0.16)',
                           borderColor: 'rgba(167, 139, 250, 0.45)',
@@ -4616,7 +4794,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         type="button"
                         disabled={focusedIdx <= 0}
                         onClick={() => stepAutonomousCampaignEvent(-1, pane.slotId)}
-                        className="px-1 py-0 rounded text-[11px] border bg-transparent cursor-pointer disabled:opacity-40"
+                        className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] w-[24px] h-[24px] p-0 rounded text-[11px] border bg-transparent cursor-pointer disabled:opacity-40"
                         style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
                         title="Bút toán trước"
                         aria-label="Bút toán trước"
@@ -4630,7 +4808,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         type="button"
                         disabled={focusedIdx >= evs.length - 1}
                         onClick={() => stepAutonomousCampaignEvent(1, pane.slotId)}
-                        className="px-1 py-0 rounded text-[11px] border bg-transparent cursor-pointer disabled:opacity-40"
+                        className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] w-[24px] h-[24px] p-0 rounded text-[11px] border bg-transparent cursor-pointer disabled:opacity-40"
                         style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
                         title="Bút toán tiếp theo"
                         aria-label="Bút toán tiếp theo"
@@ -4640,7 +4818,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                       <button
                         type="button"
                         onClick={clearAutonomousCampaignOverlay}
-                        className="px-1 py-0 rounded text-[11px] border-0 bg-transparent cursor-pointer"
+                        className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] w-[24px] h-[24px] p-0 rounded text-[11px] border-0 bg-transparent cursor-pointer"
                         style={{ color: 'var(--tv-text-secondary)' }}
                         title="Ẩn lớp phủ soi chiến dịch"
                         aria-label="Ẩn lớp phủ soi chiến dịch"
@@ -4753,12 +4931,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                     type="button"
                     data-testid="chart-sticky-plan-note-add-btn"
                     onClick={openEditor}
-                    className="inline-flex items-center gap-1 h-[22px] px-1.5 rounded text-[11px] font-semibold border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer shrink-0"
+                    className="inline-flex items-center gap-1 min-w-[24px] min-h-[24px] h-[24px] px-1.5 rounded text-[11px] font-semibold border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer shrink-0"
                     style={{ color: 'var(--tv-text-secondary)' }}
                     title={`Ghim ghi chú kế hoạch chiến thuật & đường mốc giá cho @${rawShort}`}
                     aria-label={`Thêm ghi chú kế hoạch cho ${rawShort}`}
                   >
-                    <Pin className="w-3 h-3 text-[#2962FF]" />
+                    <Pin className="w-3 h-3 text-[var(--tv-accent-text)]" />
                     <span>+ Kế hoạch @{rawShort}</span>
                   </button>
                 </div>
@@ -4834,7 +5012,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 <span className="font-semibold px-1">{ind.name}</span>
                 <button
                   type="button"
-                  className="tv-btn h-5 px-1 text-[11px]"
+                  className="tv-btn min-w-[24px] min-h-[24px] h-[24px] px-1.5 text-[11px]"
                   aria-label={`${ind.visible ? 'Ẩn' : 'Hiện'} chỉ báo ${ind.name}`}
                   onClick={() => updateIndicatorInActivePane(ind.id, { visible: !ind.visible }, pane.slotId)}
                 >
@@ -4842,7 +5020,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 </button>
                 <button
                   type="button"
-                  className="tv-btn h-5 px-1 text-[11px]"
+                  className="tv-btn min-w-[24px] min-h-[24px] h-[24px] px-1.5 text-[11px]"
                   aria-label={`Cài đặt chỉ báo ${ind.name}`}
                   onClick={() => openIndicatorSettings(pane.slotId, ind.id)}
                 >
@@ -4850,7 +5028,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 </button>
                 <button
                   type="button"
-                  className="tv-btn h-5 px-1 text-[11px]"
+                  className="tv-btn min-w-[24px] min-h-[24px] h-[24px] px-1.5 text-[11px]"
                   aria-label={`Xóa chỉ báo ${ind.name}`}
                   onClick={() => removeIndicatorFromActivePane(ind.id, pane.slotId)}
                 >
@@ -4861,7 +5039,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           </div>
         )}
 
-        {/* TradingView Sub-Pane Window Controls Overlay (`[↑] [↓] [⌄/⌃] [⤢/⤡] [✕]`, explicit `24×22px` tap targets `[P1-02]`) */}
+        {/* TradingView Sub-Pane Window Controls Overlay (`[↑] [↓] [⌄/⌃] [⤢/⤡] [✕]`, explicit `24×24px` tap targets `[P1-02]`) */}
         {subPaneBars.map((sub) => (
           /* unslop-anything-ignore clickable-div */
           <div
@@ -4887,7 +5065,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               aria-label={`Chuyển khung ${sub.name} lên trên`}
               title={`Chuyển khung ${sub.name} lên trên`}
               onClick={() => moveSubPaneIndicator(pane.slotId, sub.specId, 'up')}
-              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[24px] min-h-[24px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
               style={{ color: 'var(--tv-text-secondary)' }}
             >
               <ArrowUp aria-hidden="true" className="w-3 h-3" />
@@ -4899,7 +5077,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               aria-label={`Chuyển khung ${sub.name} xuống dưới`}
               title={`Chuyển khung ${sub.name} xuống dưới`}
               onClick={() => moveSubPaneIndicator(pane.slotId, sub.specId, 'down')}
-              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[24px] min-h-[24px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
               style={{ color: 'var(--tv-text-secondary)' }}
             >
               <ArrowDown aria-hidden="true" className="w-3 h-3" />
@@ -4934,7 +5112,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 }
                 toggleSubPaneCollapsed(pane.slotId, sub.specId)
               }}
-              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[24px] min-h-[24px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
               style={{
                 color: sub.collapsed ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
               }}
@@ -4960,7 +5138,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   : `Phóng to khung ${sub.name} 100% (⤢)`
               }
               onClick={() => toggleChartSubPaneMaximized(pane.slotId, sub.paneId)}
-              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[24px] min-h-[24px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
               style={{
                 color: sub.isMaximized ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
               }}
@@ -4977,7 +5155,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               aria-label={`Đóng khung chỉ báo ${sub.name}`}
               title={`Đóng khung chỉ báo ${sub.name} (✕)`}
               onClick={() => removeIndicatorFromActivePane(sub.specId, pane.slotId)}
-              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] hover:text-[#F23645] cursor-pointer p-0"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[24px] min-h-[24px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] hover:text-[var(--tv-down-text)] cursor-pointer p-0"
               style={{ color: 'var(--tv-text-secondary)' }}
             >
               <X aria-hidden="true" className="w-3 h-3" />
@@ -5008,6 +5186,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           const days = Math.round(Math.abs(p2.ts - p1.ts) / 86_400_000)
           const up = diff >= 0
           const accent = up ? '#089981' : '#F23645'
+          const badgeBg = up ? '#047857' : '#B91C1C'
           const prec = guessPrecision(pane.ticker).pricePrecision
           return (
             <div className="pointer-events-none absolute inset-0 z-20">
@@ -5030,7 +5209,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                     Math.max(36, containerHeightPx - 62),
                     Math.max(8, top + height + 6),
                   ),
-                  backgroundColor: accent,
+                  backgroundColor: badgeBg,
                   color: '#FFFFFF',
                 }}
               >
@@ -5207,7 +5386,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         e.stopPropagation()
                         setActiveInterval('1D', pane.slotId)
                       }}
-                      className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer"
+                      className="inline-flex items-center justify-center min-w-[24px] min-h-[26px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer"
                     >
                       Chuyển về Khung Ngày (1D)
                     </button>
@@ -5221,7 +5400,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                           chartRef.current?.resetData()
                         })
                       }}
-                      className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#089981] hover:opacity-90 text-white border-0 cursor-pointer"
+                      className="inline-flex items-center justify-center min-w-[24px] min-h-[26px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer"
                     >
                       Tắt Chế độ Ngoại tuyến &amp; Tải nến
                     </button>
@@ -5232,7 +5411,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         e.stopPropagation()
                         chartRef.current?.resetData()
                       }}
-                      className="tv-btn h-6 px-2.5 text-[11px]"
+                      className="tv-btn min-w-[24px] min-h-[26px] h-[26px] px-2.5 text-[11px]"
                     >
                       Thử tải lại nến
                     </button>
@@ -5253,7 +5432,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             style={
               candlePaneAnchor.mainBottomPx > 40
                 ? {
-                    top: `${Math.max(36, candlePaneAnchor.mainBottomPx - 26)}px`,
+                    top: `${Math.max(36, candlePaneAnchor.mainBottomPx - 28)}px`,
                     right: `${candlePaneAnchor.yAxisWidthPx + 10}px`,
                   }
                 : undefined
@@ -5280,7 +5459,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                     e.stopPropagation()
                     togglePaneVnBands(pane.slotId)
                   }}
-                  className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] h-[24px] px-1.5 py-0 rounded font-semibold border cursor-pointer whitespace-nowrap"
                   style={{
                     backgroundColor: effectiveShowVnBands
                       ? 'color-mix(in srgb, var(--tv-vn-ceil) 18%, var(--tv-bg-panel))'
@@ -5317,7 +5496,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                     e.stopPropagation()
                     togglePanePositionPlanLines(pane.slotId)
                   }}
-                  className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] h-[24px] px-1.5 py-0 rounded font-semibold border cursor-pointer whitespace-nowrap"
                   style={{
                     backgroundColor: effectiveShowPositionPlanLines
                       ? 'color-mix(in srgb, #089981 18%, var(--tv-bg-panel))'
@@ -5345,7 +5524,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   const latest = corpEvents[corpEvents.length - 1]
                   setActiveCorpEvent((prev) => (prev ? null : latest))
                 }}
-                className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer tabular-nums"
+                className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] h-[24px] px-1.5 py-0 rounded font-semibold border cursor-pointer tabular-nums"
                 style={{
                   backgroundColor: 'var(--tv-bg-panel)',
                   borderColor: 'var(--tv-border)',
@@ -5362,7 +5541,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 e.stopPropagation()
                 togglePaneAdjustment(pane.slotId)
               }}
-              className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer tracking-wide"
+              className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] h-[24px] px-1.5 py-0 rounded font-semibold border cursor-pointer tracking-wide"
               style={{
                 backgroundColor:
                   curAdj === 'splits'
@@ -5427,7 +5606,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   </span>
                   <button
                     type="button"
-                    className="border-0 bg-transparent cursor-pointer text-[var(--tv-text-secondary)]"
+                    aria-label="Đóng bảng sự kiện quyền"
+                    className="inline-flex items-center justify-center min-w-[24px] min-h-[24px] w-[24px] h-[24px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-secondary)] p-0"
                     onClick={() => setActiveCorpEvent(null)}
                   >
                     ×
@@ -5443,7 +5623,11 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                       const isS = k === 'S' || k === 'SPLIT'
                       const isE = k === 'E' || k === 'EARNINGS'
                       const tag = isS ? 'S' : isE ? 'E' : 'D'
-                      const color = isS ? '#AB47BC' : isE ? '#2962FF' : '#089981'
+                      const color = isS
+                        ? 'var(--tv-purple-text)'
+                        : isE
+                          ? 'var(--tv-accent-text)'
+                          : 'var(--tv-up-text)'
                       return (
                         <button
                           key={`${ts}_${idx}`}

@@ -857,7 +857,7 @@ export const AutonomousInspectorTab: React.FC = () => {
             style={{
               backgroundColor: cycleFilter === 'ALL' ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
               borderColor: cycleFilter === 'ALL' ? 'var(--tv-accent)' : 'var(--tv-border)',
-              color: cycleFilter === 'ALL' ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+              color: cycleFilter === 'ALL' ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
             }}
           >
             16Y {bundle ? fmtSignedPct(bundle.totalReturnPct, 1) : ''}
@@ -879,7 +879,7 @@ export const AutonomousInspectorTab: React.FC = () => {
                 style={{
                   backgroundColor: active ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
                   borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
-                  color: active ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+                  color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
                 }}
               >
                 <span className="font-semibold">{CYCLE_SHORT_LABELS[cs.cycleCode] ?? cs.cycleCode}</span>
@@ -1281,11 +1281,11 @@ export const AutonomousInspectorTab: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setScaleMode('log')}
-                className="px-1.5 py-0.5 rounded border cursor-pointer text-[11px] font-semibold"
+                className="min-h-[24px] px-1.5 py-0.5 rounded border cursor-pointer text-[11px] font-semibold"
                 style={{
                   backgroundColor: scaleMode === 'log' ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: scaleMode === 'log' ? 'var(--tv-accent)' : 'var(--tv-border)',
-                  color: scaleMode === 'log' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                  color: scaleMode === 'log' ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                 }}
               >
                 Thang Log
@@ -1293,11 +1293,11 @@ export const AutonomousInspectorTab: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setScaleMode('vnd')}
-                className="px-1.5 py-0.5 rounded border cursor-pointer text-[11px] font-semibold"
+                className="min-h-[24px] px-1.5 py-0.5 rounded border cursor-pointer text-[11px] font-semibold"
                 style={{
                   backgroundColor: scaleMode === 'vnd' ? 'var(--tv-accent-soft)' : 'transparent',
                   borderColor: scaleMode === 'vnd' ? 'var(--tv-accent)' : 'var(--tv-border)',
-                  color: scaleMode === 'vnd' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                  color: scaleMode === 'vnd' ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                 }}
               >
                 VND Tuyến tính

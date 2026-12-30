@@ -254,7 +254,7 @@ export const HelpAndGuideModal: React.FC = () => {
                 setCompanionCard('plan')
                 setHelpGuideModalOpen(false)
               }}
-              className="flex items-center gap-1 px-2.5 py-1 rounded font-semibold bg-[#089981] text-white border-0 cursor-pointer"
+              className="min-h-[26px] flex items-center gap-1 px-2.5 py-1 rounded font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer"
             >
               <Compass className="w-3.5 h-3.5 shrink-0" />
               <span>Về Hôm Nay</span>
@@ -266,7 +266,7 @@ export const HelpAndGuideModal: React.FC = () => {
                 setUiMode('pro')
                 setHelpGuideModalOpen(false)
               }}
-              className="flex items-center gap-1 px-2.5 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+              className="min-h-[26px] flex items-center gap-1 px-2.5 py-1 rounded font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
             >
               <LineChart className="w-3.5 h-3.5 shrink-0" />
               <span>Mở Phân Tích &amp; Lọc Mã</span>

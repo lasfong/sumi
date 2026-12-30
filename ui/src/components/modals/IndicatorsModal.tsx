@@ -143,7 +143,7 @@ export const IndicatorsModal: React.FC = () => {
             className="text-[11px] px-1.5 py-0 rounded font-medium"
             style={{
               backgroundColor: item.category === 'QMV Cốt lõi' ? 'var(--tv-accent-soft)' : 'var(--tv-bg-elevated)',
-              color: item.category === 'QMV Cốt lõi' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+              color: item.category === 'QMV Cốt lõi' ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
             }}
           >
             {item.isMain ? 'Chính' : 'Phụ'} · {item.name}
@@ -180,7 +180,7 @@ export const IndicatorsModal: React.FC = () => {
       </div>
       <button
         type="button"
-        className="flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer shrink-0"
+        className="inline-flex items-center justify-center gap-1 min-w-[24px] min-h-[26px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer shrink-0"
         onClick={() =>
           addIndicatorToActivePane({
             name: item.name,
@@ -278,7 +278,7 @@ export const IndicatorsModal: React.FC = () => {
         >
           {signatureItems.length > 0 && (
             <div className="pb-1.5 mb-1 border-b" style={{ borderColor: 'var(--tv-border)' }}>
-              <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-bold uppercase tracking-wider text-[#089981]">
+              <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-bold uppercase tracking-wider text-[var(--tv-up-text)]">
                 ★ Chỉ Báo Đặc Trưng Sumi v4 — Zero-Config ({signatureItems.length})
               </div>
               {signatureItems.map(renderCatalogRow)}
@@ -287,7 +287,7 @@ export const IndicatorsModal: React.FC = () => {
 
           {yumekoItems.length > 0 && (
             <div className="pb-1.5 mb-1 border-b" style={{ borderColor: 'var(--tv-border)' }}>
-              <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-bold uppercase tracking-wider text-[#089981]">
+              <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-bold uppercase tracking-wider text-[var(--tv-up-text)]">
                 BCTC PIT 59-Cột &amp; Yumeko QMV Blackbox ({yumekoItems.length})
               </div>
               {yumekoItems.map(renderCatalogRow)}
@@ -296,7 +296,7 @@ export const IndicatorsModal: React.FC = () => {
 
           {coreItems.length > 0 && (
             <>
-              <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-bold uppercase tracking-wider text-[#2962FF]">
+              <div className="px-2.5 pt-1 pb-0.5 text-[11px] font-bold uppercase tracking-wider text-[var(--tv-accent-text)]">
                 Trụ cột Kỹ thuật QMV ({coreItems.length})
               </div>
               {coreItems.map(renderCatalogRow)}
@@ -374,7 +374,7 @@ export const IndicatorsModal: React.FC = () => {
                     <div className="flex items-center gap-0.5 shrink-0">
                       <button
                         type="button"
-                        className="tv-icon-btn w-6 h-6"
+                        className="tv-icon-btn min-w-[24px] min-h-[24px] !w-[24px] !h-[24px]"
                         onClick={() => {
                           setIndicatorsModalOpen(false)
                           openIndicatorSettings(activePane.slotId, ind.id)
@@ -386,7 +386,7 @@ export const IndicatorsModal: React.FC = () => {
                       {ind.calcParams.length > 0 && (
                         <button
                           type="button"
-                          className="tv-icon-btn w-6 h-6"
+                          className="tv-icon-btn min-w-[24px] min-h-[24px] !w-[24px] !h-[24px]"
                           onClick={() => (isEditing ? setEditingId(null) : startEdit(ind.id, ind.calcParams))}
                           title="Chỉnh nhanh tham số"
                         >
@@ -395,7 +395,7 @@ export const IndicatorsModal: React.FC = () => {
                       )}
                       <button
                         type="button"
-                        className="tv-icon-btn w-6 h-6"
+                        className="tv-icon-btn min-w-[24px] min-h-[24px] !w-[24px] !h-[24px]"
                         onClick={() => updateIndicatorInActivePane(ind.id, { visible: !ind.visible })}
                         title={ind.visible ? 'Ẩn chỉ báo' : 'Hiện chỉ báo'}
                       >
@@ -403,7 +403,7 @@ export const IndicatorsModal: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        className="tv-icon-btn w-6 h-6 hover:text-[#F23645]"
+                        className="tv-icon-btn min-w-[24px] min-h-[24px] !w-[24px] !h-[24px] hover:text-[var(--tv-down-text)]"
                         onClick={() => removeIndicatorFromActivePane(ind.id)}
                         title="Xóa chỉ báo"
                       >
@@ -439,7 +439,7 @@ export const IndicatorsModal: React.FC = () => {
                       </div>
                       <button
                         type="button"
-                        className="w-full py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                        className="w-full min-h-[26px] py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
                         onClick={() => commitEdit(ind.id)}
                       >
                         Áp dụng tham số

@@ -101,14 +101,14 @@ export function heatTileStyle(
   if (theme === 'light') {
     if (mode === 'flow') {
       if (buyFlowPct >= 68) return { backgroundColor: '#047857', color: '#FFFFFF' }
-      if (buyFlowPct >= 56) return { backgroundColor: '#D1FAE5', color: '#065F46' }
+      if (buyFlowPct >= 56) return { backgroundColor: '#D1FAE5', color: '#064E3B' }
       if (buyFlowPct <= 32) return { backgroundColor: '#C81E1E', color: '#FFFFFF' }
       if (buyFlowPct <= 44) return { backgroundColor: '#FEE2E2', color: '#991B1B' }
       return { backgroundColor: '#E2E8F0', color: '#1E293B' }
     }
     if (changePct >= 6.5) return { backgroundColor: '#7E22CE', color: '#FFFFFF' } // Trần tím VN
     if (changePct >= 2.5) return { backgroundColor: '#047857', color: '#FFFFFF' }
-    if (changePct > 0.05) return { backgroundColor: '#D1FAE5', color: '#065F46' }
+    if (changePct > 0.05) return { backgroundColor: '#D1FAE5', color: '#064E3B' }
     if (changePct <= -6.5) return { backgroundColor: '#0E7490', color: '#FFFFFF' } // Sàn xanh lơ VN
     if (changePct <= -2.5) return { backgroundColor: '#C81E1E', color: '#FFFFFF' }
     if (changePct < -0.05) return { backgroundColor: '#FEE2E2', color: '#991B1B' }
@@ -684,15 +684,15 @@ export const MarketBreadthRrgTab: React.FC = () => {
                 color:
                   bb.exposureCode === '0/3'
                     ? theme === 'light'
-                      ? '#B91C1C'
-                      : '#F87171'
+                      ? '#991B1B'
+                      : '#FF7A85'
                     : bb.exposureCode === '3/3'
                       ? theme === 'light'
-                        ? '#047857'
-                        : '#10B981'
+                        ? '#064E3B'
+                        : '#34D399'
                       : theme === 'light'
-                        ? '#1D4ED8'
-                        : '#60A5FA',
+                        ? '#1E3A8A'
+                        : '#82AAFF',
               }}
               title={`${bb.headlineVi}${nb?.leadingBallId ? ` · Bóng dẫn dắt: ${nb.leadingBallId}` : ''}`}
             >
@@ -704,8 +704,8 @@ export const MarketBreadthRrgTab: React.FC = () => {
             <>
               <span>
                 <span style={{ color: 'var(--tv-text-secondary)' }}>Tăng/Giảm: </span>
-                <strong style={{ color: 'var(--tv-up)' }}>{snap.advancers}</strong>/
-                <strong style={{ color: 'var(--tv-down)' }}>{snap.decliners}</strong>
+                <strong style={{ color: 'var(--tv-up-text)' }}>{snap.advancers}</strong>/
+                <strong style={{ color: 'var(--tv-down-text)' }}>{snap.decliners}</strong>
                 <span style={{ color: 'var(--tv-text-secondary)' }}> ({snap.unchanged})</span>
               </span>
               <span>
@@ -718,7 +718,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
               </span>
               <span>
                 <span style={{ color: 'var(--tv-text-secondary)' }}>Dòng tiền Mua: </span>
-                <strong style={{ color: snap.money_flow_buy_pct >= 50 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+                <strong style={{ color: snap.money_flow_buy_pct >= 50 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                   {snap.money_flow_buy_pct.toFixed(1)}%
                 </strong>
                 <span style={{ color: 'var(--tv-text-secondary)' }}>

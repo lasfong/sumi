@@ -12,7 +12,7 @@ export function buildIndicatorTooltipFeatures(
   visible = true,
 ): TooltipFeatureStyle[] {
   const isDark = theme === 'dark'
-  const color = isDark ? '#8A8E9B' : '#5D606B'
+  const color = isDark ? '#9498A4' : '#4B5563'
   const activeColor = isDark ? '#FFFFFF' : '#131722'
   const activeBg = isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(19, 23, 34, 0.09)'
   const eyePath = visible
@@ -107,7 +107,7 @@ export function buildSuperchartsStyles(
   const gridColor = isDark ? 'rgba(42, 46, 57, 0.55)' : 'rgba(209, 212, 220, 0.72)'
   const borderColor = isDark ? '#2A2E39' : '#D6DAE3'
   const textPrimary = isDark ? '#D1D4DC' : '#131722'
-  const textSecondary = isDark ? '#787B86' : '#5D606B'
+  const textSecondary = isDark ? '#9498A4' : '#4B5563'
   const crosshairBg = isDark ? '#363A45' : '#434651'
   const crosshairLine = isDark ? '#787B86' : '#8A8E9B'
 

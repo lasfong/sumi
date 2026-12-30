@@ -84,7 +84,7 @@ function createSumiV4FlowCtxProxy(
   shiftRightPx: number,
   suppressHudPill = false,
 ): CanvasRenderingContext2D {
-  const hudRowY = 30
+  const hudRowY = 32
   return new Proxy(ctx, {
     get(target, prop) {
       if (prop === 'measureText') {
