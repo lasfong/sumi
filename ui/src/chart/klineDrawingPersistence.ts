@@ -35,6 +35,9 @@ export type UndoEntry =
   | { kind: 'deleted'; record: SavedDrawingRecord }
   | { kind: 'modified'; before: SavedDrawingRecord; after: SavedDrawingRecord }
 
+export const SUMI_DRAWING_UNDO_EVENT = 'sumi:drawing-undo'
+export const SUMI_DRAWING_REDO_EVENT = 'sumi:drawing-redo'
+
 export const MULTI_PANE_INTERVALS: IntervalKey[] = ['15m', '1h', '4h', '1D', '1W']
 
 export function resolveEffectiveTimezone(
@@ -691,6 +694,13 @@ export type WeeklyScenarioOverlaySpec =
       }
     }
 
+export function formatCompactWeekCode(weekId: string | null | undefined): string {
+  const raw = (weekId ?? '').trim()
+  if (!raw) return 'Tuần'
+  const m = /(W\d{1,2})\b/i.exec(raw)
+  return m ? m[1]!.toUpperCase() : raw
+}
+
 /**
  * Pure builder for `WeeklyScenarioPlanV1` price zones on `1D` & `30m` charts (`200`-bar EOD store & intraday):
  * - Uses value-only horizontal coordinates (`x: 0..bounding.width`) so overlays work identically on `200`-bar EOD
@@ -722,6 +732,18 @@ export function buildWeeklyScenarioPlanOverlaySpecs(params: {
   const k =
     isAdj && splitFactorK && Number.isFinite(splitFactorK) && splitFactorK > 0 ? splitFactorK : 1
   const fmtPx = (v: number) => `${Math.round(v).toLocaleString('en-US')}đ`
+  const fmtCompactK = (v: number) => {
+    if (Math.abs(v) < 1_000) return `${Math.round(v)}`
+    const kv = v / 1_000
+    return Number.isInteger(Math.round(kv * 10) / 10)
+      ? `${Math.round(kv)}`
+      : `${(Math.round(kv * 10) / 10).toFixed(1)}`
+  }
+  const fmtBandRange = (lo: number, hi: number) =>
+    Math.min(lo, hi) >= 1_000
+      ? `${fmtCompactK(lo)}–${fmtCompactK(hi)}k`
+      : `${fmtPx(lo)}–${fmtPx(hi)}`
+  const wk = formatCompactWeekCode(plan.week_id)
   const out: WeeklyScenarioOverlaySpec[] = []
 
   if (
@@ -740,7 +762,7 @@ export function buildWeeklyScenarioPlanOverlaySpecs(params: {
         lock: true,
         points: [{ value: loPlot }, { value: hiPlot }],
         extendData: {
-          label: `🎯 KH ${plan.week_id} · Mua Chạm 2 (${focus.tranche_fraction_label}): ${fmtPx(focus.second_touch_buy_low_vnd)}–${fmtPx(focus.second_touch_buy_high_vnd)}`,
+          label: `KH ${wk} · Mua ${fmtBandRange(focus.second_touch_buy_low_vnd, focus.second_touch_buy_high_vnd)}`,
           borderColor: '#089981',
           fillColor: 'rgba(8, 153, 129, 0.13)',
           badgeBgColor: '#089981',
@@ -754,7 +776,7 @@ export function buildWeeklyScenarioPlanOverlaySpecs(params: {
         lock: true,
         points: [{ value: loPlot }],
         extendData: {
-          label: `🎯 KH ${plan.week_id} · Mua Chạm 2 (${focus.tranche_fraction_label}): ${fmtPx(focus.second_touch_buy_low_vnd)}`,
+          label: `KH ${wk} · Mua ${fmtPx(focus.second_touch_buy_low_vnd)}`,
           color: '#089981',
           dashed: false,
         },
@@ -770,7 +792,7 @@ export function buildWeeklyScenarioPlanOverlaySpecs(params: {
       lock: true,
       points: [{ value: focus.stop_loss_vnd * k }],
       extendData: {
-        label: `🛡️ KH ${plan.week_id} · SL Kịch bản (${fmtPx(focus.stop_loss_vnd)})`,
+        label: `KH ${wk} · SL ${fmtPx(focus.stop_loss_vnd)}`,
         color: '#F23645',
         dashed: true,
       },
@@ -787,7 +809,7 @@ export function buildWeeklyScenarioPlanOverlaySpecs(params: {
         lock: true,
         points: [{ value: tpHaircut * k }, { value: focus.raw_consensus_tp_vnd * k }],
         extendData: {
-          label: `🏁 KH ${plan.week_id} · Chốt lời (-1/3): ${fmtPx(tpHaircut)} (gốc ${fmtPx(focus.raw_consensus_tp_vnd)})`,
+          label: `KH ${wk} · TP ${fmtBandRange(tpHaircut, focus.raw_consensus_tp_vnd)}`,
           borderColor: '#2962FF',
           fillColor: 'rgba(41, 98, 255, 0.11)',
           badgeBgColor: '#2962FF',
@@ -801,7 +823,7 @@ export function buildWeeklyScenarioPlanOverlaySpecs(params: {
         lock: true,
         points: [{ value: tpHaircut * k }],
         extendData: {
-          label: `🏁 KH ${plan.week_id} · Chốt lời (-1/3): ${fmtPx(tpHaircut)}`,
+          label: `KH ${wk} · TP ${fmtPx(tpHaircut)}`,
           color: '#2962FF',
           dashed: false,
         },
@@ -821,7 +843,7 @@ export function buildWeeklyScenarioPlanOverlaySpecs(params: {
       lock: true,
       points: [{ value: focus.rebalance_t0_sell_resist_vnd * k }],
       extendData: {
-        label: `🔄 KH ${plan.week_id} · Bán trả T+0 (${fmtPx(focus.rebalance_t0_sell_resist_vnd)})`,
+        label: `KH ${wk} · T+0 ${fmtPx(focus.rebalance_t0_sell_resist_vnd)}`,
         color: '#FF9800',
         dashed: true,
       },

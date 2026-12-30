@@ -23,8 +23,8 @@ use sumi_agent_memory::{
     SkillEvolutionProposal, SkillLedgerEvent, SkillViewDto, SumiAgentMemoryStore,
     SumiSkillCuratorTelemetry, WfoValidationInput, build_offline_companion_response,
     classify_companion_intent, current_sumi_boot_instance_id, default_agent_brain_dir,
-    is_canonical_sumi_skill, normalize_companion_session_key, sha256_str, utc_ms_to_ict_datetime,
-    validate_explicit_companion_session_key,
+    is_canonical_sumi_skill, normalize_companion_session_key, sanitize_companion_reply_markdown,
+    sha256_str, utc_ms_to_ict_datetime, validate_explicit_companion_session_key,
 };
 use sumi_cli::agent_tools::{
     AutonomousDojoSparringReport, HumanVsAgentArenaReport, build_advisor_context_and_diagnosis,
@@ -32,7 +32,8 @@ use sumi_cli::agent_tools::{
     run_autonomous_dojo_sparring,
 };
 use sumi_core::backtest::{
-    BacktestConfig, BacktestRunOptions, WalkForwardConfig, run_walk_forward_validation,
+    BacktestConfig, BacktestRunOptions, StrategyPresetKind, WalkForwardConfig, WalkForwardReport,
+    run_walk_forward_validation,
 };
 use sumi_core::data::Timeframe;
 use tauri::{Emitter, State};
@@ -878,12 +879,13 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
             .map(|r| format!("{}\n\n", r.injected_context_xml))
             .unwrap_or_default();
         let diag_serialized = serde_json::to_string(&diag_json).unwrap_or_default();
+        let clean_vi_presentation_rule = "Quy tắc trình bày bắt buộc: Tuyệt đối KHÔNG in tên biến lập trình tiếng Anh/camelCase/snake_case từ JSON ra màn hình (như pullbackEndedTrigger, active123Bo, diamondConfluence, recommendedStopLoss, box20SupportLow, beneishStatus, exempt_financial, splits_vnd); phải dịch 100% sang nhãn giao dịch tiếng Việt tự nhiên và trình bày bảng Markdown đúng chuẩn GFM (`| Cột | Giá trị |`).";
         let user_turn = format!(
-            "{blind_guard_header}{steer_section}{personal_ctx_section}Ngữ cảnh biểu đồ hiện tại (`< 6 KB` từ `sumi-core`):\n```json\n{diag_serialized}\n```\n\nCâu hỏi của Chủ nhân: {}",
+            "{blind_guard_header}{steer_section}{personal_ctx_section}Ngữ cảnh biểu đồ hiện tại (`< 6 KB` từ `sumi-core`):\n```json\n{diag_serialized}\n```\n\n{clean_vi_presentation_rule}\n\nCâu hỏi của Chủ nhân: {}",
             input.prompt
         );
         let delta_turn = format!(
-            "{blind_guard_header}Câu hỏi tiếp nối của Chủ nhân (trên cùng ngữ cảnh biểu đồ & danh mục đã gửi ở lượt trước): {}",
+            "{blind_guard_header}{clean_vi_presentation_rule}\n\nCâu hỏi tiếp nối của Chủ nhân (trên cùng ngữ cảnh biểu đồ & danh mục đã gửi ở lượt trước): {}",
             input.prompt
         );
         let effective_as_of_or_bar = advisor_ctx_opt
@@ -1073,7 +1075,7 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
     }
     let _ = turn_was_cancelled;
 
-    let resp = final_resp.unwrap_or_else(|| {
+    let mut resp = final_resp.unwrap_or_else(|| {
         let final_offline_md = if let Some(ref note) = acp_error_note {
             format!("> **⚠️ Thông báo chuyển dự phòng ACP:** {note}\n\n{offline_md}")
         } else {
@@ -1099,6 +1101,7 @@ pub async fn agent_chat_turn_cmd<R: tauri::Runtime>(
             assistant_message_id: persisted_assistant_id.clone(),
         }
     });
+    resp.reply_markdown = sanitize_companion_reply_markdown(&resp.reply_markdown);
 
     // Persist non-blind daily companion conversation turns into `companion_chat_messages`
     if !blind_masked {
@@ -1659,6 +1662,364 @@ pub async fn agent_view_skill_cmd(
     .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
+const MIN_WFO_SKILL_OOS_TRADES: usize = 30;
+const MAX_WFO_BASKET_SYMBOLS: usize = 12;
+const WFO_SKILL_INITIAL_CAPITAL_VND: f64 = 500_000_000.0;
+
+/// Representative `QMV Core / VN30` liquid sector leaders used to expand OOS sample size (`N >= 30`)
+/// when a single equity ticker (`activePane.ticker`, e.g. `HOSE:FPT`) produces `< 30` 5-Fold OOS trades.
+const QMV_CORE_WFO_REPRESENTATIVE_BASKET: &[&str] = &[
+    "HOSE:FPT", "HOSE:VCB", "HOSE:HPG", "HOSE:SSI", "HOSE:MBB", "HOSE:ACB", "HOSE:MWG", "HOSE:DGC",
+    "HOSE:VNM", "HOSE:TCB", "HOSE:CTG", "HOSE:GMD",
+];
+
+fn run_single_symbol_5fold_wfo(
+    store: &sumi_data::SqliteMarketStore,
+    sym: &sumi_data::types::SymbolKey,
+    preset: StrategyPresetKind,
+    candles: &[sumi_core::model::Candle],
+) -> WalkForwardReport {
+    let mut cfg = BacktestConfig::for_qmv_playbook(preset, WFO_SKILL_INITIAL_CAPITAL_VND);
+    sumi_cli::agent_tools::attach_vn_daily_context_from_store(
+        Some(store),
+        sym,
+        Timeframe::D1,
+        candles,
+        None,
+        &mut cfg,
+    );
+    run_walk_forward_validation(
+        sym.ticker(),
+        Timeframe::D1,
+        candles,
+        &cfg,
+        WalkForwardConfig {
+            fold_count: 5,
+            ..WalkForwardConfig::default()
+        },
+        BacktestRunOptions::default(),
+    )
+}
+
+fn compute_equal_weight_basket_oos_max_dd_pct(reports: &[(String, WalkForwardReport)]) -> f64 {
+    if reports.len() <= 1 {
+        return reports
+            .first()
+            .map_or(0.0, |(_, r)| r.stitched_oos_tearsheet.max_drawdown_pct);
+    }
+    let mut events: Vec<(i64, usize, f64)> = Vec::new();
+    for (s_idx, (_, rep)) in reports.iter().enumerate() {
+        for pt in &rep.stitched_oos_curve {
+            events.push((pt.timestamp, s_idx, pt.equity));
+        }
+    }
+    if events.is_empty() {
+        return reports
+            .iter()
+            .map(|(_, r)| r.stitched_oos_tearsheet.max_drawdown_pct)
+            .sum::<f64>()
+            / (reports.len() as f64);
+    }
+    events.sort_by_key(|(ts, s_idx, _)| (*ts, *s_idx));
+
+    let m = reports.len();
+    let mut slot_equities = vec![WFO_SKILL_INITIAL_CAPITAL_VND; m];
+    let mut peak_total = WFO_SKILL_INITIAL_CAPITAL_VND * (m as f64);
+    let mut max_dd_pct = 0.0_f64;
+
+    let mut idx = 0usize;
+    while idx < events.len() {
+        let cur_ts = events[idx].0;
+        while idx < events.len() && events[idx].0 == cur_ts {
+            let (_, s_idx, eq) = events[idx];
+            if eq.is_finite() && eq >= 0.0 {
+                slot_equities[s_idx] = eq;
+            }
+            idx += 1;
+        }
+        let total_eq: f64 = slot_equities.iter().sum();
+        if total_eq > peak_total {
+            peak_total = total_eq;
+        } else if peak_total > 1.0e-9 {
+            let dd = ((peak_total - total_eq) / peak_total) * 100.0;
+            if dd > max_dd_pct {
+                max_dd_pct = dd;
+            }
+        }
+    }
+    max_dd_pct
+}
+
+fn compute_pooled_basket_wfe_pct(reports: &[(String, WalkForwardReport)]) -> f64 {
+    if reports.len() == 1 {
+        return reports[0].1.wfe_pct.unwrap_or(0.0);
+    }
+    let mut is_rates = Vec::new();
+    let mut weighted_oos_rate_sum = 0.0_f64;
+    let mut total_oos_bars = 0_usize;
+
+    for (_, rep) in reports {
+        for fold in &rep.folds {
+            let is_bars = fold.is_end_bar.saturating_sub(fold.is_start_bar).max(1);
+            let is_ratio =
+                (fold.is_tearsheet.final_equity / WFO_SKILL_INITIAL_CAPITAL_VND).max(0.0);
+            if is_ratio > 0.0 {
+                is_rates.push(is_ratio.powf(1.0 / (is_bars as f64)) - 1.0);
+            } else {
+                is_rates.push(-1.0);
+            }
+        }
+        if let Some(first_oos) = rep.first_oos_bar_index {
+            let oos_bars = rep.total_bars.saturating_sub(first_oos);
+            if oos_bars > 0 {
+                let oos_ratio = (rep.stitched_oos_tearsheet.final_equity
+                    / WFO_SKILL_INITIAL_CAPITAL_VND)
+                    .max(0.0);
+                let oos_rate = if oos_ratio > 0.0 {
+                    oos_ratio.powf(1.0 / (oos_bars as f64)) - 1.0
+                } else {
+                    -1.0
+                };
+                weighted_oos_rate_sum += oos_rate * (oos_bars as f64);
+                total_oos_bars += oos_bars;
+            }
+        }
+    }
+
+    let mean_is_rate = if is_rates.is_empty() {
+        0.0
+    } else {
+        is_rates.iter().sum::<f64>() / (is_rates.len() as f64)
+    };
+    let mean_oos_rate = if total_oos_bars > 0 {
+        weighted_oos_rate_sum / (total_oos_bars as f64)
+    } else {
+        0.0
+    };
+
+    if mean_is_rate > 1.0e-9 {
+        (mean_oos_rate / mean_is_rate) * 100.0
+    } else {
+        let finite_wfes: Vec<f64> = reports
+            .iter()
+            .filter_map(|(_, r)| r.wfe_pct.filter(|v| v.is_finite()))
+            .collect();
+        if finite_wfes.is_empty() {
+            0.0
+        } else {
+            finite_wfes.iter().sum::<f64>() / (finite_wfes.len() as f64)
+        }
+    }
+}
+
+pub(crate) fn propose_wfo_skill_with_basket_expansion(
+    mkt_db: &std::path::Path,
+    data_dir: &std::path::Path,
+    skill_name: &str,
+    ticker: &str,
+    playbook: &str,
+    patch_markdown: &str,
+) -> DesktopResult<SkillEvolutionProposal> {
+    let sym = parse_symbol_key_flexible(ticker).map_err(DesktopError::Validation)?;
+    let store = sumi_data::SqliteMarketStore::open(mkt_db)?;
+    let (candles, _) =
+        sumi_cli::agent_tools::load_causal_candles(Some(&store), &sym, "1D", None, 1_800);
+    if candles.len() < 150 {
+        return Err(DesktopError::Validation(
+            "Cần tối thiểu 150 phiên lịch sử để chạy kiểm định WFO 5-Fold cho kỹ năng mới"
+                .to_owned(),
+        ));
+    }
+
+    let preset = parse_preset_flexible(playbook);
+    let primary_wf = run_single_symbol_5fold_wfo(&store, &sym, preset, &candles);
+    let primary_oos_trades = primary_wf
+        .stitched_oos_trades
+        .len()
+        .max(primary_wf.stitched_oos_tearsheet.num_trades);
+
+    let mut reports: Vec<(String, WalkForwardReport)> = vec![(sym.ticker(), primary_wf)];
+    let mut seen_bare_symbols: HashSet<String> = HashSet::from([sym.symbol.to_ascii_uppercase()]);
+
+    if primary_oos_trades < MIN_WFO_SKILL_OOS_TRADES && !sym.symbol.contains("VN30F") {
+        let mut candidate_tickers: Vec<String> = QMV_CORE_WFO_REPRESENTATIVE_BASKET
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        if let Ok(local_syms) = store.search_local_symbols("", None, 48) {
+            for item in local_syms {
+                if item.market_type != "index" && !item.symbol.contains("VN30F") {
+                    candidate_tickers.push(item.ticker);
+                }
+            }
+        }
+
+        let mut cumulative_oos_trades = primary_oos_trades;
+        for cand_raw in candidate_tickers {
+            if reports.len() >= MAX_WFO_BASKET_SYMBOLS {
+                break;
+            }
+            if reports.len() >= 10 && cumulative_oos_trades >= MIN_WFO_SKILL_OOS_TRADES {
+                break;
+            }
+            let Ok(cand_sym) = parse_symbol_key_flexible(&cand_raw) else {
+                continue;
+            };
+            if !seen_bare_symbols.insert(cand_sym.symbol.to_ascii_uppercase()) {
+                continue;
+            }
+            let (cand_candles, _) = sumi_cli::agent_tools::load_causal_candles(
+                Some(&store),
+                &cand_sym,
+                "1D",
+                None,
+                1_800,
+            );
+            if cand_candles.len() < 150 {
+                continue;
+            }
+            let cand_wf = run_single_symbol_5fold_wfo(&store, &cand_sym, preset, &cand_candles);
+            if cand_wf.folds.len() < 5 {
+                continue;
+            }
+            let cand_trades = cand_wf
+                .stitched_oos_trades
+                .len()
+                .max(cand_wf.stitched_oos_tearsheet.num_trades);
+            cumulative_oos_trades += cand_trades;
+            reports.push((cand_sym.ticker(), cand_wf));
+        }
+    }
+
+    let basket_expanded = reports.len() > 1;
+    let basket_symbols: Vec<String> = reports.iter().map(|(tk, _)| tk.clone()).collect();
+    let sample_trades: usize = reports
+        .iter()
+        .map(|(_, r)| {
+            r.stitched_oos_trades
+                .len()
+                .max(r.stitched_oos_tearsheet.num_trades)
+        })
+        .sum();
+    let total_oos_trade_vec_len: usize = reports
+        .iter()
+        .map(|(_, r)| r.stitched_oos_trades.len())
+        .sum();
+    let winning_oos_trades: usize = reports
+        .iter()
+        .flat_map(|(_, r)| &r.stitched_oos_trades)
+        .filter(|t| t.net_pnl > 0.0)
+        .count();
+    let oos_win_rate_pct = if total_oos_trade_vec_len > 0 {
+        (winning_oos_trades as f64 / total_oos_trade_vec_len as f64) * 100.0
+    } else {
+        reports[0].1.stitched_oos_tearsheet.win_rate_pct
+    };
+
+    let gross_profit: f64 = reports
+        .iter()
+        .flat_map(|(_, r)| &r.stitched_oos_trades)
+        .filter(|t| t.net_pnl > 0.0)
+        .map(|t| t.net_pnl)
+        .sum();
+    let gross_loss: f64 = reports
+        .iter()
+        .flat_map(|(_, r)| &r.stitched_oos_trades)
+        .filter(|t| t.net_pnl < 0.0)
+        .map(|t| t.net_pnl.abs())
+        .sum();
+    let oos_profit_factor = if !basket_expanded {
+        reports[0]
+            .1
+            .stitched_oos_tearsheet
+            .profit_factor
+            .unwrap_or(if gross_profit > 0.0 { 9.99 } else { 0.0 })
+    } else if gross_loss > 1.0e-9 {
+        gross_profit / gross_loss
+    } else if gross_profit > 0.0 {
+        9.99
+    } else {
+        0.0
+    };
+
+    let oos_max_dd_pct = compute_equal_weight_basket_oos_max_dd_pct(&reports);
+    let worst_symbol_oos_max_dd_pct = reports
+        .iter()
+        .map(|(_, r)| r.stitched_oos_tearsheet.max_drawdown_pct)
+        .fold(0.0_f64, f64::max);
+    let wfe_pct = compute_pooled_basket_wfe_pct(&reports);
+    let plateau_profitable_pct = reports
+        .iter()
+        .map(|(_, r)| r.plateau.profitable_variants_pct)
+        .sum::<f64>()
+        / (reports.len() as f64);
+    let profitable_folds: usize = reports.iter().map(|(_, r)| r.profitable_folds).sum();
+    let total_evaluated_folds: usize = reports.iter().map(|(_, r)| r.folds.len()).sum();
+
+    let hypothesis_title = if basket_expanded {
+        format!(
+            "WFO 5-Fold {} trên {} + rổ đại diện ({} mã, N={} lệnh OOS) cho kỹ năng `{skill_name}`",
+            playbook_short_code(preset),
+            sym.ticker(),
+            reports.len(),
+            sample_trades
+        )
+    } else {
+        format!(
+            "WFO 5-Fold {} trên {} cho kỹ năng `{skill_name}`",
+            playbook_short_code(preset),
+            sym.ticker()
+        )
+    };
+
+    let verdict_label = if sample_trades >= MIN_WFO_SKILL_OOS_TRADES
+        && wfe_pct >= 50.0
+        && oos_profit_factor >= 1.05
+        && plateau_profitable_pct >= 65.0
+    {
+        "WFO ROBUST"
+    } else {
+        reports[0].1.verdict.label()
+    };
+
+    let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(data_dir)), None)
+        .map_err(|e| DesktopError::Internal(e.to_string()))?;
+    let now_ms = Utc::now().timestamp_millis();
+    let wfo_rec = mem
+        .register_wfo_validation_run(WfoValidationInput {
+            wfo_run_id: None,
+            hypothesis_title,
+            playbook_id: playbook_short_code(preset).to_owned(),
+            sample_trades,
+            folds: 5,
+            wfe_pct,
+            oos_profit_factor,
+            oos_max_dd_pct,
+            plateau_profitable_pct,
+            evidence_json: serde_json::json!({
+                "symbol": sym.ticker(),
+                "basketExpanded": basket_expanded,
+                "basketSymbols": basket_symbols,
+                "primarySymbolOosTrades": primary_oos_trades,
+                "aggregateOosTrades": sample_trades,
+                "aggregateOosWinRatePct": oos_win_rate_pct,
+                "aggregateOosProfitFactor": oos_profit_factor,
+                "aggregateOosMaxDdPct": oos_max_dd_pct,
+                "worstSymbolOosMaxDdPct": worst_symbol_oos_max_dd_pct,
+                "verdict": verdict_label,
+                "profitableFolds": profitable_folds,
+                "totalEvaluatedFolds": total_evaluated_folds,
+                "plateauProfitablePct": plateau_profitable_pct,
+            })
+            .to_string(),
+            created_at_ms: now_ms,
+        })
+        .map_err(|e| DesktopError::Validation(e.to_string()))?;
+
+    mem.propose_skill_evolution(skill_name, &wfo_rec.wfo_run_id, patch_markdown, now_ms)
+        .map_err(|e| DesktopError::Validation(e.to_string()))
+}
+
 #[tauri::command]
 pub async fn agent_propose_wfo_skill_cmd(
     state: State<'_, AppState>,
@@ -1670,70 +2031,14 @@ pub async fn agent_propose_wfo_skill_cmd(
     let mkt_db = state.market_store.path().to_path_buf();
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        let sym = parse_symbol_key_flexible(&ticker).map_err(DesktopError::Validation)?;
-        let store = sumi_data::SqliteMarketStore::open(&mkt_db)?;
-        let (candles, _) =
-            sumi_cli::agent_tools::load_causal_candles(Some(&store), &sym, "1D", None, 1_800);
-        if candles.len() < 150 {
-            return Err(DesktopError::Validation(
-                "Cần tối thiểu 150 phiên lịch sử để chạy kiểm định WFO 5-Fold cho kỹ năng mới"
-                    .to_owned(),
-            ));
-        }
-
-        let preset = parse_preset_flexible(&playbook);
-        let mut cfg = BacktestConfig::for_qmv_playbook(preset, 500_000_000.0);
-        sumi_cli::agent_tools::attach_vn_daily_context_from_store(
-            Some(&store),
-            &sym,
-            Timeframe::D1,
-            &candles,
-            None,
-            &mut cfg,
-        );
-        let wf = run_walk_forward_validation(
-            sym.ticker(),
-            Timeframe::D1,
-            &candles,
-            &cfg,
-            WalkForwardConfig {
-                fold_count: 5,
-                ..WalkForwardConfig::default()
-            },
-            BacktestRunOptions::default(),
-        );
-
-        let mem = SumiAgentMemoryStore::open(&default_agent_brain_dir(Some(&data_dir)), None)
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
-        let now_ms = Utc::now().timestamp_millis();
-        let wfo_rec = mem
-            .register_wfo_validation_run(WfoValidationInput {
-                wfo_run_id: None,
-                hypothesis_title: format!(
-                    "WFO 5-Fold {} trên {} cho kỹ năng `{skill_name}`",
-                    playbook_short_code(preset),
-                    sym.ticker()
-                ),
-                playbook_id: playbook_short_code(preset).to_owned(),
-                sample_trades: wf.stitched_oos_tearsheet.num_trades,
-                folds: 5,
-                wfe_pct: wf.wfe_pct.unwrap_or(0.0),
-                oos_profit_factor: wf.stitched_oos_tearsheet.profit_factor.unwrap_or(0.0),
-                oos_max_dd_pct: wf.stitched_oos_tearsheet.max_drawdown_pct,
-                plateau_profitable_pct: wf.plateau.profitable_variants_pct,
-                evidence_json: serde_json::json!({
-                    "symbol": sym.ticker(),
-                    "verdict": wf.verdict.label(),
-                    "profitableFolds": wf.profitable_folds,
-                    "plateauProfitablePct": wf.plateau.profitable_variants_pct,
-                })
-                .to_string(),
-                created_at_ms: now_ms,
-            })
-            .map_err(|e| DesktopError::Validation(e.to_string()))?;
-
-        mem.propose_skill_evolution(&skill_name, &wfo_rec.wfo_run_id, &patch_markdown, now_ms)
-            .map_err(|e| DesktopError::Validation(e.to_string()))
+        propose_wfo_skill_with_basket_expansion(
+            &mkt_db,
+            &data_dir,
+            &skill_name,
+            &ticker,
+            &playbook,
+            &patch_markdown,
+        )
     })
     .await
     .map_err(|e| DesktopError::Internal(e.to_string()))?
@@ -2024,5 +2329,109 @@ mod tests {
         let sessions = mem.list_companion_chat_sessions(20).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].message_count, 2);
+    }
+
+    #[test]
+    fn p1_08_propose_wfo_skill_auto_expands_representative_qmv_basket_when_single_symbol_has_under_30_oos_trades()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let mkt_path = tmp.path().join("sumi_market.db");
+        let store = sumi_data::SqliteMarketStore::open(&mkt_path).unwrap();
+
+        let start_days = sumi_core::data::days_from_civil(2019, 1, 2);
+        let build_wave_bars = |base_px: f64, phase_shift: f64| -> Vec<sumi_data::types::OhlcvBar> {
+            (0..1_250_i64)
+                .map(|i| {
+                    let t = i as f64;
+                    // Realistic ~150-bar medium-term trend cycles (~4-6 clean OOS trend-following trades per symbol: < 30 alone, >= 35 across 10-stock QMV Core basket)
+                    let trend = base_px * (1.0 + 0.0025 * t);
+                    let cycle = trend * 0.16 * ((t * 0.042) + phase_shift).sin();
+                    let close = (trend + cycle).max(12_000.0);
+                    sumi_data::types::OhlcvBar::new(
+                        (start_days + i) * 86_400_000,
+                        close * 0.997,
+                        close * 1.009,
+                        close * 0.993,
+                        close,
+                        3_500_000.0,
+                    )
+                })
+                .collect()
+        };
+
+        let patch_md = "---\ndescription: Kỹ năng lọc nhịp hồi tiết cung nhóm dẫn dắt QMV Core\n---\n\
+                        # Kỹ Năng Kiểm Định Rổ QMV Core\n\
+                        - Luôn đặt Stop-Loss cấu trúc dưới Flip-Zone / Keylevel và tuân thủ hộp số 9 Quả Bóng.\n";
+
+        // 1. Seed ONLY `HOSE:FPT` -> single symbol produces < 30 OOS trades -> cleanly rejected with Vietnamese error (no "validation error:")
+        let fpt_key = sumi_data::types::SymbolKey::new("HOSE", "FPT").unwrap();
+        store
+            .upsert_bars(
+                &sumi_data::types::SeriesKey::new(
+                    &fpt_key,
+                    sumi_data::types::Interval::D1,
+                    sumi_data::types::Adjustment::Splits,
+                ),
+                &build_wave_bars(50_000.0, 0.0),
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+
+        let single_err = super::propose_wfo_skill_with_basket_expansion(
+            &mkt_path,
+            tmp.path(),
+            "qmv-core-pullback-discipline",
+            "HOSE:FPT",
+            "sma_ema",
+            patch_md,
+        )
+        .expect_err("single symbol with < 30 OOS trades and empty basket must reject small sample");
+        let err_str = single_err.to_string();
+        assert!(
+            err_str.starts_with("Chưa đạt cổng kiểm định WFO:")
+                && !err_str.contains("validation error"),
+            "Expected clean Vietnamese WFO gate rejection message, got: {err_str}"
+        );
+
+        // 2. Seed remaining representative `QMV Core / VN30` leaders in `market_db` -> auto-expands to N >= 30 OOS trades and passes!
+        let peer_leaders = [
+            ("VCB", 72_000.0, 0.3),
+            ("HPG", 26_000.0, 0.6),
+            ("SSI", 30_000.0, 0.9),
+            ("MBB", 24_000.0, 1.2),
+            ("ACB", 25_000.0, 1.5),
+            ("MWG", 52_000.0, 1.8),
+            ("DGC", 88_000.0, 2.1),
+            ("VNM", 66_000.0, 2.4),
+            ("TCB", 34_000.0, 2.7),
+        ];
+        for (tk, base_px, shift) in peer_leaders {
+            let sk = sumi_data::types::SymbolKey::new("HOSE", tk).unwrap();
+            store
+                .upsert_bars(
+                    &sumi_data::types::SeriesKey::new(
+                        &sk,
+                        sumi_data::types::Interval::D1,
+                        sumi_data::types::Adjustment::Splits,
+                    ),
+                    &build_wave_bars(base_px, shift),
+                    "seed",
+                    Some(true),
+                )
+                .unwrap();
+        }
+
+        let proposal = super::propose_wfo_skill_with_basket_expansion(
+            &mkt_path,
+            tmp.path(),
+            "qmv-core-pullback-discipline",
+            "HOSE:FPT",
+            "sma_ema",
+            patch_md,
+        )
+        .expect("multi-symbol QMV Core basket expansion must aggregate N >= 30 OOS trades and pass WFO gate");
+        assert_eq!(proposal.skill_name, "qmv-core-pullback-discipline");
+        assert_eq!(proposal.status, "pending_human");
     }
 }

@@ -151,22 +151,23 @@ export const TopDownContextStrip: React.FC = () => {
   return (
     <div
       aria-label="Ngữ cảnh QMV Top-Down từ Yumeko"
-      className="flex items-center justify-between gap-2 px-2 shrink-0 overflow-hidden select-none text-[11px] tabular-nums"
+      className="relative z-20 flex items-center justify-between gap-1.5 px-2 shrink-0 overflow-visible select-none text-[11px] tabular-nums"
       style={{
-        height: 26,
+        minHeight: 30,
+        height: 30,
         backgroundColor: 'var(--tv-bg-panel)',
         borderBottom: '1px solid var(--tv-border)',
         color: 'var(--tv-text-secondary)',
       }}
     >
-      <div className="flex items-center gap-2 flex-1 min-w-0 overflow-x-auto no-scrollbar whitespace-nowrap">
+      <div className="flex items-center gap-1.5 flex-1 min-w-0 overflow-hidden whitespace-nowrap">
         <button
           type="button"
           onClick={() => setRightTab('yumeko')}
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
+          className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
           style={{
             backgroundColor: yumekoStatus?.available ? 'rgba(8, 153, 129, 0.16)' : 'rgba(251, 192, 45, 0.14)',
-            color: yumekoStatus?.available ? '#089981' : 'var(--tv-warn-text)',
+            color: yumekoStatus?.available ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
           }}
           title={
             yumekoStatus?.available
@@ -181,7 +182,7 @@ export const TopDownContextStrip: React.FC = () => {
         {replay?.active && effectiveAsOf && (
           <span
             data-testid="topdown-replay-pit-badge"
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold shrink-0"
+            className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded font-semibold shrink-0"
             style={{
               backgroundColor: 'var(--tv-accent-soft)',
               color: 'var(--tv-accent-text)',
@@ -192,59 +193,74 @@ export const TopDownContextStrip: React.FC = () => {
           </span>
         )}
 
-        {/* 3-Scenario Weekend Plan Active Badge (PIT <= effectiveAsOf) */}
+        {/* 3-Scenario Weekend Plan Active Badge (PIT <= effectiveAsOf) — truncated cleanly with 320px hover detail popover */}
         {weeklyPlan && activeBranch && (
-          <button
-            type="button"
-            data-testid="topdown-weekly-scenario-badge"
-            onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
-            style={{
-              backgroundColor:
-                activeBranch.scenario_code === 'bull'
-                  ? 'rgba(8, 153, 129, 0.16)'
-                  : activeBranch.scenario_code === 'risk_off'
-                    ? 'rgba(242, 54, 69, 0.16)'
-                    : 'rgba(251, 192, 45, 0.16)',
-              color:
-                activeBranch.scenario_code === 'bull'
-                  ? '#089981'
-                  : activeBranch.scenario_code === 'risk_off'
-                    ? '#F23645'
-                    : 'var(--tv-warn-text)',
-            }}
-            title={`${weeklyPlan.title_vi} (${weeklyPlan.status === 'sealed' ? `Niêm phong #${weeklyPlan.plan_sha256.slice(0, 8)}` : 'Bản nháp'}) · ${activeBranch.vnindex_trigger_vi} · ${activeBranch.tm_ts_mbz_trigger_vi}`}
-          >
-            <span>
-              {weeklyPlan.week_id} {activeBranch.badge_vi}
-            </span>
-            <span>
-              · ≤{Math.round(activeBranch.max_equity_exposure_pct)}%/{activeBranch.max_slots}mã
-            </span>
-            {activeBranch.forbid_breakout_entries && <span>· Cấm BO</span>}
-            {focusSymPlan ? (
-              <span>
-                · @{focusSymPlan.symbol}{' '}
-                {focusSymPlan.second_touch_buy_low_vnd && focusSymPlan.second_touch_buy_high_vnd
-                  ? `Chạm 2: ${Math.round(focusSymPlan.second_touch_buy_low_vnd).toLocaleString('en-US')}–${Math.round(focusSymPlan.second_touch_buy_high_vnd).toLocaleString('en-US')}đ`
-                  : formatWeeklyFocusRoleTagVi(focusSymPlan.role_tag)}
+          <div className="group/weekly relative flex items-center min-w-0 shrink">
+            <button
+              type="button"
+              data-testid="topdown-weekly-scenario-badge"
+              onClick={() => setRightTab('yumeko')}
+              className="inline-flex items-center gap-1 min-h-[26px] max-w-[195px] min-[1440px]:max-w-[270px] 2xl:max-w-[390px] min-w-0 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer"
+              style={{
+                backgroundColor:
+                  activeBranch.scenario_code === 'bull'
+                    ? 'rgba(8, 153, 129, 0.16)'
+                    : activeBranch.scenario_code === 'risk_off'
+                      ? 'rgba(242, 54, 69, 0.16)'
+                      : 'rgba(251, 192, 45, 0.16)',
+                color:
+                  activeBranch.scenario_code === 'bull'
+                    ? 'var(--tv-up-text)'
+                    : activeBranch.scenario_code === 'risk_off'
+                      ? 'var(--tv-down-text)'
+                      : 'var(--tv-warn-text)',
+              }}
+              title={`${weeklyPlan.title_vi} (${weeklyPlan.status === 'sealed' ? `Niêm phong #${weeklyPlan.plan_sha256.slice(0, 8)}` : 'Bản nháp'}) · ${activeBranch.vnindex_trigger_vi} · ${activeBranch.tm_ts_mbz_trigger_vi}`}
+            >
+              <span className="truncate">
+                {weeklyPlan.week_id} {activeBranch.badge_vi} · ≤{Math.round(activeBranch.max_equity_exposure_pct)}%/{activeBranch.max_slots}mã
+                {activeBranch.forbid_breakout_entries ? ' · Cấm BO' : ''}
+                {focusSymPlan
+                  ? ` · @${focusSymPlan.symbol} ${
+                      focusSymPlan.second_touch_buy_low_vnd && focusSymPlan.second_touch_buy_high_vnd
+                        ? `Chạm 2: ${Math.round(focusSymPlan.second_touch_buy_low_vnd).toLocaleString('en-US')}–${Math.round(focusSymPlan.second_touch_buy_high_vnd).toLocaleString('en-US')}đ`
+                        : formatWeeklyFocusRoleTagVi(focusSymPlan.role_tag)
+                    }`
+                  : rotationDt1Plan
+                    ? ` · @${rotationDt1Plan.rotate_to_dt1_symbol} ${rotationDt1Plan.tranche_label || 'Dịch ngồi 1/3'} (DT1)`
+                    : activeSymBare && !isMarketIndexTicker
+                      ? ' · Ngoài KH'
+                      : ''}
               </span>
-            ) : rotationDt1Plan ? (
-              <span>
-                · @{rotationDt1Plan.rotate_to_dt1_symbol} {rotationDt1Plan.tranche_label || 'Dịch ngồi 1/3'} (DT1)
-              </span>
-            ) : (
-              activeSymBare && !isMarketIndexTicker && <span>· Ngoài KH</span>
-            )}
-          </button>
+            </button>
+            <div
+              className="hidden group-hover/weekly:block group-focus-within/weekly:block pointer-events-none absolute left-0 top-[28px] w-[320px] rounded-md p-2.5 shadow-2xl z-50 whitespace-normal space-y-1 text-[11px]"
+              style={{
+                backgroundColor: 'var(--tv-bg-elevated)',
+                border: '1px solid var(--tv-border)',
+                color: 'var(--tv-text-primary)',
+              }}
+            >
+              <div className="font-bold">
+                {weeklyPlan.week_id} · {weeklyPlan.title_vi}
+              </div>
+              <div style={{ color: 'var(--tv-text-secondary)' }}>
+                {activeBranch.badge_vi} · Trần {Math.round(activeBranch.max_equity_exposure_pct)}% NAV ({activeBranch.max_slots} mã)
+                {activeBranch.forbid_breakout_entries ? ' · Cấm mua Breakout' : ''}
+              </div>
+              <div style={{ color: 'var(--tv-text-secondary)' }}>
+                Kích hoạt: {activeBranch.vnindex_trigger_vi} · {activeBranch.tm_ts_mbz_trigger_vi}
+              </div>
+            </div>
+          </div>
         )}
 
-        {/* VM01 Market Sentiment & BBM */}
+        {/* VM01 Market Sentiment & BBM — `shrink-0` so "VM01 Sent ... BBM5 ..." NEVER truncates to "VM01 Se..." */}
         {vm01 && (vm01.marketSentiment !== null || vm01.marketBbm05 !== null) && (
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] shrink-0"
+            className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] shrink-0"
             style={{ color: 'var(--tv-text-primary)' }}
             title="VM01: Tâm lý & Chu kỳ Dòng tiền Thị trường (Yumeko Blackbox)"
           >
@@ -253,7 +269,7 @@ export const TopDownContextStrip: React.FC = () => {
             </span>
             {vm01.marketSentiment !== null && <span>Sent {vm01.marketSentiment.toFixed(1)}</span>}
             {vm01.marketBbm05 !== null && (
-              <span style={{ color: vm01.marketBbm05 >= 0 ? 'var(--tv-up)' : 'var(--tv-down)' }}>
+              <span style={{ color: vm01.marketBbm05 >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)' }}>
                 BBM5 {vm01.marketBbm05.toFixed(1)}
               </span>
             )}
@@ -264,23 +280,23 @@ export const TopDownContextStrip: React.FC = () => {
         {isFormulaTicker ? (
           <span
             data-testid="topdown-formula-pill"
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold shrink-0"
+            className="inline-flex items-center gap-1 min-h-[26px] min-w-0 shrink px-1.5 py-0.5 rounded font-semibold"
             style={{
               backgroundColor: 'var(--tv-accent-soft)',
-              color: 'var(--tv-accent)',
+              color: 'var(--tv-accent-text)',
             }}
             title="Biểu đồ tổng hợp tỷ số / chênh lệch OHLCV — tự động ẩn thông số riêng lẻ của mã cũ"
           >
-            <span>📐 Biểu đồ Công thức Tỷ số / Spread ({activeTickerRaw})</span>
+            <span className="truncate">📐 Biểu đồ Công thức Tỷ số / Spread ({activeTickerRaw})</span>
           </span>
         ) : (
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded border-0 cursor-pointer shrink-0"
             style={{
               backgroundColor: isReal ? 'rgba(8, 153, 129, 0.13)' : 'rgba(251, 192, 45, 0.12)',
-              color: isReal ? '#089981' : 'var(--tv-warn-text)',
+              color: isReal ? 'var(--tv-up-text)' : 'var(--tv-warn-text)',
             }}
             title={
               isReal
@@ -290,9 +306,11 @@ export const TopDownContextStrip: React.FC = () => {
           >
             <span className="font-semibold">{isReal ? '✓ QMV Gốc' : '⚡ BB Nội bộ'}</span>
             {bb?.tmc != null && <span>TMC {bb.tmc.toFixed(1)}</span>}
-            {bb?.dspi != null && <span>· DSPI {bb.dspi.toFixed(1)}</span>}
+            {bb?.dspi != null && (
+              <span className="hidden min-[1440px]:inline">· DSPI {bb.dspi.toFixed(1)}</span>
+            )}
             {bb?.moneyInToday && (
-              <span className="px-1 rounded text-[11px] font-bold bg-[#089981] text-white">TIỀN VÀO</span>
+              <span className="px-1 rounded text-[11px] font-bold bg-[#047857] text-white">TIỀN VÀO</span>
             )}
           </button>
         )}
@@ -302,7 +320,7 @@ export const TopDownContextStrip: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] shrink-0"
+            className="hidden min-[1360px]:inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded border-0 bg-transparent cursor-pointer hover:bg-[var(--tv-hover)] shrink-0"
             style={{ color: 'var(--tv-text-primary)' }}
             title={`DN01 CSTC kỳ ${latestVal.period}`}
           >
@@ -310,7 +328,9 @@ export const TopDownContextStrip: React.FC = () => {
               DN01
             </span>
             {latestVal.pe !== null && <span>P/E {latestVal.pe.toFixed(1)}</span>}
-            {latestVal.pb !== null && <span>· P/B {latestVal.pb.toFixed(2)}</span>}
+            {latestVal.pb !== null && (
+              <span className="hidden min-[1480px]:inline">· P/B {latestVal.pb.toFixed(2)}</span>
+            )}
           </button>
         )}
 
@@ -320,7 +340,7 @@ export const TopDownContextStrip: React.FC = () => {
             type="button"
             data-testid="topdown-dm01-holding-pill"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1 min-h-[26px] min-w-0 shrink max-w-[175px] 2xl:max-w-none px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer"
             style={{
               backgroundColor: 'rgba(8, 153, 129, 0.18)',
               color: 'var(--tv-up-text)',
@@ -328,7 +348,7 @@ export const TopDownContextStrip: React.FC = () => {
             title={`DM01 Vị thế đang nắm giữ (SHA-256 ${holding.sha256Verified ? 'OK' : 'WARN'}) · ${holding.quantity.toLocaleString('en-US')} cp`}
           >
             <Briefcase className="w-3 h-3 shrink-0" />
-            <span className="2xl:hidden">
+            <span className="2xl:hidden truncate">
               Giữ {holding.weightPct.toFixed(1)}% ({holding.unrealizedPnlPct >= 0 ? '+' : ''}
               {holding.unrealizedPnlPct.toFixed(1)}%)
             </span>
@@ -337,7 +357,7 @@ export const TopDownContextStrip: React.FC = () => {
               {holding.unrealizedPnlPct.toFixed(1)}%)
             </span>
             {holding.sha256Verified && (
-              <span className="px-1 rounded text-[11px] font-bold bg-[#089981]/20">
+              <span className="px-1 rounded text-[11px] font-bold bg-[#089981]/20 shrink-0">
                 <span className="2xl:hidden">DM01 ✓</span>
                 <span className="hidden 2xl:inline">DM01 · SHA-256 ✓</span>
               </span>
@@ -348,35 +368,35 @@ export const TopDownContextStrip: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightTab('yumeko')}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
+            className="hidden min-[1400px]:inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded font-semibold border-0 cursor-pointer shrink-0"
             style={{
               backgroundColor: 'var(--tv-accent-soft)',
-              color: 'var(--tv-accent)',
+              color: 'var(--tv-accent-text)',
             }}
             title={`DM01 Watchlist Yumeko (${wl.strategyTag}): ${wl.note}`}
           >
-            <Star className="w-3 h-3" />
+            <Star className="w-3 h-3 shrink-0" />
             <span>Theo dõi ★</span>
           </button>
         )}
         {yumekoLoading && <span className="text-[11px] opacity-70 shrink-0">Đang nạp...</span>}
       </div>
 
-      {/* Right controls: PIT `as_of` Date Lock + 1-click KT01 Verdict Export (`BUG-V32-006` shrink-0 pl-2) */}
+      {/* Right controls: PIT `as_of` Date Lock + 1-click KT01 Verdict Export (`BUG-V32-006` shrink-0 pl-1.5) */}
       <div
-        className="flex items-center gap-1.5 shrink-0 pl-2"
+        className="flex items-center gap-1.5 shrink-0 pl-1.5"
         style={{ borderLeft: '1px solid var(--tv-border)' }}
       >
         <label className="inline-flex items-center gap-1" title="Khóa mốc Point-in-Time as_of đồng bộ với Yumeko">
           <CalendarClock className="w-3 h-3 shrink-0" />
-          <span className="text-[11px]">as_of:</span>
+          <span className="hidden xl:inline text-[11px]">as_of:</span>
           <select
             aria-label="Khóa ngày chốt as_of Point-in-Time"
             value={yumekoAsOf ?? ''}
             onChange={(e) => setYumekoAsOf(e.target.value || null)}
-            className="px-1.5 py-0 rounded text-[11px] cursor-pointer"
+            className="min-w-[26px] min-h-[26px] max-w-[126px] 2xl:max-w-none px-1.5 py-0 rounded text-[11px] cursor-pointer"
             style={{
-              height: 19,
+              height: 26,
               backgroundColor: effectiveAsOf ? 'var(--tv-accent-soft)' : 'var(--tv-bg-input)',
               color: effectiveAsOf ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
               border: `1px solid ${effectiveAsOf ? 'var(--tv-accent)' : 'var(--tv-border)'}`,
@@ -400,11 +420,11 @@ export const TopDownContextStrip: React.FC = () => {
           type="button"
           disabled={exportingKt01}
           onClick={() => void exportActiveKt01Verdict(true)}
-          className="inline-flex items-center gap-1 px-2 py-0 rounded font-semibold border-0 cursor-pointer text-white bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-60"
-          style={{ height: 19 }}
+          className="inline-flex items-center gap-1 min-w-[26px] min-h-[26px] px-2 py-0 rounded font-semibold border-0 cursor-pointer text-white bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-60 whitespace-nowrap"
+          style={{ height: 26 }}
           title="Đánh giá & xuất gói bằng chứng kỹ thuật KT01 (JSON + Markdown có SHA-256) trả về Yumeko / agy acp"
         >
-          {exportingKt01 ? <CheckCircle2 className="w-3 h-3" /> : <FileCheck2 className="w-3 h-3" />}
+          {exportingKt01 ? <CheckCircle2 className="w-3 h-3 shrink-0" /> : <FileCheck2 className="w-3 h-3 shrink-0" />}
           <span>{exportingKt01 ? 'Đang xuất...' : 'Lưu KT01'}</span>
         </button>
       </div>

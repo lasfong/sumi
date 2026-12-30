@@ -1148,7 +1148,7 @@ impl SumiAgentMemoryStore {
                 intent: CompanionIntentKind::PreTradeSymbolCheck,
                 injected_context_xml: String::new(),
                 offline_reply_markdown:
-                    "Chế độ Thi Mù Dojo (`SUMI_BLIND_LOCK=1`): Dữ liệu danh mục & lịch sử cá nhân được khóa kín để bảo vệ bài kiểm tra khách quan."
+                    "Chế độ Thi Mù Dojo: Dữ liệu danh mục & lịch sử cá nhân được khóa kín để bảo vệ bài kiểm tra khách quan."
                         .to_owned(),
                 action_chips: Vec::new(),
                 referenced_skills: vec!["unified-qmv-pa-synthesis".to_owned()],
@@ -1201,12 +1201,12 @@ impl SumiAgentMemoryStore {
             CompanionIntentKind::RealPortfolioShield => {
                 let shield = self.evaluate_personal_holding_shield(market_store, &as_of)?;
                 let mut md = format!(
-                    "### 💼 Khiên Bảo Vệ Danh Mục (`as_of = {}`)\n\n",
+                    "### 💼 Khiên Bảo Vệ Danh Mục (Tính đến `{}`)\n\n",
                     shield.as_of
                 );
                 if !shield.synced {
                     md.push_str(&format!(
-                        "- {}\n- Hệ thống sử dụng quyền chỉ đọc an toàn `personal:read` (tự động mượn phiên `0-Login` của `Yumeko` nếu sẵn có).\n",
+                        "- {}\n- Hệ thống vận hành ở chế độ chỉ đọc an toàn (tự động mượn phiên `0-Login` của `Yumeko` nếu sẵn có).\n",
                         shield.summary_vi
                     ));
                 } else {
@@ -1218,21 +1218,28 @@ impl SumiAgentMemoryStore {
                         shield.min_cash_buffer_pct,
                         shield.summary_vi
                     ));
-                    for item in shield.holdings.iter().take(8) {
-                        md.push_str(&format!(
-                            "- **`{}`** (`{:.0}` CP · Giá vốn `{:.0}đ` · Lãi/Lỗ `{:+.1}%`): {}\n",
-                            item.symbol,
-                            item.quantity,
-                            item.avg_cost_vnd,
-                            item.unrealized_pnl_pct,
-                            item.shield_note_vi
-                        ));
+                    if !shield.holdings.is_empty() {
+                        md.push_str(
+                            "| Mã | Khối lượng | Giá vốn | Lãi/Lỗ | Khuyến nghị bảo vệ |\n",
+                        );
+                        md.push_str("| --- | --- | --- | --- | --- |\n");
+                        for item in shield.holdings.iter().take(8) {
+                            md.push_str(&format!(
+                                "| **{}** | {:.0} CP | {:.0}đ | {:+.1}% | {} |\n",
+                                escape_gfm_table_cell(&item.symbol),
+                                item.quantity,
+                                item.avg_cost_vnd,
+                                item.unrealized_pnl_pct,
+                                escape_gfm_table_cell(&item.shield_note_vi)
+                            ));
+                        }
                     }
                 }
                 md.push_str(&format!(
                     "\n- **🦊 Phản biện Cáo:** Trần vĩ mô `9 Quả Bóng` hiện tại là **`{nine_ball_ceiling}`**{} — tuyệt đối không mua nhồi bình quân giá xuống vào mã đang dưới `Keylevel`.",
                     if guard_change_alert { " (BÁO ĐỘNG ĐỎ ĐỔI GÁC)" } else { "" }
                 ));
+                md = sanitize_companion_reply_markdown(&md);
 
                 let mut chips = vec![CompanionActionChipDto {
                     chip_id: "chip_focus_pf".to_owned(),
@@ -1284,7 +1291,7 @@ impl SumiAgentMemoryStore {
                 } else {
                     md.push_str(&format!(
                         "- **Tổng quan:** `{}` chiến dịch cổ phiếu/ETF (`{}` đã đóng, `{}` đang mở; tách riêng `{}` lệnh Chứng quyền `CW`).\n\
-                         - **Tỷ lệ tuân thủ quy tắc:** `{:.1}%` · **Tổng học phí rò rỉ kỷ luật (`Quarantine`):** **`-{:.1} triệu VND`** · **Tiền lỡ sóng chốt non (`M05`):** `{:.1} triệu VND`.\n\
+                         - **Tỷ lệ tuân thủ quy tắc:** `{:.1}%` · **Tổng học phí rò rỉ kỷ luật (vào sai quy tắc):** **`-{:.1} triệu VND`** · **Tiền lỡ sóng chốt non (`M05`):** `{:.1} triệu VND`.\n\
                          - **Xu hướng tiến bộ:** {}\n\n#### Top Căn Bệnh Chiếm Phần Lớn Học Phí Của Bạn:\n",
                         fp.total_equity_campaigns,
                         fp.closed_campaigns_count,
@@ -1295,9 +1302,10 @@ impl SumiAgentMemoryStore {
                         fp.total_missed_upside_m05_vnd / 1_000_000.0,
                         fp.improvement_trend_vi
                     ));
-                    for b in fp.top_mistakes.iter().take(3) {
+                    for (idx, b) in fp.top_mistakes.iter().take(3).enumerate() {
                         md.push_str(&format!(
-                            "1. **`{}` — {}:** `{}` chiến dịch (thua `{}/{}` · thiệt hại **`-{:.1} triệu VND`**{}).\n   - *Thuốc đặc trị:* {}\n",
+                            "{}. **`{}` — {}:** `{}` chiến dịch (thua `{}/{}` · thiệt hại **`-{:.1} triệu VND`**{}).\n   - *Thuốc đặc trị:* {}\n",
+                            idx + 1,
                             b.short_code,
                             b.title_vi,
                             b.campaign_count,
@@ -1312,6 +1320,7 @@ impl SumiAgentMemoryStore {
                         ));
                     }
                 }
+                md = sanitize_companion_reply_markdown(&md);
 
                 let mut chips = vec![CompanionActionChipDto {
                     chip_id: "chip_mirror".to_owned(),
@@ -1393,6 +1402,12 @@ impl SumiAgentMemoryStore {
 
                 let mut md = String::new();
                 if let Some(rem) = &scheduled_rem {
+                    let channels_vi = rem
+                        .channels
+                        .iter()
+                        .map(|c| format_reminder_channel_vi(c))
+                        .collect::<Vec<_>>()
+                        .join(" + ");
                     md.push_str(&format!(
                         "### ⏰ Đã Đặt Lịch Nhắc Kỷ Luật Thành Công!\n\n\
                          - **Nội dung:** {}\n\
@@ -1405,7 +1420,7 @@ impl SumiAgentMemoryStore {
                             .map_or_else(String::new, |s| format!(" · Mã: **`{s}`**")),
                         rem.trigger_price_vnd
                             .map_or_else(String::new, |p| format!(" · Mốc giá: **`{p:.0}đ`**")),
-                        rem.channels.join(" + ")
+                        channels_vi
                     ));
                 }
 
@@ -1428,6 +1443,7 @@ impl SumiAgentMemoryStore {
                         dojo.prompt_vi
                     ));
                 }
+                md = sanitize_companion_reply_markdown(&md);
 
                 let mut chips = vec![CompanionActionChipDto {
                     chip_id: "chip_chk".to_owned(),
@@ -1485,14 +1501,31 @@ impl SumiAgentMemoryStore {
                 let cash_vnd = ws_opt.as_ref().map_or(nav_vnd, |w| w.cash_vnd);
                 let slot_pct = guard.max_symbol_allocation_pct.min(12.5);
                 let slot_budget_vnd = (nav_vnd * (slot_pct / 100.0)).min(cash_vnd * 0.95);
+                let severity_vi = format_guard_severity_vi(&guard.severity);
+                let clean_banner = clean_guard_banner_markdown_vi(&guard.banner_markdown_vi);
 
                 let mut md = format!(
-                    "### 🛡️ Còi Gác Cổng Ký Ức Cho Mã `{}` (`{}`)\n\n{}\n\n\
-                     - **Sức mua tham chiếu:** `NAV {:.1} triệu VND` · Tiền mặt `{:.1} triệu VND` -> Ngân sách **1 Full Slot (`12.5% NAV`)** tối đa **`{:.1} triệu VND`** (làm tròn lô chẵn `100 CP`, trần mỗi mã `{:.0}% NAV`).\n\
-                     - **🦊 Phản biện Cáo:** Hãy cài sẵn Stop-Loss dưới `Flip-Zone` / `Keylevel` ngay từ lệnh vào `M2/M3` (cấm bắt đáy `S2` trong thực chiến); nếu giá mở cửa nhảy Gap vượt `+1.5%`, tuyệt đối đặt lệnh `Limit` chờ retest thay vì đua lệnh.",
+                    "### 🛡️ Gác Cổng Kỷ Luật Trước Lệnh Cho Mã `{}` ({})\n\n{}\n\n\
+                     | Hạng mục kiểm tra | Giá trị |\n\
+                     | --- | --- |\n\
+                     | Mã giao dịch | **{}** |\n\
+                     | Trạng thái gác cổng | **{}** |\n\
+                     | Trần giải ngân 9 Quả Bóng | **{}**{} |\n\
+                     | Tổng tài sản tham chiếu (NAV) | {:.1} triệu VND |\n\
+                     | Tiền mặt khả dụng | {:.1} triệu VND |\n\
+                     | Ngân sách 1 Slot chuẩn (12.5% NAV) | **{:.1} triệu VND** (lô chẵn 100 CP) |\n\
+                     | Trần tỷ trọng tối đa mỗi mã | {:.0}% NAV |\n",
                     guard.symbol,
-                    guard.severity,
-                    guard.banner_markdown_vi,
+                    severity_vi,
+                    clean_banner,
+                    escape_gfm_table_cell(&guard.symbol),
+                    severity_vi,
+                    escape_gfm_table_cell(nine_ball_ceiling),
+                    if guard_change_alert {
+                        " (Báo động đỏ Đổi gác)"
+                    } else {
+                        ""
+                    },
                     nav_vnd / 1_000_000.0,
                     cash_vnd / 1_000_000.0,
                     slot_budget_vnd / 1_000_000.0,
@@ -1500,9 +1533,13 @@ impl SumiAgentMemoryStore {
                 );
                 if let Some(wait_px) = guard.recommended_wait_price_vnd {
                     md.push_str(&format!(
-                        "\n- **Mốc nền/Keylevel canh chờ gợi ý:** **`{wait_px:.0}đ`**."
+                        "| Mốc hỗ trợ / Keylevel canh chờ | **{wait_px:.0}đ** |\n"
                     ));
                 }
+                md.push_str(
+                    "\n- **🦊 Phản biện Cáo:** Hãy cài sẵn mức cắt lỗ dưới `Flip-Zone` / `Keylevel` ngay từ điểm mua `M2/M3` (cấm bắt đáy `S2` trong thực chiến); nếu giá mở cửa nhảy Gap vượt `+1.5%`, tuyệt đối đặt lệnh `Limit` chờ kiểm định lại thay vì mua đuổi.",
+                );
+                md = sanitize_companion_reply_markdown(&md);
 
                 let chips = vec![
                     CompanionActionChipDto {
@@ -1659,6 +1696,7 @@ impl SumiAgentMemoryStore {
         md.push_str(
             "\n💡 *Mẹo:* Bạn có thể chuyển nhanh giữa **3 Không gian (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`)** trên thanh đầu, bấm **`[⤢]` (`⌘⇧J` / `Alt+C`)** để mở **`Sumi AI` Toàn màn hình 100%** (có cột trái `🕘 Lịch sử Session`), hoặc bấm **`F1`** mở trọn bộ 5 tập Cẩm nang tiếng Việt!",
         );
+        let md = sanitize_companion_reply_markdown(&md);
 
         let chips = vec![
             CompanionActionChipDto {
@@ -1898,13 +1936,666 @@ fn select_best_embedded_guide_doc_path(user_prompt: &str) -> Option<String> {
     best.map(|(p, _)| p.to_owned())
 }
 
-/// Fast `< 15ms` offline onboarding guide response helper (`[DEFECT-2]`).
+fn escape_gfm_table_cell(raw: &str) -> String {
+    raw.replace('|', "·")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_reminder_channel_vi(channel: &str) -> &'static str {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "in_app" | "app" => "Trong ứng dụng Sumi",
+        "macos" | "macos_notification" | "os_notification" | "desktop" | "windows_toast" => {
+            "Thông báo hệ thống"
+        }
+        "telegram" => "Telegram",
+        _ => "Trong ứng dụng Sumi",
+    }
+}
+
+fn format_guard_severity_vi(severity: &str) -> &'static str {
+    match severity.trim().to_ascii_uppercase().as_str() {
+        "HARD_VETO" => "Khóa chặn rủi ro",
+        "WARN" | "WARNING" => "Cảnh báo chú ý",
+        "CLEAR" | "CLEAN" => "Đạt chuẩn kỷ luật",
+        _ => "Kiểm tra kỷ luật",
+    }
+}
+
+fn clean_guard_banner_markdown_vi(banner: &str) -> String {
+    banner
+        .replace(
+            "(`Pre-Trade Deja-Vu Guard`)",
+            "(Đối chiếu lịch sử giao dịch cá nhân)",
+        )
+        .replace("`HARD_VETO`", "**Khóa chặn rủi ro**")
+        .replace("`WARN`", "**Cảnh báo chú ý**")
+        .replace("`CLEAR`", "**Đạt chuẩn kỷ luật**")
+}
+
+const COMPOUND_TECH_LEAK_REPLACEMENTS: &[(&str, &str)] = &[
+    (
+        "`pullbackEndedTrigger = true`",
+        "Điểm kết thúc nhịp rũ: **Đã kích hoạt**",
+    ),
+    (
+        "`pullbackEndedTrigger = false`",
+        "Điểm kết thúc nhịp rũ: **Chưa kích hoạt**",
+    ),
+    (
+        "`pullbackEndedTrigger == true`",
+        "Điểm kết thúc nhịp rũ: **Đã kích hoạt**",
+    ),
+    (
+        "`pullbackEndedTrigger == false`",
+        "Điểm kết thúc nhịp rũ: **Chưa kích hoạt**",
+    ),
+    (
+        "pullbackEndedTrigger = true",
+        "Điểm kết thúc nhịp rũ: Đã kích hoạt",
+    ),
+    (
+        "pullbackEndedTrigger = false",
+        "Điểm kết thúc nhịp rũ: Chưa kích hoạt",
+    ),
+    (
+        "pullbackEndedTrigger == true",
+        "Điểm kết thúc nhịp rũ: Đã kích hoạt",
+    ),
+    (
+        "pullbackEndedTrigger == false",
+        "Điểm kết thúc nhịp rũ: Chưa kích hoạt",
+    ),
+    (
+        "pullbackEndedTrigger: true",
+        "Điểm kết thúc nhịp rũ: Đã kích hoạt",
+    ),
+    (
+        "pullbackEndedTrigger: false",
+        "Điểm kết thúc nhịp rũ: Chưa kích hoạt",
+    ),
+    (
+        "\"pullbackEndedTrigger\": true",
+        "Điểm kết thúc nhịp rũ: Đã kích hoạt",
+    ),
+    (
+        "\"pullbackEndedTrigger\": false",
+        "Điểm kết thúc nhịp rũ: Chưa kích hoạt",
+    ),
+    ("`active123Bo = null`", "Mẫu hình 123BO: **Chưa có**"),
+    ("`active123Bo: null`", "Mẫu hình 123BO: **Chưa có**"),
+    ("active123Bo = null", "Mẫu hình 123BO: Chưa có"),
+    ("active123Bo == null", "Mẫu hình 123BO: Chưa có"),
+    ("active123Bo = None", "Mẫu hình 123BO: Chưa có"),
+    ("active123Bo: null", "Mẫu hình 123BO: Chưa có"),
+    ("\"active123Bo\": null", "Mẫu hình 123BO: Chưa có"),
+    ("`diamondConfluence = true`", "Hợp lưu Kim cương: **Có**"),
+    (
+        "`diamondConfluence = false`",
+        "Hợp lưu Kim cương: **Không**",
+    ),
+    ("`diamondConfluence == true`", "Hợp lưu Kim cương: **Có**"),
+    (
+        "`diamondConfluence == false`",
+        "Hợp lưu Kim cương: **Không**",
+    ),
+    ("diamondConfluence = true", "Hợp lưu Kim cương: Có"),
+    ("diamondConfluence = false", "Hợp lưu Kim cương: Không"),
+    ("diamondConfluence == true", "Hợp lưu Kim cương: Có"),
+    ("diamondConfluence == false", "Hợp lưu Kim cương: Không"),
+    ("diamondConfluence: true", "Hợp lưu Kim cương: Có"),
+    ("diamondConfluence: false", "Hợp lưu Kim cương: Không"),
+    ("\"diamondConfluence\": true", "Hợp lưu Kim cương: Có"),
+    ("\"diamondConfluence\": false", "Hợp lưu Kim cương: Không"),
+    (
+        "`beneishStatus: exempt_financial`",
+        "Pháp y Beneish: **Miễn trừ nhóm Tài chính/Ngân hàng**",
+    ),
+    (
+        "beneishStatus: exempt_financial",
+        "Pháp y Beneish: Miễn trừ nhóm Tài chính/Ngân hàng",
+    ),
+    (
+        "beneishStatus = exempt_financial",
+        "Pháp y Beneish: Miễn trừ nhóm Tài chính/Ngân hàng",
+    ),
+    (
+        "\"beneishStatus\": \"exempt_financial\"",
+        "Pháp y Beneish: Miễn trừ nhóm Tài chính/Ngân hàng",
+    ),
+    (
+        "beneishStatus: \"exempt_financial\"",
+        "Pháp y Beneish: Miễn trừ nhóm Tài chính/Ngân hàng",
+    ),
+    (
+        "beneishStatus: insufficient_data",
+        "Pháp y Beneish: Chưa đủ BCTC 3 bảng",
+    ),
+    (
+        "beneishStatus = insufficient_data",
+        "Pháp y Beneish: Chưa đủ BCTC 3 bảng",
+    ),
+    (
+        "Safe (exempt_financial)",
+        "Miễn trừ nhóm Tài chính/Ngân hàng",
+    ),
+    (
+        "Clean (exempt_financial)",
+        "Miễn trừ nhóm Tài chính/Ngân hàng",
+    ),
+    (
+        "Exempt (exempt_financial)",
+        "Miễn trừ nhóm Tài chính/Ngân hàng",
+    ),
+    (
+        "LikelyNonManipulator (exempt_financial)",
+        "Miễn trừ nhóm Tài chính/Ngân hàng",
+    ),
+    (
+        "UnlikelyManipulator (exempt_financial)",
+        "Miễn trừ nhóm Tài chính/Ngân hàng",
+    ),
+    (
+        "pricePlane: splits_vnd",
+        "Mặt phẳng giá: Giá điều chỉnh chia tách (VND)",
+    ),
+    (
+        "pricePlane = splits_vnd",
+        "Mặt phẳng giá: Giá điều chỉnh chia tách (VND)",
+    ),
+    (
+        "\"pricePlane\": \"splits_vnd\"",
+        "Mặt phẳng giá: Giá điều chỉnh chia tách (VND)",
+    ),
+    (
+        "pricePlane: \"splits_vnd\"",
+        "Mặt phẳng giá: Giá điều chỉnh chia tách (VND)",
+    ),
+    (
+        "pricePlane: unadjusted_vnd",
+        "Mặt phẳng giá: Giá gốc chưa điều chỉnh (VND)",
+    ),
+    (
+        "pricePlane = unadjusted_vnd",
+        "Mặt phẳng giá: Giá gốc chưa điều chỉnh (VND)",
+    ),
+    ("inNoMansLand = true", "Vùng lưng chừng: Đang ở lưng chừng"),
+    ("inNoMansLand: true", "Vùng lưng chừng: Đang ở lưng chừng"),
+    ("inNoMansLand = false", "Vùng lưng chừng: Không"),
+    ("inNoMansLand: false", "Vùng lưng chừng: Không"),
+    ("falseBreakTrap = true", "Bẫy phá vỡ giả: Có cảnh báo"),
+    ("falseBreakTrap: true", "Bẫy phá vỡ giả: Có cảnh báo"),
+    ("falseBreakTrap = false", "Bẫy phá vỡ giả: Không"),
+    ("falseBreakTrap: false", "Bẫy phá vỡ giả: Không"),
+    ("lateTrendParadox = true", "Cảnh báo cuối sóng: Có"),
+    ("lateTrendParadox: true", "Cảnh báo cuối sóng: Có"),
+    ("lateTrendParadox = false", "Cảnh báo cuối sóng: Không"),
+    ("lateTrendParadox: false", "Cảnh báo cuối sóng: Không"),
+    ("corporateSafe = true", "An toàn doanh nghiệp: Đạt chuẩn"),
+    ("corporateSafe: true", "An toàn doanh nghiệp: Đạt chuẩn"),
+    (
+        "corporateSafe = false",
+        "An toàn doanh nghiệp: Cảnh báo rủi ro",
+    ),
+    (
+        "corporateSafe: false",
+        "An toàn doanh nghiệp: Cảnh báo rủi ro",
+    ),
+    ("guardChangeAlert = true", "Cảnh báo Đổi gác: Báo động đỏ"),
+    ("guardChangeAlert: true", "Cảnh báo Đổi gác: Báo động đỏ"),
+    ("guardChangeAlert = false", "Cảnh báo Đổi gác: Không"),
+    ("guardChangeAlert: false", "Cảnh báo Đổi gác: Không"),
+    (
+        "*(advisory_only = true)*",
+        "*(Kịch bản tham khảo có điều kiện)*",
+    ),
+    ("`advisory_only = true`", "Kịch bản tham khảo có điều kiện"),
+    ("advisory_only = true", "Kịch bản tham khảo có điều kiện"),
+    ("advisoryOnly = true", "Kịch bản tham khảo có điều kiện"),
+    ("advisoryOnly: true", "Kịch bản tham khảo có điều kiện"),
+    ("`SUMI_BLIND_LOCK=1`", "Khóa ẩn danh Thi Mù"),
+    ("SUMI_BLIND_LOCK=1", "Khóa ẩn danh Thi Mù"),
+];
+
+const IDENTIFIER_TECH_LEAK_REPLACEMENTS: &[(&str, &str)] = &[
+    ("pullbackEndedTrigger", "Điểm kết thúc nhịp rũ"),
+    ("pullback_ended_trigger", "Điểm kết thúc nhịp rũ"),
+    ("active123Bo", "Mẫu hình 123BO"),
+    ("active_123bo", "Mẫu hình 123BO"),
+    ("diamondConfluence", "Hợp lưu Kim cương"),
+    ("diamond_confluence", "Hợp lưu Kim cương"),
+    ("recommendedStopLoss", "Mốc cắt lỗ khuyến nghị"),
+    ("recommended_stop_loss", "Mốc cắt lỗ khuyến nghị"),
+    ("recommendedEntry", "Vùng giá vào khuyến nghị"),
+    ("recommended_entry", "Vùng giá vào khuyến nghị"),
+    ("recommendedTargetHvn", "Mục tiêu kháng cự HVN"),
+    ("recommended_target_hvn", "Mục tiêu kháng cự HVN"),
+    ("box20SupportLow", "Đáy hộp tích lũy 20 phiên"),
+    ("box20_support_low", "Đáy hộp tích lũy 20 phiên"),
+    ("box55ResistanceHigh", "Đỉnh hộp kháng cự 55 phiên"),
+    ("box55_resistance_high", "Đỉnh hộp kháng cự 55 phiên"),
+    ("waveTwoThirdsStop", "Mốc chặn lãi 2/3 sóng"),
+    ("wave_two_thirds_stop", "Mốc chặn lãi 2/3 sóng"),
+    ("beneishStatus", "Pháp y Beneish"),
+    ("beneish_status", "Pháp y Beneish"),
+    ("exempt_financial", "Miễn trừ nhóm Tài chính/Ngân hàng"),
+    ("insufficient_data", "Chưa đủ BCTC 3 bảng"),
+    ("splits_vnd", "Giá điều chỉnh chia tách (VND)"),
+    ("unadjusted_vnd", "Giá gốc chưa điều chỉnh (VND)"),
+    ("pricePlane", "Mặt phẳng giá"),
+    ("price_plane", "Mặt phẳng giá"),
+    ("inNoMansLand", "Vùng lưng chừng"),
+    ("in_no_mans_land", "Vùng lưng chừng"),
+    ("falseBreakTrap", "Bẫy phá vỡ giả"),
+    ("false_break_trap", "Bẫy phá vỡ giả"),
+    ("lateTrendParadox", "Cảnh báo cuối sóng"),
+    ("late_trend_paradox_warning", "Cảnh báo cuối sóng"),
+    ("impKeylevel", "Mốc Keylevel quan trọng"),
+    ("imp_keylevel", "Mốc Keylevel quan trọng"),
+    ("flipZonePrice", "Vùng Flip-Zone"),
+    ("flip_zone_price", "Vùng Flip-Zone"),
+    ("flipZoneTouches", "Số lần chạm Flip-Zone"),
+    ("flip_zone_touches", "Số lần chạm Flip-Zone"),
+    ("vp60NextHvnAbove", "Kháng cự HVN 60 phiên"),
+    ("vp60_next_hvn_above", "Kháng cự HVN 60 phiên"),
+    ("vp60InLvnOrOpenAir", "Vùng thoáng cản LVN 60 phiên"),
+    ("vp60_in_lvn_or_open_air", "Vùng thoáng cản LVN 60 phiên"),
+    ("causalRrToHvn", "Tỷ lệ R:R tới cản HVN"),
+    ("causal_rr_to_hvn", "Tỷ lệ R:R tới cản HVN"),
+    ("zoneCausalRr", "Tỷ lệ R:R nhân quả"),
+    ("supplyDryupBull", "Tiết cung cạn khối lượng"),
+    ("supply_dryup_bull", "Tiết cung cạn khối lượng"),
+    ("stealthAccumulation", "Gom ngầm nền chặt"),
+    ("stealth_accumulation", "Gom ngầm nền chặt"),
+    ("retailFomoVeto", "Khóa FOMO nhỏ lẻ"),
+    ("retail_fomo_veto", "Khóa FOMO nhỏ lẻ"),
+    ("tier1FlowPass", "Đạt Bước 1 Dòng tiền"),
+    ("tier1_flow_pass", "Đạt Bước 1 Dòng tiền"),
+    ("tier1OverallPass", "Đạt tổng hợp Bước 1"),
+    ("tier1_overall_pass", "Đạt tổng hợp Bước 1"),
+    ("priorityScore", "Điểm ưu tiên dòng tiền"),
+    ("priority_score", "Điểm ưu tiên dòng tiền"),
+    ("rs20VsVnindexPct", "Sức mạnh tương đối RS20"),
+    ("rs20_vs_vnindex_pct", "Sức mạnh tương đối RS20"),
+    ("blackboxProvenance", "Nguồn tín hiệu dòng tiền"),
+    ("bbProvenance", "Nguồn tín hiệu dòng tiền"),
+    ("bb_provenance", "Nguồn tín hiệu dòng tiền"),
+    ("sumi_native_bb_v41", "Dòng tiền Sumi BB v4.1"),
+    ("qmv_real", "Hộp đen QMV Gốc"),
+    ("corporateSafe", "An toàn doanh nghiệp"),
+    ("corporate_safe", "An toàn doanh nghiệp"),
+    ("guardChangeAlert", "Cảnh báo Đổi gác"),
+    ("guard_change_alert", "Cảnh báo Đổi gác"),
+    ("nineBallCeiling", "Trần giải ngân 9 Quả Bóng"),
+    ("nine_ball_ceiling", "Trần giải ngân 9 Quả Bóng"),
+    ("buySignal", "Tín hiệu điểm mua"),
+    ("buy_signal", "Tín hiệu điểm mua"),
+    ("exitSignal", "Tín hiệu cảnh báo thoát"),
+    ("exit_signal", "Tín hiệu cảnh báo thoát"),
+    ("vetoReason", "Lý do khóa lệnh"),
+    ("veto_reason", "Lý do khóa lệnh"),
+    ("advisoryOnly", "Kịch bản tham khảo"),
+];
+
+fn replace_word_bounded_identifier(haystack: &str, needle: &str, replacement: &str) -> String {
+    if !haystack.contains(needle) {
+        return haystack.to_owned();
+    }
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut out = String::with_capacity(haystack.len() + 32);
+    let mut cursor = 0usize;
+    while let Some(rel) = haystack[cursor..].find(needle) {
+        let start = cursor + rel;
+        let end = start + nlen;
+        let prev_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if prev_ok && next_ok {
+            let wrapped_in_backticks =
+                start > 0 && end < bytes.len() && bytes[start - 1] == b'`' && bytes[end] == b'`';
+            if wrapped_in_backticks {
+                out.push_str(&haystack[cursor..start - 1]);
+                out.push_str(replacement);
+                cursor = end + 1;
+            } else {
+                out.push_str(&haystack[cursor..start]);
+                out.push_str(replacement);
+                cursor = end;
+            }
+        } else {
+            out.push_str(&haystack[cursor..end]);
+            cursor = end;
+        }
+    }
+    out.push_str(&haystack[cursor..]);
+    out
+}
+
+fn is_gfm_separator_cell(cell: &str) -> bool {
+    let t = cell.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let core = t.trim_start_matches(':').trim_end_matches(':');
+    core.len() >= 3 && core.bytes().all(|b| b == b'-')
+}
+
+fn split_pipe_row_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
+    inner.split('|').map(|c| c.trim().to_owned()).collect()
+}
+
+/// Ensures every Markdown pipe table outside fenced code blocks conforms strictly to GitHub-Flavored
+/// Markdown (`| Cột | Giá trị |` + `| --- | --- |` divider row + blank line before table header +
+/// uniform column count across all rows).
+#[must_use]
+pub fn normalize_gfm_markdown_tables(raw: &str) -> String {
+    if !raw.contains('|') {
+        return raw.to_owned();
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 4);
+    let mut in_fence = false;
+    let mut idx = 0usize;
+
+    let looks_like_table_row = |line: &str| -> bool {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("```")
+            || t.starts_with('>')
+            || t.starts_with('#')
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+        {
+            return false;
+        }
+        (t.starts_with('|') && t.matches('|').count() >= 2)
+            || (t.matches('|').count() >= 2 && t.ends_with('|'))
+    };
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            out_lines.push(line.to_owned());
+            idx += 1;
+            continue;
+        }
+        if !in_fence && looks_like_table_row(line) {
+            let start = idx;
+            while idx < lines.len()
+                && !lines[idx].trim().starts_with("```")
+                && looks_like_table_row(lines[idx])
+            {
+                idx += 1;
+            }
+            let block = &lines[start..idx];
+            if block.len() >= 2 {
+                if out_lines.last().is_some_and(|prev| !prev.trim().is_empty()) {
+                    out_lines.push(String::new());
+                }
+                let parsed_rows: Vec<Vec<String>> =
+                    block.iter().map(|l| split_pipe_row_cells(l)).collect();
+                let col_count = parsed_rows.first().map_or(2, |r| r.len().max(2));
+                let has_sep_second = parsed_rows
+                    .get(1)
+                    .is_some_and(|r| !r.is_empty() && r.iter().all(|c| is_gfm_separator_cell(c)));
+
+                let format_row = |cells: &[String], is_sep: bool| -> String {
+                    let mut normalized: Vec<String> = Vec::with_capacity(col_count);
+                    for c_i in 0..col_count {
+                        if is_sep {
+                            let align = cells.get(c_i).map(String::as_str).unwrap_or("---").trim();
+                            if is_gfm_separator_cell(align) {
+                                normalized.push(align.to_owned());
+                            } else {
+                                normalized.push("---".to_owned());
+                            }
+                        } else {
+                            let val = cells.get(c_i).map_or("", String::as_str).trim();
+                            normalized.push(val.to_owned());
+                        }
+                    }
+                    format!("| {} |", normalized.join(" | "))
+                };
+
+                out_lines.push(format_row(&parsed_rows[0], false));
+                if has_sep_second {
+                    out_lines.push(format_row(&parsed_rows[1], true));
+                    for row in parsed_rows.iter().skip(2) {
+                        if !row.iter().all(|c| is_gfm_separator_cell(c)) {
+                            out_lines.push(format_row(row, false));
+                        }
+                    }
+                } else {
+                    let sep_cells = vec!["---".to_owned(); col_count];
+                    out_lines.push(format_row(&sep_cells, true));
+                    for row in parsed_rows.iter().skip(1) {
+                        out_lines.push(format_row(row, false));
+                    }
+                }
+                continue;
+            }
+            for &raw_row in block {
+                out_lines.push(raw_row.to_owned());
+            }
+            continue;
+        }
+        out_lines.push(line.to_owned());
+        idx += 1;
+    }
+
+    let mut joined = out_lines.join("\n");
+    if raw.ends_with('\n') && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Scrubs internal Rust/TypeScript camelCase & snake_case field names (`pullbackEndedTrigger`,
+/// `active123Bo`, `diamondConfluence`, `recommendedStopLoss`, `box20SupportLow`, `beneishStatus`,
+/// `exempt_financial`, `splits_vnd`, etc.) from user-facing `Sumi AI` Markdown replies, replacing
+/// them with natural Vietnamese trader terminology and normalizing GFM tables (`[P0-05]`).
+#[must_use]
+pub fn sanitize_companion_reply_markdown(raw: &str) -> String {
+    let mut s = raw.to_owned();
+    for &(needle, rep) in COMPOUND_TECH_LEAK_REPLACEMENTS {
+        if s.contains(needle) {
+            s = s.replace(needle, rep);
+        }
+    }
+    for &(ident, rep) in IDENTIFIER_TECH_LEAK_REPLACEMENTS {
+        if s.contains(ident) {
+            s = replace_word_bounded_identifier(&s, ident, rep);
+        }
+    }
+    normalize_gfm_markdown_tables(&s)
+}
+
+fn build_offline_symbol_technical_table_markdown(
+    store: &SqliteMarketStore,
+    canonical_ticker: &str,
+) -> Option<String> {
+    let sym = sumi_data::types::SymbolKey::parse(canonical_ticker).ok()?;
+    let is_t0 = sym.symbol.contains("VN30F") || sym.symbol.contains("VN100F");
+    let series_key = sumi_data::types::SeriesKey::new(
+        &sym,
+        sumi_data::types::Interval::D1,
+        sumi_data::types::Adjustment::Splits,
+    );
+    let page = store
+        .query_bars(&series_key, sumi_data::types::BarQueryMode::Init, 420)
+        .ok()?;
+    if page.bars.len() < 35 {
+        return None;
+    }
+    let candles: Vec<sumi_core::model::Candle> = page
+        .bars
+        .into_iter()
+        .map(|b| b.to_core_candle(sumi_data::types::Interval::D1))
+        .collect();
+    let limit_pct = match sym.exchange.as_str() {
+        "HNX" => 0.10,
+        "UPCOM" => 0.15,
+        _ => 0.07,
+    };
+    let diag = sumi_core::fox_dna::evaluate_qmv_pa_unified_diagnosis_for_symbol(
+        Some(sym.symbol.as_str()),
+        &candles,
+        None,
+        None,
+        limit_pct,
+        None,
+        is_t0,
+    )?;
+
+    let beneish_vi = if is_t0 {
+        "Phái sinh chỉ số (Không áp dụng BCTC)".to_owned()
+    } else {
+        match sumi_yumeko_bridge::evaluate_market_store_corporate_safety(store, &sym.symbol, None) {
+            Ok(aud) if aud.forensic_tier == "exempt_financial" => {
+                "Miễn trừ nhóm Tài chính/Ngân hàng".to_owned()
+            }
+            Ok(aud) if !aud.data_available || aud.forensic_tier == "insufficient_data" => {
+                "Chưa đủ BCTC 3 bảng".to_owned()
+            }
+            Ok(aud) => match aud.beneish.m_score {
+                Some(m) if m > -1.78 => format!("Cảnh báo rủi ro ({m:.2})"),
+                Some(m) => format!("Đạt chuẩn an toàn ({m:.2})"),
+                None => "Đạt chuẩn an toàn".to_owned(),
+            },
+            Err(_) => "Chưa đủ BCTC 3 bảng".to_owned(),
+        }
+    };
+
+    let pullback_vi = if diag.pa_medio.pullback_ended_trigger {
+        "Đã kích hoạt"
+    } else {
+        "Chưa kích hoạt"
+    };
+    let diamond_vi = if diag.pa_medio.diamond_confluence {
+        "Có (Đỉnh cũ trùng Fibo 0.5–0.618)"
+    } else {
+        "Không"
+    };
+    let bo123_vi = match diag.pa_nukida.active_123bo {
+        Some(bo) => format!(
+            "Đang có (Đường chạm {:.0}đ · Cắt lỗ {:.0}đ)",
+            bo.touch_line, bo.stop_loss
+        ),
+        None => "Chưa có".to_owned(),
+    };
+    let sig_opt = diag.sumi_v4_signature.as_ref();
+    let buy_sig_vi = sig_opt.map_or("Đang quan sát cấu trúc", |s| {
+        s.buy_signal.label_with_qmv_equiv_vi()
+    });
+    let box20_vi = sig_opt
+        .and_then(|s| s.box20_support_low)
+        .filter(|&v| v > 0.0)
+        .map_or_else(|| "Đang kiến tạo nền".to_owned(), |v| format!("{v:.0}đ"));
+    let rec_sl_vi = sig_opt
+        .and_then(|s| s.recommended_stop_loss)
+        .or(diag.pa_medio.imp_keylevel)
+        .filter(|&v| v > 0.0)
+        .map_or_else(
+            || format!("{:.0}đ (ước tính -6%)", diag.last_close * 0.94),
+            |v| format!("{v:.0}đ"),
+        );
+
+    Some(format!(
+        "#### 📊 Bảng Chẩn Đoán Kỹ Thuật & Pháp Y (`{}` · Mặt phẳng giá: Giá điều chỉnh chia tách (VND))\n\n\
+         | Chỉ tiêu phân tích | Trạng thái |\n\
+         | --- | --- |\n\
+         | Giá đóng cửa gần nhất | **{:.0}đ** |\n\
+         | Tín hiệu điểm mua Sumi v4 | {} |\n\
+         | Đáy hộp tích lũy 20 phiên | {} |\n\
+         | Mốc cắt lỗ khuyến nghị | **{}** |\n\
+         | Điểm kết thúc nhịp rũ | {} |\n\
+         | Hợp lưu Kim cương | {} |\n\
+         | Mẫu hình 123BO | {} |\n\
+         | Pháp y Beneish | {} |\n",
+        sym.ticker(),
+        diag.last_close,
+        escape_gfm_table_cell(buy_sig_vi),
+        box20_vi,
+        rec_sl_vi,
+        pullback_vi,
+        diamond_vi,
+        escape_gfm_table_cell(&bo123_vi),
+        escape_gfm_table_cell(&beneish_vi),
+    ))
+}
+
+/// Offline `Sumi AI` response synthesizer (`[DEFECT-2]` + `[P0-05]`):
+/// - Sub-15ms pure-memory guide path for `OnboardingAndGuide` prompts;
+/// - Full trader-Vietnamese offline analysis (with clean GFM Markdown tables and `0%` leaked
+///   camelCase/snake_case code identifiers) for symbol (`@FPT`), portfolio, forensics, and routine turns.
 pub fn build_offline_companion_response(
     memory: &SumiAgentMemoryStore,
     user_prompt: &str,
     session_key: Option<&str>,
 ) -> MemoryResult<RoutedCompanionOutcome> {
-    memory.synthesize_fast_onboarding_guide_turn(session_key, user_prompt)
+    let intent = classify_companion_intent(user_prompt);
+    if intent == CompanionIntentKind::OnboardingAndGuide {
+        return memory.synthesize_fast_onboarding_guide_turn(session_key, user_prompt);
+    }
+
+    let sibling_mkt_store = memory
+        .brain_dir()
+        .parent()
+        .map(|parent| parent.join("sumi_market.db"))
+        .filter(|p| p.is_file())
+        .and_then(|p| SqliteMarketStore::open_readonly(&p).ok());
+
+    let raw_sym = extract_mentioned_vn_symbol(user_prompt, "HOSE:VNINDEX");
+    let target_sym = if !raw_sym.contains(':') && !raw_sym.trim().is_empty() {
+        sumi_data::personal_gateway::resolve_and_stitch_migrated_vn_symbol(
+            &raw_sym,
+            sibling_mkt_store.as_ref(),
+        )
+        .to_string()
+    } else {
+        raw_sym
+    };
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut routed = memory.route_companion_turn_for_session(
+        session_key,
+        user_prompt,
+        &target_sym,
+        "2/3",
+        false,
+        sibling_mkt_store.as_ref(),
+        None,
+        None,
+        now_ms,
+        false,
+        true,
+    )?;
+
+    if routed.intent == CompanionIntentKind::PreTradeSymbolCheck
+        && let Some(ref st) = sibling_mkt_store
+        && let Some(tech_table) = build_offline_symbol_technical_table_markdown(st, &target_sym)
+    {
+        routed.offline_reply_markdown = format!(
+            "{}\n\n---\n\n{}",
+            routed.offline_reply_markdown.trim_end(),
+            tech_table
+        );
+    }
+    routed.offline_reply_markdown =
+        sanitize_companion_reply_markdown(&routed.offline_reply_markdown);
+    Ok(routed)
 }
 
 /// Strips internal FTS5 highlight sentinels (`\u{0001}` / `\u{0002}`) while preserving genuine
@@ -3635,6 +4326,126 @@ mod tests {
                 .contains("- **Cẩm Nang 3:"),
             "Terminology prompt must route to Cẩm Nang 3:\n{}",
             glossary_out.offline_reply_markdown
+        );
+    }
+
+    #[test]
+    fn p0_05_build_offline_companion_response_and_sanitizer_purge_all_code_leaks_and_emit_clean_gfm_tables()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let mkt_path = tmp.path().join("sumi_market.db");
+        let mkt = SqliteMarketStore::open(&mkt_path).unwrap();
+
+        let start_days = sumi_core::data::days_from_civil(2026, 7, 1);
+        for (ticker, base_px) in [("FPT", 132_000.0_f64), ("VCB", 92_000.0_f64)] {
+            let sym = sumi_data::types::SymbolKey::new("HOSE", ticker).unwrap();
+            let bars: Vec<sumi_data::types::OhlcvBar> = (0..90_i64)
+                .map(|i| {
+                    let wave = ((i as f64) * 0.25).sin() * 1_500.0;
+                    let c = base_px + (i as f64) * 180.0 + wave;
+                    sumi_data::types::OhlcvBar::new(
+                        (start_days + i) * 86_400_000,
+                        c - 300.0,
+                        c + 650.0,
+                        c - 550.0,
+                        c,
+                        2_400_000.0 + (i % 7) as f64 * 250_000.0,
+                    )
+                })
+                .collect();
+            mkt.upsert_bars(
+                &sumi_data::types::SeriesKey::new(
+                    &sym,
+                    sumi_data::types::Interval::D1,
+                    sumi_data::types::Adjustment::Splits,
+                ),
+                &bars,
+                "seed",
+                Some(true),
+            )
+            .unwrap();
+        }
+
+        let brain_dir = tmp.path().join("agent_brain");
+        let store = SumiAgentMemoryStore::open(&brain_dir, None).unwrap();
+
+        assert_eq!(
+            extract_mentioned_vn_symbol("Phân tích @FPT hôm nay", "HOSE:VNINDEX"),
+            "FPT"
+        );
+        assert_eq!(extract_mentioned_vn_symbol("@VCB", "HOSE:VNINDEX"), "VCB");
+
+        let forbidden_code_tokens = [
+            "pullbackEndedTrigger",
+            "active123Bo",
+            "diamondConfluence",
+            "recommendedStopLoss",
+            "box20SupportLow",
+            "beneishStatus",
+            "exempt_financial",
+            "splits_vnd",
+            "insufficient_data",
+            "inNoMansLand",
+            "advisory_only",
+            "SUMI_BLIND_LOCK",
+        ];
+
+        for prompt in ["Phân tích @FPT", "@FPT", "Đánh giá điểm mua @VCB hôm nay"] {
+            let out =
+                build_offline_companion_response(&store, prompt, Some(COMPANION_DAILY_SESSION_KEY))
+                    .unwrap();
+            assert_eq!(out.intent, CompanionIntentKind::PreTradeSymbolCheck);
+            let md = &out.offline_reply_markdown;
+            for leaked in forbidden_code_tokens {
+                assert!(
+                    !md.contains(leaked),
+                    "Prompt `{prompt}` leaked internal identifier `{leaked}` in Markdown:\n{md}"
+                );
+            }
+            assert!(
+                md.contains("| Hạng mục kiểm tra | Giá trị |")
+                    && md.contains("| Chỉ tiêu phân tích | Trạng thái |")
+                    && md.contains("| --- | --- |"),
+                "Expected clean GFM Markdown tables in `{prompt}` reply:\n{md}"
+            );
+            assert!(
+                md.contains("Điểm kết thúc nhịp rũ")
+                    && md.contains("Mẫu hình 123BO")
+                    && md.contains("Hợp lưu Kim cương")
+                    && md.contains("Mốc cắt lỗ khuyến nghị")
+                    && md.contains("Đáy hộp tích lũy 20 phiên")
+                    && md.contains("Pháp y Beneish")
+                    && md.contains("Giá điều chỉnh chia tách (VND)"),
+                "Expected natural Vietnamese trader labels in `{prompt}` reply:\n{md}"
+            );
+            if prompt.contains("VCB") {
+                assert!(
+                    md.contains("Miễn trừ nhóm Tài chính/Ngân hàng"),
+                    "Bank VCB must display Vietnamese financial-exemption label instead of exempt_financial:\n{md}"
+                );
+            }
+        }
+
+        // Also verify `sanitize_companion_reply_markdown` scrubs dirty online LLM output & repairs missing GFM table divider
+        let dirty_llm = "Phân tích nhanh mã FPT (`advisory_only = true`):\n\
+                         | Trường | Trạng thái |\n\
+                         | `pullbackEndedTrigger` | `pullbackEndedTrigger = false` |\n\
+                         | `active123Bo` | `active123Bo = null` |\n\
+                         | `diamondConfluence` | `diamondConfluence = false` |\n\
+                         | `recommendedStopLoss` | 128,500 |\n\
+                         | `box20SupportLow` | 129,200 |\n\
+                         | Pháp y | `beneishStatus: exempt_financial` |\n\
+                         | Mặt phẳng | `splits_vnd` |";
+        let scrubbed = sanitize_companion_reply_markdown(dirty_llm);
+        for leaked in forbidden_code_tokens {
+            assert!(
+                !scrubbed.contains(leaked),
+                "Sanitizer failed to scrub `{leaked}`:\n{scrubbed}"
+            );
+        }
+        assert!(
+            scrubbed.contains("| Trường | Trạng thái |\n| --- | --- |"),
+            "Sanitizer must inject missing GFM separator row:\n{scrubbed}"
         );
     }
 }

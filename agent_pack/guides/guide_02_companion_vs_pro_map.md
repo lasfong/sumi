@@ -13,7 +13,7 @@ Toàn bộ **`Sumi v4.6`** được quy hoạch thành **3 Không Gian Độc L�
 - **Cột Phải (Biểu đồ nến sạch chuẩn TradingView Desktop):** Thanh `ChartQuickStrip` trên đỉnh ghim gọn **`📌 Kế hoạch @MÃ`** (không bao giờ đè lên chú giải chỉ báo `<canvas>`), trên đồ thị hiển thị nhãn gọn **`GV` (Giá vốn), `SL`, `KH`, `TP`** tự tách làn không chồng lấp (`>= 20px`), cụm nút nhanh **`[Trần/Sàn] · [Vị thế/KH]`** ngay cạnh `[D/S/E] [ADJ]` (mặc định tắt đường Trần/Sàn trên `1D/1W/1M` cho thoáng nến), cùng bộ điều khiển khung chỉ báo phụ **`[⌄]` thu gọn `22px` · `[⤢]` phóng `100%` · `[↑/↓]` đổi thứ tự**. Bấm **`[⤢]` (`Alt+Z`)** trên thanh đầu để mở `Zen Chart` 100% biểu đồ.
 
 ## 2. Không Gian 2: `📈 Phân Tích & Lọc Mã` (Supercharts & Phân tích toàn khung)
-- **Thanh trên cùng & Biểu đồ:** Đa biểu đồ (`1–4` ô), nút **`[Mẫu v4 ▾]`** chọn 1 chạm `05` mẫu chuẩn (`★ T0 · Chuẩn Sumi v4` .. `T4 · Intraday & Phái Sinh VN30F1!`), `41` chỉ báo, `43` công cụ vẽ, dải ngữ cảnh `Top-Down Yumeko (KT01)`, nút **`🎯 Lập Lệnh`** và hộp **`🗄️ Dữ Liệu & Sao Lưu`**.
+- **Thanh trên cùng, Biểu đồ & Dải Icon Dọc Bên Phải (`42px`):** Đa biểu đồ (`1–4` ô), nút **`[Mẫu v4 ▾]`** chọn 1 chạm `05` mẫu chuẩn (`★ T0 · Chuẩn Sumi v4` .. `T4 · Intraday & Phái Sinh VN30F1!`), `41` chỉ báo, `43` công cụ vẽ, dải ngữ cảnh `Top-Down Yumeko (KT01)`, nút **`🎯 Lập Lệnh`**, hộp **`🗄️ Dữ Liệu & Sao Lưu`**, cùng **dải icon dọc bên phải `42px`** (`Theo dõi · Cảnh báo · Nét vẽ · Co-Pilot · Yumeko`) đóng/mở gọn gàng không lấn bề ngang đồ thị.
 - **Khung Phân Tích Dưới Đáy (`BottomTradingDock` — 3 tab phân tích chính + 1 nút phóng to chuẩn `[⤢]`):**
   1. **`🛡️ Danh Mục & 141 Chiến Dịch`:** Bảng hiệu suất từng năm `2021..2026`, giải phẫu `M01..M10` và toàn bộ `141` chiến dịch lịch sử.
   2. **`🔍 Bộ Lọc QMV` (`< 100ms`):** Mặc định thông minh `★ Mặc định QMV` (`PIT DT1+DT2 · KL20 >= 50k · Ẩn Bo cung · Không được chết · Tầng 1 Native BB`), tự nhớ bộ lọc cuối và có nút 1 chạm `[🌐 Toàn sàn 1,500 mã]`.
@@ -27,7 +27,7 @@ Toàn bộ **`Sumi v4.6`** được quy hoạch thành **3 Không Gian Độc L�
 ## 4. Không Gian Hội Thoại `Sumi AI` 3 Nấc & Đa Phiên (`Multi-Session`)
 Chỉ có **1 nút `[🤖 Sumi AI]` duy nhất** ở góc phải thanh trên cùng, hỗ trợ 3 nấc mượt mà:
 1. **Thanh hỏi nhanh `40px`** gắn xuyên suốt cả 3 không gian (`🧭 Hôm Nay`, `📈 Phân Tích & Lọc Mã`, `🧪 Luyện Tập & Lab`).
-2. **Ngăn kéo cạnh (`⌘J` / `Ctrl+J`):** Rộng `300..760px`, trên thanh đầu có **`[🕘 Lịch sử ▾]`** chuyển nhanh phiên cũ, **`[+ Mới]`** tạo phiên sạch mà không mất phiên cũ, và **`[📖 Hướng dẫn]`** mở 4 thẻ hướng dẫn thực hành 1 chạm.
+2. **Ngăn kéo cạnh (`⌘J` / `Ctrl+J`):** Rộng `300..760px`, tự co dãn bố cục song song với khung biểu đồ nên **không bao giờ che khuất trục giá Y bên phải**; trên thanh đầu có **`[🕘 Lịch sử ▾]`** chuyển nhanh phiên cũ, **`[+ Mới]`** tạo phiên sạch mà không mất phiên cũ, và **`[📖 Hướng dẫn]`** mở 4 thẻ hướng dẫn thực hành 1 chạm.
 3. **Không gian Chat AI Toàn Màn Hình `100%` (`⌘⇧J` / `Alt+C` / nút `[⤢]`):** Che toàn bộ đồ thị phía sau, mở **Cột trái `248px`** quản lý **`[+ Cuộc trò chuyện mới]`**, tìm kiếm không dấu, đổi tên/xóa riêng từng **`🕘 Lịch sử Session`** và **`📖 Cẩm Nang Sumi`**, cùng **Cột đọc trung tâm `768px`** thoáng rộng.
 
 ## 5. Bảng Phím Tắt Tốc Độ Cao

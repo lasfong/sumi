@@ -2562,22 +2562,84 @@ pub fn synthesize_offline_advisor_reply(
         "📈 KỊCH BẢN LONG CHUẨN PHỄU 2 BƯỚC SUMI V4 (M2 BREAKOUT LVN / M3 RETEST FLIP-ZONE)"
     };
 
+    let humanize_beneish = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.contains("exempt_financial") {
+            "Miễn trừ nhóm Tài chính/Ngân hàng".to_owned()
+        } else if t.eq_ignore_ascii_case("insufficient_data") {
+            "Chưa đủ BCTC 3 bảng".to_owned()
+        } else if t.eq_ignore_ascii_case("Masked") || t.eq_ignore_ascii_case("N/A") {
+            "Không áp dụng".to_owned()
+        } else {
+            t.replace("Safe (", "An toàn (")
+                .replace("Clean (", "An toàn (")
+                .replace("LikelyNonManipulator (", "An toàn (")
+                .replace("Watch (", "Theo dõi (")
+                .replace("ManipulationRisk (", "Cảnh báo rủi ro (")
+        }
+    };
+    let humanize_trend = |raw: &str| -> String {
+        match raw.trim() {
+            "Uptrend" => "Xu hướng Tăng".to_owned(),
+            "Downtrend" => "Xu hướng Giảm".to_owned(),
+            "Sideways" | "Range" | "Neutral" => "Đi ngang tích lũy".to_owned(),
+            other => other.to_owned(),
+        }
+    };
+    let humanize_cycle = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.starts_with("Node0") {
+            "Hộp 0 · Tích lũy đáy".to_owned()
+        } else if t.starts_with("Node1") {
+            "Hộp 1 · Rũ bỏ gom hàng".to_owned()
+        } else if t.starts_with("Node2") {
+            "Hộp 2 · Tái tích lũy đẩy giá".to_owned()
+        } else if t.starts_with("Node3") {
+            "Hộp 3 · Tăng tốc thân sóng".to_owned()
+        } else if t.starts_with("Node4") {
+            "Hộp 4 · Chững đà vùng đỉnh".to_owned()
+        } else if t.starts_with("Node5") {
+            "Hộp 5 · Phân phối đỉnh".to_owned()
+        } else if t.starts_with("Node6") {
+            "Hộp 6 · Tái phân phối".to_owned()
+        } else if t.starts_with("Node7") {
+            "Hộp 7 · Đè giá giảm".to_owned()
+        } else if t.starts_with("Node8") {
+            "Hộp 8 · Bán tháo hoảng loạn".to_owned()
+        } else {
+            t.to_owned()
+        }
+    };
+    let humanize_momentum = |raw: &str| -> String {
+        match raw.trim() {
+            "Accelerating" | "Rising" => "Động lượng tăng tốc".to_owned(),
+            "Steady" | "Flat" => "Duy trì ổn định".to_owned(),
+            "Cooling" | "Decelerating" | "Falling" => "Động lượng hạ nhiệt".to_owned(),
+            other => other.to_owned(),
+        }
+    };
+
+    let beneish_vi = humanize_beneish(&ctx.beneish_label);
+    let cycle_vi = humanize_cycle(&ctx.cycle_node_label);
+    let mom_vi = humanize_momentum(&ctx.blackbox_momentum);
+    let mtrend_vi = humanize_trend(&ctx.medio_trend_label);
+
     let safety_line = if ctx.blind_drill_unrevealed {
         "- **Chế độ Luyện Mù (`Anti-Spoiler`):** Đã khóa ẩn danh tính mã gốc & BCTC cơ bản; đánh giá 100% thuần cấu trúc nhân quả `<= cutoff`.".to_owned()
     } else if ctx.is_derivatives_t0 {
         format!(
-            "- **Vi cấu trúc Sàn:** Phái sinh / `T+0` 2 chiều (`Long/Short`), định cỡ `1% NAV / 1R`, Optimal Fixed R lịch sử `{:.1}R`.",
+            "- **Vi cấu trúc Sàn:** Phái sinh / `T+0` 2 chiều (`Long/Short`), định cỡ `1% NAV / 1R`, hệ số R tối ưu lịch sử `{:.1}R`.",
             ctx.optimal_fixed_r
         )
     } else {
         format!(
-            "- **Cổng Sinh Tồn & Fox DNA:** `{}` | Beneish: `{}` | Nhóm hành vi: `{}` | Optimal Fixed R: `{:.1}R`.",
+            "- **Cổng Sinh Tồn & Fox DNA:** `{}` | Pháp y Beneish: `{}` | Nhóm hành vi: `{}` | Hệ số R tối ưu: `{:.1}R`.",
             if ctx.corporate_safe {
                 "ĐẠT 5/5 Không được chết"
             } else {
                 "CẢNH BÁO RỦI RO TÀI CHÍNH"
             },
-            ctx.beneish_label,
+            beneish_vi,
             ctx.fox_tier_label,
             ctx.optimal_fixed_r
         )
@@ -2624,7 +2686,7 @@ pub fn synthesize_offline_advisor_reply(
     } else {
         format!(
             "#### 3. Chiến lược Đề xuất (`Playbook {pb}`) & Kịch bản Lệnh\n\
-- **Vùng Entry chuẩn:** `{entry:.2}` | **Stop-Loss cấu trúc:** `{sl:.2}` | **TP1 (`Optimal R`):** `{tp1:.2}` | **TP2:** `{tp2:.2}` (**`R:R = {rr:.2}R`**).\n\
+- **Vùng giá vào chuẩn:** `{entry:.2}` | **Mốc cắt lỗ cấu trúc:** `{sl:.2}` | **Mục tiêu TP1:** `{tp1:.2}` | **TP2:** `{tp2:.2}` (**`R:R = {rr:.2}R`**).\n\
 - **Kỷ luật thực thi:** {tranche_note}",
             pb = ctx.recommended_playbook,
             entry = ctx.entry_price,
@@ -2642,19 +2704,19 @@ pub fn synthesize_offline_advisor_reply(
 - **Chu kỳ & Dòng tiền QMV:** `{node}` | Hộp đen: **`{stars}★ ({mom})`** | VPA: `{vpa}`.\n\
 - **Cấu trúc Medio:** `{mtrend}` | `Keylevel quan trọng`: **`{kl}`** {dia}{nml}.\n\
 - **Mẫu hình Nukida `123BO`:** {trig} *(Điểm hội tụ 13 yếu tố: `{nscore:.0}%`)*.",
-            node = ctx.cycle_node_label,
+            node = cycle_vi,
             stars = ctx.blackbox_stars,
-            mom = ctx.blackbox_momentum,
+            mom = mom_vi,
             vpa = ctx.vpa_state_label,
-            mtrend = ctx.medio_trend_label,
+            mtrend = mtrend_vi,
             kl = keylevel_txt,
             dia = if ctx.medio_diamond {
-                "· 💎 **Hợp lưu Kim cương (Đỉnh cũ == Fibo 0.5–0.618)**"
+                "· 💎 **Hợp lưu Kim cương (Đỉnh cũ trùng Fibo 0.5–0.618)**"
             } else {
                 ""
             },
             nml = if ctx.medio_no_mans_land {
-                "· ⚠️ **Đang ở Lưng chừng (No-Man's Land)**"
+                "· ⚠️ **Đang ở vùng lưng chừng (No-Man's Land)**"
             } else {
                 ""
             },
@@ -2667,20 +2729,20 @@ pub fn synthesize_offline_advisor_reply(
 - **Bước 1 (Tiền Vào & Chu Kỳ):** `{node}` | Dòng tiền BB v4.1 / QMV: **`{stars}★ ({mom})`** · Ưu tiên Slot: **`{prio:.0}/100`** | VPA: `{vpa}`.\n\
 - **Bước 2 (Cấu trúc Flip-Zone & Kệ VP60):** `{mtrend}` | `Flip-Zone / Keylevel`: **`{kl}`** {dia}{nml}.\n\
 - **Điểm Mua Chuẩn Hóa (`M2 / M3`):** {trig}.",
-            node = ctx.cycle_node_label,
+            node = cycle_vi,
             stars = ctx.blackbox_stars,
-            mom = ctx.blackbox_momentum,
+            mom = mom_vi,
             prio = ctx.nukida_score_pct,
             vpa = ctx.vpa_state_label,
-            mtrend = ctx.medio_trend_label,
+            mtrend = mtrend_vi,
             kl = keylevel_txt,
             dia = if ctx.medio_diamond {
-                "· 💎 **Hợp lưu Kim cương (Đỉnh cũ == Fibo 0.5–0.618)**"
+                "· 💎 **Hợp lưu Kim cương (Đỉnh cũ trùng Fibo 0.5–0.618)**"
             } else {
                 ""
             },
             nml = if ctx.medio_no_mans_land {
-                "· ⚠️ **Đang ở Lưng chừng (No-Man's Land)**"
+                "· ⚠️ **Đang ở vùng lưng chừng (No-Man's Land)**"
             } else {
                 ""
             },
@@ -2690,7 +2752,7 @@ pub fn synthesize_offline_advisor_reply(
 
     let md = format!(
         "### {stance_vi}\n\
-**Đối tượng:** `{sym}` · Khung `{iv}` · Mốc `{as_of}` *(advisory_only = true)*\n\n\
+**Đối tượng:** `{sym}` · Khung `{iv}` · Mốc `{as_of}` *(Kịch bản tham khảo có điều kiện)*\n\n\
 #### 1. Bối cảnh Thượng nguồn & Hộp Số Vốn\n\
 - **Hộp số Thị trường & Nhiệt kế Vốn:** `{ceil}` {guard}\n\
 {safety_line}\n\n\

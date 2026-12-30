@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   Bookmark,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -55,6 +56,17 @@ export const SCREENER_LAST_FILTER_STORAGE_KEY = 'sumi_screener_last_filter_v45'
 export const SCREENER_ROW_HEIGHT_PX = 32
 export const SCREENER_OVERSCAN_ROWS = 10
 export const SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX = 384
+export const SCREENER_COMPACT_VIEWPORT_HEIGHT_CUTOFF_PX = 860
+
+export function resolveDefaultScreenerMacroDrawerOpen(viewportHeightPx?: number): boolean {
+  if (typeof viewportHeightPx === 'number' && Number.isFinite(viewportHeightPx)) {
+    return viewportHeightPx >= SCREENER_COMPACT_VIEWPORT_HEIGHT_CUTOFF_PX
+  }
+  if (typeof window === 'undefined') {
+    return true
+  }
+  return window.innerHeight >= SCREENER_COMPACT_VIEWPORT_HEIGHT_CUTOFF_PX
+}
 
 export type IndexedScreenerRow = ScreenerRowDto & {
   readonly _searchKey: string
@@ -506,6 +518,20 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
     initialPersisted.v4PresetMode,
   )
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
+  const [showMacroFilterDrawer, setShowMacroFilterDrawer] = useState<boolean>(() =>
+    resolveDefaultScreenerMacroDrawerOpen(),
+  )
+  const macroDrawerManualRef = useRef<boolean>(false)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => {
+      if (macroDrawerManualRef.current) return
+      setShowMacroFilterDrawer(resolveDefaultScreenerMacroDrawerOpen(window.innerHeight))
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   // QMV Universe & Taxonomy filters (remembers last filter; defaults first-open to `★ Ứng Viên Tiền Vào Chuẩn QMV`)
   const [exchangeFilter, setExchangeFilter] = useState<ScreenerExchangeFilter>(
@@ -1375,50 +1401,30 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
 
   return (
     <div className="relative flex flex-col h-full min-h-0 overflow-hidden">
-      {/* Bar 1 (responsive wrapping toolbar so Search / Lọc QMV / Lọc sâu never clip off-screen at 1280px–1440px) */}
+      {/* Single 36px Primary Daily Screener Toolbar (`[P1-04]` — frees ~140px vertical space so 1280×760 displays 6–7 stock rows!) */}
       <div
-        className="min-h-[32px] flex flex-wrap items-center gap-1.5 px-2.5 py-1 shrink-0 text-[10.5px]"
+        data-testid="screener-primary-bar"
+        className="h-[36px] flex items-center gap-1.5 px-2.5 shrink-0 flex-nowrap overflow-x-auto no-scrollbar text-[11px]"
         style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-elevated)' }}
       >
-        <select
-          aria-label="Rổ cổ phiếu & Sàn VN"
-          value={exchangeFilter}
-          onChange={(e) => setExchangeFilter(e.target.value as ScreenerExchangeFilter)}
-          className="px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
+        <input
+          type="text"
+          aria-label="Tìm nhanh theo mã hoặc ngành trong bảng lọc"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void runScan()
+          }}
+          placeholder="Tìm mã / ngành..."
+          className="w-28 sm:w-32 h-[24px] px-2 rounded text-[11px] shrink-0"
           style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-        >
-          <option value="ALL_VN">Toàn TT VN (1,500 mã)</option>
-          <option value="PIT_DT1_DT2">★ Rổ PIT DT1+DT2 (CAND_K)</option>
-          <option value="PIT_DT1">★ Rổ PIT DT1 (Trụ Tổ Chức)</option>
-          <option value="QMV60">★ Rổ QMV60</option>
-          <option value="QMV30">★ Rổ QMV30</option>
-          <option value="DT1">DT1 · Tạo lập</option>
-          <option value="DT2">DT2 · Mid-cap</option>
-          <option value="DT3">DT3 · Đầu cơ</option>
-          <option value="HOSE">Sàn HOSE</option>
-          <option value="HNX">Sàn HNX</option>
-          <option value="UPCOM">Sàn UPCOM</option>
-          <option value="WATCHLIST">Danh mục mở</option>
-          {hasYumekoPlugin && (
-            <optgroup label="Cộng hưởng Yumeko QMV (PIT)">
-              <option value="QMV_PORTFOLIO">
-                💼 Danh mục hiện tại ({yumekoBaskets?.portfolioSymbols.length ?? 0})
-              </option>
-              <option value="QMV_SCREENER">
-                ⭐ Cơ hội Screener QMV ({yumekoBaskets?.screenerSymbols.length ?? 0})
-              </option>
-              <option value="QMV_IDEALS">
-                💡 Cơ hội Ideals QMV ({yumekoBaskets?.idealsSymbols.length ?? 0})
-              </option>
-            </optgroup>
-          )}
-        </select>
+        />
 
         <button
           type="button"
           data-testid="screener-preset-qmv-default-btn"
           onClick={handleApplySmartQmvDefaultFilter}
-          className="px-2 py-0.5 rounded text-[11px] font-bold border cursor-pointer shrink-0 whitespace-nowrap"
+          className="h-[24px] px-2 rounded text-[11px] font-bold border cursor-pointer shrink-0 whitespace-nowrap inline-flex items-center"
           style={{
             backgroundColor:
               exchangeFilter === 'PIT_DT1_DT2' &&
@@ -1454,7 +1460,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           type="button"
           data-testid="screener-preset-all-vn-1500-btn"
           onClick={handleExpandToAllVn1500}
-          className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+          className="h-[24px] px-2 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap inline-flex items-center"
           style={{
             backgroundColor:
               exchangeFilter === 'ALL_VN' && !hasAnyActiveFilter
@@ -1474,258 +1480,136 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           🌐 Toàn sàn 1,500 mã
         </button>
 
-        {hasYumekoPlugin && yumekoBaskets && (
-          <div className="inline-flex items-center gap-1 shrink-0">
-            {(
-              [
-                {
-                  key: 'QMV_PORTFOLIO' as const,
-                  label: `💼 Danh mục (${yumekoBaskets.portfolioSymbols.length})`,
-                  title: `💼 Danh mục hiện tại (PIT <= ${yumekoBaskets.portfolioAsOf ?? yumekoBaskets.asOf ?? 'hiện tại'})`,
-                },
-                {
-                  key: 'QMV_SCREENER' as const,
-                  label: `⭐ Screener QMV (${yumekoBaskets.screenerSymbols.length})`,
-                  title: `⭐ Cơ hội Screener QMV (PIT <= ${yumekoBaskets.screenerAsOf ?? yumekoBaskets.asOf ?? 'hiện tại'})`,
-                },
-                {
-                  key: 'QMV_IDEALS' as const,
-                  label: `💡 Ideals QMV (${yumekoBaskets.idealsSymbols.length})`,
-                  title: `💡 Cơ hội Ideals QMV (PIT <= ${yumekoBaskets.idealsAsOf ?? yumekoBaskets.asOf ?? 'hiện tại'})`,
-                },
-              ] as const
-            ).map((b) => {
-              const active = exchangeFilter === b.key
-              return (
-                <button
-                  key={b.key}
-                  type="button"
-                  onClick={() => setExchangeFilter(active ? 'ALL_VN' : b.key)}
-                  title={b.title}
-                  className="px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
-                  style={{
-                    backgroundColor: active ? 'rgba(41, 98, 255, 0.18)' : 'var(--tv-bg-panel)',
-                    borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
-                    color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
-                  }}
-                >
-                  {b.label}
-                </button>
-              )
-            })}
-          </div>
-        )}
+        <select
+          aria-label="Rổ cổ phiếu & Sàn VN"
+          value={exchangeFilter}
+          onChange={(e) => setExchangeFilter(e.target.value as ScreenerExchangeFilter)}
+          className="h-[24px] px-1.5 rounded text-[11px] font-semibold shrink-0"
+          style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+        >
+          <option value="ALL_VN">Toàn TT VN (1,500 mã)</option>
+          <option value="PIT_DT1_DT2">★ Rổ PIT DT1+DT2 (CAND_K)</option>
+          <option value="PIT_DT1">★ Rổ PIT DT1 (Trụ Tổ Chức)</option>
+          <option value="QMV60">★ Rổ QMV60</option>
+          <option value="QMV30">★ Rổ QMV30</option>
+          <option value="DT1">DT1 · Tạo lập</option>
+          <option value="DT2">DT2 · Mid-cap</option>
+          <option value="DT3">DT3 · Đầu cơ</option>
+          <option value="HOSE">Sàn HOSE</option>
+          <option value="HNX">Sàn HNX</option>
+          <option value="UPCOM">Sàn UPCOM</option>
+          <option value="WATCHLIST">Danh mục mở</option>
+          {hasYumekoPlugin && (
+            <optgroup label="Cộng hưởng Yumeko QMV (PIT)">
+              <option value="QMV_PORTFOLIO">
+                💼 Danh mục hiện tại ({yumekoBaskets?.portfolioSymbols.length ?? 0})
+              </option>
+              <option value="QMV_SCREENER">
+                ⭐ Cơ hội Screener QMV ({yumekoBaskets?.screenerSymbols.length ?? 0})
+              </option>
+              <option value="QMV_IDEALS">
+                💡 Cơ hội Ideals QMV ({yumekoBaskets?.idealsSymbols.length ?? 0})
+              </option>
+            </optgroup>
+          )}
+        </select>
 
         <select
-          aria-label="Nhóm ngành chu kỳ QMV"
-          value={sectorGroupFilter}
+          aria-label="Nhóm tín hiệu nhanh Sumi v4"
+          value={v4PresetMode}
           onChange={(e) => {
-            setSectorGroupFilter(e.target.value)
-            setSectorFilter('')
+            const nextMode = e.target.value as SumiV4QuickPresetMode
+            setV4PresetMode(nextMode)
+            if (nextMode !== 'none' && nextMode !== 'exit_warning') {
+              setSortCol('nativeBbPriorityScore')
+              setSortDir('descending')
+            }
           }}
-          className="px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
-          style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+          className="h-[24px] max-w-[170px] px-1.5 rounded text-[11px] font-medium shrink-0"
+          style={{
+            backgroundColor: v4PresetMode !== 'none' ? 'rgba(8, 153, 129, 0.14)' : 'var(--tv-bg-input)',
+            color: v4PresetMode !== 'none' ? 'var(--tv-up-text)' : 'var(--tv-text-primary)',
+            border: `1px solid ${v4PresetMode !== 'none' ? '#089981' : 'var(--tv-border)'}`,
+          }}
         >
-          <option value="">Nhóm 1–3</option>
-          <option value="GROUP_1">Nhóm 1: Tài chính</option>
-          <option value="GROUP_2">Nhóm 2: Chu kỳ</option>
-          <option value="GROUP_3">Nhóm 3: Phòng thủ</option>
+          <option value="none">Tín hiệu nhanh: Mọi mã</option>
+          {SUMI_V4_TWO_STEP_PRESETS.map((preset) => (
+            <option key={preset.mode} value={preset.mode}>
+              {preset.label}
+            </option>
+          ))}
         </select>
-
-        <select
-          aria-label="Ngành QMV chi tiết"
-          value={sectorFilter}
-          onChange={(e) => setSectorFilter(e.target.value)}
-          className="px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
-          style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-        >
-          <option value="">11 Ngành QMV</option>
-          <option value="BANKING">Ngân hàng</option>
-          <option value="BROKERAGE">Chứng khoán</option>
-          <option value="REAL_ESTATE">BĐS Dân cư</option>
-          <option value="CONSTRUCTION_STEEL">XD &amp; Thép</option>
-          <option value="RETAIL">Bán lẻ</option>
-          <option value="TECH_TELECOM">Công nghệ</option>
-          <option value="INDUSTRIAL_LOGISTICS">KCN &amp; Cảng</option>
-          <option value="OIL_GAS_CHEM">Dầu khí &amp; HC</option>
-          <option value="CONSUMER_FNB">Thực phẩm F&amp;B</option>
-          <option value="UTILITIES_DEFENSIVE">Điện / Nước / BH</option>
-          <option value="OTHER_CYCLICAL">Sản xuất khác</option>
-        </select>
-
-        <select
-          aria-label="Phân tầng thị giá QMV"
-          value={priceTierFilter}
-          onChange={(e) => setPriceTierFilter(e.target.value)}
-          className="px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
-          style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-        >
-          <option value="">Mọi thị giá</option>
-          <option value="OVER_50K">≥ 50k</option>
-          <option value="30K_50K">30k – 50k</option>
-          <option value="10K_30K">10k – 30k</option>
-          <option value="UNDER_10K">Trà đá (&lt; 10k)</option>
-        </select>
-
-        <label
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
-          style={{
-            backgroundColor: defaultLiq50k ? 'rgba(8, 153, 129, 0.14)' : 'var(--tv-bg-input)',
-            border: `1px solid ${defaultLiq50k ? 'rgba(8, 153, 129, 0.45)' : 'var(--tv-border)'}`,
-            color: defaultLiq50k ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
-          }}
-          title="Ngưỡng thanh khoản mặc định trên QMV Screener V7: KLGD bình quân 20 phiên >= 50,000 cp"
-        >
-          <input
-            type="checkbox"
-            checked={defaultLiq50k}
-            onChange={(e) => setDefaultLiq50k(e.target.checked)}
-            className="m-0"
-          />
-          <span className="font-medium">KL20 ≥ 50k</span>
-        </label>
-
-        <label
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
-          style={{
-            backgroundColor: hideBoCung ? 'rgba(255, 152, 0, 0.14)' : 'var(--tv-bg-input)',
-            border: `1px solid ${hideBoCung ? 'rgba(180, 83, 9, 0.45)' : 'var(--tv-border)'}`,
-            color: hideBoCung ? 'var(--tv-amber-text)' : 'var(--tv-text-secondary)',
-          }}
-          title="Tự động phát hiện và ẩn cổ phiếu Bo cung quay tay (CV Vol thấp bất thường + neo giá đóng cửa)"
-        >
-          <input
-            type="checkbox"
-            checked={hideBoCung}
-            onChange={(e) => setHideBoCung(e.target.checked)}
-            className="m-0"
-          />
-          <span className="font-medium">
-            Ẩn Bo cung{result?.boCungHiddenCount ? ` (${result.boCungHiddenCount})` : ''}
-          </span>
-        </label>
-
-        <label
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
-          style={{
-            backgroundColor: onlySafeAntiDelisting ? 'rgba(41, 98, 255, 0.15)' : 'var(--tv-bg-input)',
-            border: `1px solid ${onlySafeAntiDelisting ? 'rgba(41, 98, 255, 0.45)' : 'var(--tv-border)'}`,
-            color: onlySafeAntiDelisting ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
-          }}
-          title="Cổng 'Không được chết' (5 tiêu chí QMV) + lọc rủi ro Beneish M-Score > -1.78"
-        >
-          <input
-            type="checkbox"
-            checked={onlySafeAntiDelisting}
-            onChange={(e) => setOnlySafeAntiDelisting(e.target.checked)}
-            className="m-0"
-          />
-          <span className="font-medium">Không được chết</span>
-        </label>
-
-        <label
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
-          style={{
-            backgroundColor: onlyU6QualityPass ? 'rgba(16, 185, 129, 0.16)' : 'var(--tv-bg-input)',
-            border: `1px solid ${onlyU6QualityPass ? 'rgba(16, 185, 129, 0.48)' : 'var(--tv-border)'}`,
-            color: onlyU6QualityPass ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
-          }}
-          title="Cổng U6 BCTC PIT (CAND_K): Loại lỗ TTM / ROE âm, loại pha loãng giấy IAS-33 >= 20% ROE yếu & DT2 suy thoái"
-        >
-          <input
-            type="checkbox"
-            checked={onlyU6QualityPass}
-            onChange={(e) => setOnlyU6QualityPass(e.target.checked)}
-            className="m-0"
-          />
-          <span className="font-medium">Cổng U6 BCTC</span>
-        </label>
-
-        <label
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
-          style={{
-            backgroundColor: onlyU3LeaderPass ? 'rgba(59, 130, 246, 0.16)' : 'var(--tv-bg-input)',
-            border: `1px solid ${onlyU3LeaderPass ? 'rgba(59, 130, 246, 0.48)' : 'var(--tv-border)'}`,
-            color: onlyU3LeaderPass ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
-          }}
-          title="Cổng U3 (CAND_K): Sức mạnh tương đối RS20/RS60 khỏe hơn VNINDEX, không kẹp cung 120p & không mua đuổi quá xa SMA50"
-        >
-          <input
-            type="checkbox"
-            checked={onlyU3LeaderPass}
-            onChange={(e) => setOnlyU3LeaderPass(e.target.checked)}
-            className="m-0"
-          />
-          <span className="font-medium">Cổng U3 RS</span>
-        </label>
 
         <button
           type="button"
-          onClick={() => setShowNineBallRadar((v) => !v)}
-          className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
-          style={{
-            backgroundColor: showNineBallRadar ? 'rgba(8, 153, 129, 0.14)' : 'var(--tv-bg-panel)',
-            borderColor: showNineBallRadar ? 'var(--tv-up)' : 'var(--tv-border)',
-            color: showNineBallRadar ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
+          data-testid="screener-macro-drawer-toggle-btn"
+          aria-expanded={showMacroFilterDrawer}
+          onClick={() => {
+            macroDrawerManualRef.current = true
+            setShowMacroFilterDrawer((v) => !v)
           }}
-          title="Ẩn/hiện Trạm Radar Top-Down (Nhiệt kế Tỷ trọng Vốn + Bàn cờ 9 Quả Bóng)"
+          className="h-[24px] inline-flex items-center gap-1 px-2 rounded text-[11px] font-medium border cursor-pointer shrink-0 whitespace-nowrap"
+          style={{
+            backgroundColor: showMacroFilterDrawer ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
+            borderColor: showMacroFilterDrawer ? 'var(--tv-accent)' : 'var(--tv-border)',
+            color: showMacroFilterDrawer ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
+          }}
+          title="Thu/mở ngăn Ngành, Cổng Chất lượng U6/U3, Hộp Số Vốn Vĩ Mô, Bàn cờ 9 Bóng & Phễu 2 Bước AND"
         >
-          9 Bóng
+          <span>Bộ lọc &amp; Vĩ mô</span>
+          {selectedSignals.length > 0 && (
+            <span
+              className="px-1 py-0 rounded text-[10px] font-bold"
+              style={{ backgroundColor: 'rgba(41, 98, 255, 0.2)', color: 'var(--tv-accent-text)' }}
+            >
+              +{selectedSignals.length}
+            </span>
+          )}
+          <ChevronDown
+            className={`w-3 h-3 shrink-0 transition-transform ${showMacroFilterDrawer ? 'rotate-180' : ''}`}
+          />
         </button>
 
-        {hasAnyActiveFilter && (
-          <button
-            type="button"
-            onClick={handleClearAllDefaultFilters}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium border cursor-pointer shrink-0 whitespace-nowrap"
-            style={{
-              backgroundColor: 'rgba(242, 54, 69, 0.10)',
-              borderColor: 'rgba(242, 54, 69, 0.35)',
-              color: 'var(--tv-down-text)',
-            }}
-            title="Quy tắc QMV B5: Gỡ bộ lọc mặc định để xem toàn bộ cổ phiếu kể cả thanh khoản thấp"
-          >
-            <FilterX className="w-3 h-3 shrink-0" />
-            <span>Gỡ bộ lọc mặc định</span>
-          </button>
-        )}
+        <button
+          ref={popoverBtnRef}
+          type="button"
+          data-testid="screener-advanced-filters-btn"
+          aria-expanded={showAdvancedFilters}
+          onClick={() => setShowAdvancedFilters((v) => !v)}
+          className="h-[24px] inline-flex items-center gap-1 px-2 rounded text-[11px] font-medium border cursor-pointer shrink-0 whitespace-nowrap"
+          style={{
+            backgroundColor: showAdvancedFilters ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
+            borderColor: showAdvancedFilters ? 'var(--tv-accent)' : 'var(--tv-border)',
+            color: showAdvancedFilters ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+          }}
+          title="Mở bảng Bộ lọc nâng cao MTF 1W/1H, RSI/RVol, Cơ bản DN01, Bộ lọc đã lưu & Đồng bộ EOD"
+        >
+          <SlidersHorizontal className="w-3 h-3 shrink-0" />
+          <span>Bộ lọc nâng cao</span>
+          <ChevronDown
+            className={`w-3 h-3 shrink-0 transition-transform ${showAdvancedFilters ? 'rotate-180' : ''}`}
+          />
+        </button>
 
         <div className="flex items-center gap-1 ml-auto shrink-0">
-          <input
-            type="text"
-            aria-label="Tìm nhanh theo mã hoặc ngành trong bảng lọc"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void runScan()
-            }}
-            placeholder="Tìm mã / ngành..."
-            className="w-32 sm:w-36 px-2 py-0.5 rounded text-[10.5px] shrink-0"
-            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
-          />
+          {result && !isDojoBlindUnrevealed && (
+            <span
+              data-testid="screener-result-count-badge"
+              className="text-[11px] tabular-nums pr-1 whitespace-nowrap"
+              style={{ color: 'var(--tv-text-secondary)' }}
+              title={`Khớp ${result.matchedSymbols} / ${result.scannedSymbols} mã (${result.elapsedMs}ms)`}
+            >
+              <strong>{result.matchedSymbols}</strong>/{result.scannedSymbols}
+            </span>
+          )}
           <button
             type="button"
             disabled={scanning}
             onClick={() => void runScan()}
-            className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
+            className="h-[24px] inline-flex items-center gap-1 px-2 rounded text-[11px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
           >
             <Radar className="w-3 h-3 shrink-0" />
             <span>{scanning ? 'Đang lọc...' : 'Lọc QMV'}</span>
-          </button>
-          <button
-            ref={popoverBtnRef}
-            type="button"
-            onClick={() => setShowAdvancedFilters((v) => !v)}
-            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border cursor-pointer shrink-0 whitespace-nowrap"
-            style={{
-              backgroundColor: showAdvancedFilters ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
-              borderColor: showAdvancedFilters ? 'var(--tv-accent)' : 'var(--tv-border)',
-              color: showAdvancedFilters ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
-            }}
-            title="Mở bảng Lọc sâu MTF 1W/1H, RSI/RVol, Cơ bản DN01, Bộ lọc đã lưu & Đồng bộ EOD"
-          >
-            <SlidersHorizontal className="w-3 h-3 shrink-0" />
-            <span>⚙ Lọc sâu</span>
           </button>
           <button
             type="button"
@@ -1735,7 +1619,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               const wlName = `Lọc ${exchangeFilter} (${new Date().toISOString().slice(5, 10)})`
               void createWatchlistWithSymbols(wlName, topTickers)
             }}
-            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-40 shrink-0 whitespace-nowrap"
+            className="h-[24px] inline-flex items-center gap-1 px-1.5 rounded text-[10.5px] font-medium border cursor-pointer disabled:opacity-40 shrink-0 whitespace-nowrap"
             style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
             title="Lưu nhanh các mã lọc được (tối đa 60 mã) thành một Danh mục Watchlist mới"
           >
@@ -1746,7 +1630,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
             type="button"
             disabled={isDojoBlindUnrevealed}
             onClick={handleExportCsv}
-            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-40 shrink-0 whitespace-nowrap"
+            className="h-[24px] inline-flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-40 shrink-0 whitespace-nowrap"
             style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
             title="Xuất bảng kết quả QMV Screener ra CSV"
           >
@@ -1766,7 +1650,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               onClick={() => scrollTableHorizontally(-280)}
               title="Cuộn ngang bảng sang trái (‹)"
               aria-label="Cuộn ngang bảng sang trái"
-              className="w-6 h-5 inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
+              className="w-[24px] h-[22px] inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
               style={{
                 color: hasScrollLeft ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                 borderRight: '1px solid var(--tv-border)',
@@ -1781,7 +1665,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               onClick={() => scrollTableHorizontally(280)}
               title="Cuộn ngang bảng sang phải để xem thêm cột kỹ thuật & định giá (›)"
               aria-label="Cuộn ngang bảng sang phải"
-              className="w-6 h-5 inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
+              className="w-[24px] h-[22px] inline-flex items-center justify-center border-0 bg-transparent cursor-pointer disabled:opacity-40"
               style={{
                 color: hasScrollRight ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
               }}
@@ -1789,19 +1673,243 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
           </div>
-          {result && !isDojoBlindUnrevealed && (
-            <span className="text-[11px] tabular-nums pl-1 whitespace-nowrap" style={{ color: 'var(--tv-text-secondary)' }}>
-              <strong>{result.matchedSymbols}</strong>/{result.scannedSymbols} · {result.elapsedMs}ms
+        </div>
+      </div>
+
+      {/* Collapsible Secondary Gates & Macro/9-Ball/2-Step Drawer (collapsed by default on < 860px screens!) */}
+      <div
+        data-testid="screener-macro-filter-drawer"
+        hidden={!showMacroFilterDrawer}
+        className="shrink-0"
+        style={{ display: showMacroFilterDrawer ? 'block' : 'none' }}
+      >
+        <div
+          className="h-[30px] flex items-center gap-1.5 px-2.5 py-0.5 flex-nowrap overflow-x-auto no-scrollbar text-[10.5px]"
+          style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-elevated)' }}
+        >
+          {hasYumekoPlugin && yumekoBaskets && (
+            <div className="inline-flex items-center gap-1 shrink-0">
+              {(
+                [
+                  {
+                    key: 'QMV_PORTFOLIO' as const,
+                    label: `💼 Danh mục (${yumekoBaskets.portfolioSymbols.length})`,
+                    title: `💼 Danh mục hiện tại (PIT <= ${yumekoBaskets.portfolioAsOf ?? yumekoBaskets.asOf ?? 'hiện tại'})`,
+                  },
+                  {
+                    key: 'QMV_SCREENER' as const,
+                    label: `⭐ Screener QMV (${yumekoBaskets.screenerSymbols.length})`,
+                    title: `⭐ Cơ hội Screener QMV (PIT <= ${yumekoBaskets.screenerAsOf ?? yumekoBaskets.asOf ?? 'hiện tại'})`,
+                  },
+                  {
+                    key: 'QMV_IDEALS' as const,
+                    label: `💡 Ideals QMV (${yumekoBaskets.idealsSymbols.length})`,
+                    title: `💡 Cơ hội Ideals QMV (PIT <= ${yumekoBaskets.idealsAsOf ?? yumekoBaskets.asOf ?? 'hiện tại'})`,
+                  },
+                ] as const
+              ).map((b) => {
+                const active = exchangeFilter === b.key
+                return (
+                  <button
+                    key={b.key}
+                    type="button"
+                    onClick={() => setExchangeFilter(active ? 'ALL_VN' : b.key)}
+                    title={b.title}
+                    className="px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+                    style={{
+                      backgroundColor: active ? 'rgba(41, 98, 255, 0.18)' : 'var(--tv-bg-panel)',
+                      borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
+                      color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+                    }}
+                  >
+                    {b.label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          <select
+            aria-label="Nhóm ngành chu kỳ QMV"
+            value={sectorGroupFilter}
+            onChange={(e) => {
+              setSectorGroupFilter(e.target.value)
+              setSectorFilter('')
+            }}
+            className="px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
+            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+          >
+            <option value="">Nhóm 1–3</option>
+            <option value="GROUP_1">Nhóm 1: Tài chính</option>
+            <option value="GROUP_2">Nhóm 2: Chu kỳ</option>
+            <option value="GROUP_3">Nhóm 3: Phòng thủ</option>
+          </select>
+
+          <select
+            aria-label="Ngành QMV chi tiết"
+            value={sectorFilter}
+            onChange={(e) => setSectorFilter(e.target.value)}
+            className="px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
+            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+          >
+            <option value="">11 Ngành QMV</option>
+            <option value="BANKING">Ngân hàng</option>
+            <option value="BROKERAGE">Chứng khoán</option>
+            <option value="REAL_ESTATE">BĐS Dân cư</option>
+            <option value="CONSTRUCTION_STEEL">XD &amp; Thép</option>
+            <option value="RETAIL">Bán lẻ</option>
+            <option value="TECH_TELECOM">Công nghệ</option>
+            <option value="INDUSTRIAL_LOGISTICS">KCN &amp; Cảng</option>
+            <option value="OIL_GAS_CHEM">Dầu khí &amp; HC</option>
+            <option value="CONSUMER_FNB">Thực phẩm F&amp;B</option>
+            <option value="UTILITIES_DEFENSIVE">Điện / Nước / BH</option>
+            <option value="OTHER_CYCLICAL">Sản xuất khác</option>
+          </select>
+
+          <select
+            aria-label="Phân tầng thị giá QMV"
+            value={priceTierFilter}
+            onChange={(e) => setPriceTierFilter(e.target.value)}
+            className="px-1.5 py-0.5 rounded text-[10.5px] shrink-0"
+            style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
+          >
+            <option value="">Mọi thị giá</option>
+            <option value="OVER_50K">≥ 50k</option>
+            <option value="30K_50K">30k – 50k</option>
+            <option value="10K_30K">10k – 30k</option>
+            <option value="UNDER_10K">Trà đá (&lt; 10k)</option>
+          </select>
+
+          <label
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: defaultLiq50k ? 'rgba(8, 153, 129, 0.14)' : 'var(--tv-bg-input)',
+              border: `1px solid ${defaultLiq50k ? 'rgba(8, 153, 129, 0.45)' : 'var(--tv-border)'}`,
+              color: defaultLiq50k ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
+            }}
+            title="Ngưỡng thanh khoản mặc định trên QMV Screener V7: KLGD bình quân 20 phiên >= 50,000 cp"
+          >
+            <input
+              type="checkbox"
+              checked={defaultLiq50k}
+              onChange={(e) => setDefaultLiq50k(e.target.checked)}
+              className="m-0"
+            />
+            <span className="font-medium">KL20 ≥ 50k</span>
+          </label>
+
+          <label
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: hideBoCung ? 'rgba(255, 152, 0, 0.14)' : 'var(--tv-bg-input)',
+              border: `1px solid ${hideBoCung ? 'rgba(180, 83, 9, 0.45)' : 'var(--tv-border)'}`,
+              color: hideBoCung ? 'var(--tv-amber-text)' : 'var(--tv-text-secondary)',
+            }}
+            title="Tự động phát hiện và ẩn cổ phiếu Bo cung quay tay (CV Vol thấp bất thường + neo giá đóng cửa)"
+          >
+            <input
+              type="checkbox"
+              checked={hideBoCung}
+              onChange={(e) => setHideBoCung(e.target.checked)}
+              className="m-0"
+            />
+            <span className="font-medium">
+              Ẩn Bo cung{result?.boCungHiddenCount ? ` (${result.boCungHiddenCount})` : ''}
             </span>
+          </label>
+
+          <label
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: onlySafeAntiDelisting ? 'rgba(41, 98, 255, 0.15)' : 'var(--tv-bg-input)',
+              border: `1px solid ${onlySafeAntiDelisting ? 'rgba(41, 98, 255, 0.45)' : 'var(--tv-border)'}`,
+              color: onlySafeAntiDelisting ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+            }}
+            title="Cổng 'Không được chết' (5 tiêu chí QMV) + lọc rủi ro Beneish M-Score > -1.78"
+          >
+            <input
+              type="checkbox"
+              checked={onlySafeAntiDelisting}
+              onChange={(e) => setOnlySafeAntiDelisting(e.target.checked)}
+              className="m-0"
+            />
+            <span className="font-medium">Không được chết</span>
+          </label>
+
+          <label
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: onlyU6QualityPass ? 'rgba(16, 185, 129, 0.16)' : 'var(--tv-bg-input)',
+              border: `1px solid ${onlyU6QualityPass ? 'rgba(16, 185, 129, 0.48)' : 'var(--tv-border)'}`,
+              color: onlyU6QualityPass ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
+            }}
+            title="Cổng U6 BCTC PIT (CAND_K): Loại lỗ TTM / ROE âm, loại pha loãng giấy IAS-33 >= 20% ROE yếu & DT2 suy thoái"
+          >
+            <input
+              type="checkbox"
+              checked={onlyU6QualityPass}
+              onChange={(e) => setOnlyU6QualityPass(e.target.checked)}
+              className="m-0"
+            />
+            <span className="font-medium">Cổng U6 BCTC</span>
+          </label>
+
+          <label
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded cursor-pointer select-none shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: onlyU3LeaderPass ? 'rgba(59, 130, 246, 0.16)' : 'var(--tv-bg-input)',
+              border: `1px solid ${onlyU3LeaderPass ? 'rgba(59, 130, 246, 0.48)' : 'var(--tv-border)'}`,
+              color: onlyU3LeaderPass ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+            }}
+            title="Cổng U3 (CAND_K): Sức mạnh tương đối RS20/RS60 khỏe hơn VNINDEX, không kẹp cung 120p & không mua đuổi quá xa SMA50"
+          >
+            <input
+              type="checkbox"
+              checked={onlyU3LeaderPass}
+              onChange={(e) => setOnlyU3LeaderPass(e.target.checked)}
+              className="m-0"
+            />
+            <span className="font-medium">Cổng U3 RS</span>
+          </label>
+
+          <button
+            type="button"
+            onClick={() => setShowNineBallRadar((v) => !v)}
+            className="px-1.5 py-0.5 rounded font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: showNineBallRadar ? 'rgba(8, 153, 129, 0.14)' : 'var(--tv-bg-panel)',
+              borderColor: showNineBallRadar ? 'var(--tv-up)' : 'var(--tv-border)',
+              color: showNineBallRadar ? 'var(--tv-up-text)' : 'var(--tv-text-secondary)',
+            }}
+            title="Ẩn/hiện Trạm Radar Top-Down (Nhiệt kế Tỷ trọng Vốn + Bàn cờ 9 Quả Bóng)"
+          >
+            9 Bóng
+          </button>
+
+          {hasAnyActiveFilter && (
+            <button
+              type="button"
+              onClick={handleClearAllDefaultFilters}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium border cursor-pointer shrink-0 whitespace-nowrap"
+              style={{
+                backgroundColor: 'rgba(242, 54, 69, 0.10)',
+                borderColor: 'rgba(242, 54, 69, 0.35)',
+                color: 'var(--tv-down-text)',
+              }}
+              title="Quy tắc QMV B5: Gỡ bộ lọc mặc định để xem toàn bộ cổ phiếu kể cả thanh khoản thấp"
+            >
+              <FilterX className="w-3 h-3 shrink-0" />
+              <span>Gỡ bộ lọc mặc định</span>
+            </button>
           )}
         </div>
       </div>
 
-      {/* Floating Popover Panel: Advanced MTF / DN01 / Numeric / Saved Screens / EOD (`⚙ Lọc sâu`) */}
+      {/* Floating Popover Panel: Advanced MTF / DN01 / Numeric / Saved Screens / EOD (`Bộ lọc nâng cao`) */}
       {showAdvancedFilters && (
         <div
           ref={popoverRef}
-          className="absolute left-2 right-2 top-[33px] z-30 rounded-md p-2.5 shadow-2xl space-y-2 text-[10.5px] tabular-nums max-h-[210px] overflow-y-auto tv-scroll"
+          className="absolute left-2 right-2 top-[37px] z-30 rounded-md p-2.5 shadow-2xl space-y-2 text-[10.5px] tabular-nums max-h-[210px] overflow-y-auto tv-scroll"
           style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
         >
           <div className="flex flex-wrap items-center gap-1.5">
@@ -2115,11 +2223,17 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
         </div>
       )}
 
-      {/* Bar 2 (`30px` single-line horizontal scroll: Slot Gearbox + Thermometer + 9-Ball + 2-Step Sumi v4 Presets & Signal Builder) */}
+      {/* Bar 2 (`30px` single-line horizontal scroll inside collapsible Macro/Signal Drawer: Slot Gearbox + Thermometer + 9-Ball + 2-Step Sumi v4 Presets & Signal Builder) */}
       <div
-        className="h-[30px] flex items-center gap-1.5 px-2.5 py-0.5 flex-nowrap overflow-x-auto no-scrollbar shrink-0 text-[10px] tabular-nums"
-        style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)' }}
+        data-testid="screener-macro-diagnostics-strip"
+        hidden={!showMacroFilterDrawer}
+        className="shrink-0"
+        style={{ display: showMacroFilterDrawer ? 'block' : 'none' }}
       >
+        <div
+          className="h-[30px] flex items-center gap-1.5 px-2.5 py-0.5 flex-nowrap overflow-x-auto no-scrollbar text-[10px] tabular-nums"
+          style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-panel)' }}
+        >
         {result && (
           <div
             className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border shrink-0 whitespace-nowrap"
@@ -2540,6 +2654,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
             <span>{contradictionWarningVi}</span>
           </span>
         )}
+        </div>
       </div>
 
       <div role="status" className="sr-only-live">
@@ -2736,8 +2851,8 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                       </div>
                     </td>
-                    <td className="text-[11px] max-w-[128px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
-                      {row.qmvSectorLabel ?? '—'}
+                    <td className="text-[11px] w-[108px] max-w-[108px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      <div className="truncate pr-1.5">{row.qmvSectorLabel ?? '—'}</div>
                     </td>
                     <td>
                       {row.moneyTier ? (
@@ -2773,9 +2888,10 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                     >
                       {row.rvol20 != null ? `${row.rvol20.toFixed(2)}x` : '—'}
                     </td>
-                    <td className="text-right text-[10.5px] pr-3">
-                      <div className="inline-flex items-center gap-1 justify-end">
+                    <td className="text-right text-[10.5px] w-[144px] max-w-[144px]">
+                      <div className="truncate pr-2.5">
                         <strong
+                          className="mr-1"
                           style={{
                             color:
                               (row.nativeBbPriorityScore ?? 0) >= 65
@@ -2789,7 +2905,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         </strong>
                         {row.nativeBbStatus && (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 mr-1 rounded text-[11px] font-bold"
                             style={{
                               backgroundColor:
                                 row.nativeBbStatus === 'TienKhoe'
@@ -2821,7 +2937,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.v4BuySignalKind === 'm2_breakout_lvn' && (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 mr-1 rounded text-[11px] font-bold"
                             style={{ backgroundColor: 'rgba(5, 150, 105, 0.20)', color: 'var(--tv-up-text)' }}
                             title={`★ M2 · Vượt Cản LVN (Tương ứng QMV Signal 4)${row.v4CausalRr != null ? ` · R:R ${row.v4CausalRr.toFixed(2)}` : ' · Open Air'}`}
                           >
@@ -2830,7 +2946,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.v4BuySignalKind === 'm3_flip_retest' && (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 mr-1 rounded text-[11px] font-bold"
                             style={{ backgroundColor: 'rgba(2, 132, 199, 0.20)', color: 'var(--tv-cyan-text)' }}
                             title={`★ M3 · Retest Flip-Zone Tiết Cung 2A-2 (Tương ứng QMV Signal 3)${row.v4CausalRr != null ? ` · R:R ${row.v4CausalRr.toFixed(2)}` : ' · Open Air'}`}
                           >
@@ -2839,7 +2955,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.v4BuySignalKind === 'watch_m1_support' && (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-semibold"
+                            className="px-1 py-0 mr-1 rounded text-[11px] font-semibold"
                             style={{ backgroundColor: 'rgba(148, 163, 184, 0.16)', color: 'var(--tv-muted-badge-text)' }}
                             title="◇ Nền M1 · Quan sát hộp đi ngang (Tương ứng QMV Signal 1–2)"
                           >
@@ -2848,7 +2964,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.nativeBbSupplyDryup && (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 mr-1 rounded text-[11px] font-bold"
                             style={{ backgroundColor: 'rgba(8, 153, 129, 0.14)', color: 'var(--tv-up-text)' }}
                             title="Tiết cung Tăng giá (dM > 0, dS < 0, EM03 > 0)"
                           >
@@ -2857,7 +2973,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                         )}
                         {row.nativeBbStealthAccum && (
                           <span
-                            className="px-1 py-0 rounded text-[11px] font-bold"
+                            className="px-1 py-0 mr-1 rounded text-[11px] font-bold"
                             style={{ backgroundColor: 'rgba(59, 130, 246, 0.16)', color: 'var(--tv-accent-text)' }}
                             title="Gom ngầm Nền hẹp (Stealth Accumulation)"
                           >
@@ -3061,12 +3177,14 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                     >
                       {row.healthScore != null ? row.healthScore.toFixed(0) : '—'}
                     </td>
-                    <td className="max-w-[270px] truncate text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                      {row.matchedSignals.length > 0 ? row.matchedSignals.join(' · ') : '—'}
+                    <td className="w-[210px] max-w-[210px] text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      <div className="truncate pr-2.5">
+                        {row.matchedSignals.length > 0 ? row.matchedSignals.join(' · ') : '—'}
+                      </div>
                     </td>
                     <td
                       data-testid="screener-sticky-forensic-col"
-                      className="sticky right-0 tv-sticky-col-right text-right text-[11px]"
+                      className="sticky right-0 tv-sticky-col-right text-right text-[11px] w-[216px] max-w-[224px]"
                       style={{
                         boxShadow: hasScrollRight ? '-12px 0 16px -6px rgba(0, 0, 0, 0.5)' : undefined,
                       }}

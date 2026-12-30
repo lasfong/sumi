@@ -1,24 +1,38 @@
-import React, { useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
 import {
+  Bookmark,
   Brain,
   Dice5,
   FlaskConical,
+  HelpCircle,
   History,
   Maximize2,
   Minimize2,
+  Play,
+  RefreshCw,
   Scissors,
   ShieldCheck,
   Swords,
 } from 'lucide-react'
+import * as api from '../api/tauri'
 import { KLineViewport } from '../chart/KLineViewport'
 import { useWorkspaceStore } from '../store/workspaceStore'
-import type { LabToolKey } from '../types/market'
+import type { DojoStaticSampleTagDto, LabToolKey } from '../types/market'
 import { ReplayControlBar } from './ReplayControlBar'
 import { SumiAgentDrawer } from './SumiAgentDrawer'
 import { AutonomousInspectorTab } from './dock/AutonomousInspectorTab'
 import { ForwardScorecardTab } from './dock/ForwardScorecardTab'
 import { PaperBrokerTab } from './dock/PaperBrokerTab'
 import { StrategyTesterTab } from './dock/StrategyTesterTab'
+
+export const LAB_DOJO_THEME_OPTIONS = [
+  { value: 'all_random', label: 'Đề ngẫu nhiên' },
+  { value: 'qmv_vpa_spring_accumulation', label: 'S1/S8: Cạn cung & Spring' },
+  { value: 'qmv_bb15_trend_pullback', label: 'S3/S7: BB(15,2) & Mây V7' },
+  { value: 'pa_medio_pullback_choch', label: 'S9: Medio Keylevel CHoCH' },
+  { value: 'unified_tam_hop_123bo', label: 'Sumi v4 · S10: Tam Hợp 123BO' },
+  { value: 'distribution_trap_defense', label: 'Phòng thủ Đỉnh / Upthrust' },
+] as const
 
 export interface LabToolDescriptor {
   key: LabToolKey
@@ -101,11 +115,61 @@ export const LabWorkspacePanel: React.FC = () => {
   const replay = useWorkspaceStore((s) => s.replay)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const startRandomBlindDrill = useWorkspaceStore((s) => s.startRandomBlindDrill)
+  const startReplay = useWorkspaceStore((s) => s.startReplay)
+  const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const setReplaySelectingCut = useWorkspaceStore((s) => s.setReplaySelectingCut)
   const stopReplay = useWorkspaceStore((s) => s.stopReplay)
+  const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const [blindTheme, setBlindTheme] = useState<string>('unified_tam_hop_123bo')
   const [chartCollapsedInLab, setChartCollapsedInLab] = useState<boolean>(false)
+  const [staticSamples, setStaticSamples] = useState<DojoStaticSampleTagDto[]>([])
+  const [staticSamplesOpen, setStaticSamplesOpen] = useState<boolean>(false)
+  const [loadingStaticSamples, setLoadingStaticSamples] = useState<boolean>(false)
+
+  const refreshStaticSamples = useCallback(async () => {
+    setLoadingStaticSamples(true)
+    try {
+      const list = await api.listDojoStaticSamples(100)
+      setStaticSamples(Array.isArray(list) ? list : [])
+    } catch {
+      // ignore offline / non-desktop runtime fallback errors
+    } finally {
+      setLoadingStaticSamples(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (activeLabTool === 'dojo_t2') {
+      void refreshStaticSamples()
+    }
+  }, [activeLabTool, replay?.cursorIndex, refreshStaticSamples])
+
+  const handleReviewStaticSample = (sample: DojoStaticSampleTagDto) => {
+    const rawAlias = sample.aliasOrTicker.trim()
+    const isBlindAlias =
+      rawAlias.toUpperCase().startsWith('MÃ ẨN') || rawAlias.toUpperCase().startsWith('DOJO')
+    const validThemeSet = new Set<string>(LAB_DOJO_THEME_OPTIONS.map((o) => o.value))
+    const matchedTheme = validThemeSet.has(sample.patternTag) ? sample.patternTag : blindTheme
+    setStaticSamplesOpen(false)
+    if (!isBlindAlias && rawAlias) {
+      setActiveTicker(rawAlias, 'pane-0')
+      void startReplay(null).then(() => {
+        pushToast(
+          'info',
+          `Đã mở ôn tập mẫu tĩnh ${rawAlias} (${sample.patternTag} · nến #${sample.cursorBarIndex + 1})`,
+        )
+      })
+      return
+    }
+    setBlindTheme(matchedTheme)
+    void startRandomBlindDrill(matchedTheme).then(() => {
+      pushToast(
+        'info',
+        `Đã bốc đề ôn tập theo mẫu tĩnh ${sample.patternTag} (R:R mục tiêu ${sample.estimatedRr.toFixed(1)})`,
+      )
+    })
+  }
 
   const mainPane =
     (replay?.active
@@ -210,18 +274,26 @@ export const LabWorkspacePanel: React.FC = () => {
         </div>
       </div>
 
-      {/* 1-Line Plain Vietnamese Explanation Banner + Contextual Quick Controls */}
+      {/* Compact 1-Row Plain Vietnamese Explanation Bar + Contextual Quick Controls (`[P1-03]`, `[P2-04]`, `[P2-05]`) */}
       <div
         data-testid="lab-tool-description-bar"
-        className="flex items-center justify-between gap-2 px-3 py-1.5 shrink-0 text-[11px] flex-wrap"
+        className="relative h-[34px] flex items-center justify-between gap-2 px-2.5 shrink-0 text-[11px] flex-nowrap"
         style={{
           backgroundColor: 'var(--tv-bg-elevated)',
           borderBottom: '1px solid var(--tv-border)',
         }}
       >
-        <div className="min-w-0 flex items-center gap-2">
-          <strong className="shrink-0">{activeDescriptor.fullTitleVi}:</strong>
-          <span style={{ color: 'var(--tv-text-secondary)' }}>
+        <div
+          className="min-w-0 flex-1 flex items-center gap-1.5 overflow-hidden"
+          title={activeDescriptor.descriptionVi}
+        >
+          <strong className="shrink-0 whitespace-nowrap">{activeDescriptor.fullTitleVi}</strong>
+          <HelpCircle
+            aria-hidden="true"
+            className="w-3.5 h-3.5 shrink-0"
+            style={{ color: 'var(--tv-text-secondary)' }}
+          />
+          <span className="truncate" style={{ color: 'var(--tv-text-secondary)' }}>
             {activeDescriptor.descriptionVi}
           </span>
         </div>
@@ -232,39 +304,60 @@ export const LabWorkspacePanel: React.FC = () => {
               aria-label="Chuyên đề bài tập mù Dojo"
               value={blindTheme}
               onChange={(e) => setBlindTheme(e.target.value)}
-              className="px-2 py-0.5 rounded text-[11px]"
+              className="h-[24px] px-2 rounded text-[11px] max-w-[195px]"
               style={{
                 backgroundColor: 'var(--tv-bg-input)',
                 color: 'var(--tv-text-primary)',
                 border: '1px solid var(--tv-border)',
               }}
             >
-              <option value="unified_tam_hop_123bo">Chuyên đề: Tam Hợp S10 (Chạm 2)</option>
-              <option value="pa_medio_pullback_choch">Chuyên đề: Medio S9 (CHoCH)</option>
-              <option value="qmv_vpa_spring_accumulation">Chuyên đề: QMV Spring &amp; Tiết Cung</option>
-              <option value="distribution_trap_defense">Chuyên đề: Phòng Thủ Đỉnh Phân Phối</option>
+              {LAB_DOJO_THEME_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
             <button
               type="button"
               data-testid="lab-start-blind-drill-btn"
               onClick={() => void startRandomBlindDrill(blindTheme)}
-              className="px-2.5 py-1 rounded text-[11px] font-bold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer inline-flex items-center gap-1"
+              className="h-[24px] px-2.5 rounded text-[11px] font-bold bg-[#047857] hover:bg-[#065f46] text-white border-0 cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
             >
-              <Dice5 className="w-3.5 h-3.5" />
+              <Dice5 className="w-3.5 h-3.5 shrink-0" />
               <span>Bốc Đề Thi Mù Mới</span>
+            </button>
+            <button
+              type="button"
+              data-testid="lab-dojo-static-samples-btn"
+              aria-expanded={staticSamplesOpen}
+              onClick={() => {
+                const next = !staticSamplesOpen
+                setStaticSamplesOpen(next)
+                if (next) void refreshStaticSamples()
+              }}
+              className="h-[24px] px-2 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+              style={{
+                backgroundColor: staticSamplesOpen ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
+                borderColor: staticSamplesOpen ? 'var(--tv-accent)' : 'var(--tv-border)',
+                color: staticSamplesOpen ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
+              }}
+              title="Xem Kho Mẫu Thống Kê Tĩnh Đã Lưu (+Mẫu tĩnh từ thanh Dojo/Replay) và chọn ôn tập lại"
+            >
+              <Bookmark className="w-3 h-3 shrink-0" />
+              <span>Kho Mẫu Tĩnh ({staticSamples.length})</span>
             </button>
             {!isBlindMasked && (
               <button
                 type="button"
                 onClick={() => setReplaySelectingCut(!replaySelectingCut)}
-                className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1"
+                className="h-[24px] px-2 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
                 style={{
                   backgroundColor: replaySelectingCut ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
                   borderColor: replaySelectingCut ? 'var(--tv-accent)' : 'var(--tv-border)',
                   color: 'var(--tv-text-primary)',
                 }}
               >
-                <Scissors className="w-3 h-3" />
+                <Scissors className="w-3 h-3 shrink-0" />
                 <span>{replaySelectingCut ? 'Chọn nến cắt...' : 'Tua mã hiện tại'}</span>
               </button>
             )}
@@ -272,7 +365,7 @@ export const LabWorkspacePanel: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void stopReplay()}
-                className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent"
+                className="h-[24px] px-2 rounded text-[11px] font-semibold border cursor-pointer bg-transparent whitespace-nowrap"
                 style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-down-text)' }}
               >
                 Thoát Replay
@@ -285,7 +378,7 @@ export const LabWorkspacePanel: React.FC = () => {
           <button
             type="button"
             onClick={() => setChartCollapsedInLab((v) => !v)}
-            className="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 shrink-0"
+            className="h-[24px] px-2 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 shrink-0 whitespace-nowrap"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               borderColor: 'var(--tv-border)',
@@ -306,6 +399,79 @@ export const LabWorkspacePanel: React.FC = () => {
           </button>
         )}
       </div>
+
+      {/* Collapsible Saved Dojo Static Samples Drawer (`[P2-04]`) */}
+      {activeDescriptor.key === 'dojo_t2' && staticSamplesOpen && (
+        <div
+          data-testid="lab-dojo-static-samples-panel"
+          className="px-3 py-2 shrink-0 text-[11px] space-y-1.5 max-h-[168px] overflow-y-auto tv-scroll"
+          style={{
+            backgroundColor: 'var(--tv-bg-panel)',
+            borderBottom: '1px solid var(--tv-border)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold">
+              📚 Kho Mẫu Tĩnh Đã Lưu ({staticSamples.length}) — Gắn nhãn từ nút &ldquo;+Mẫu tĩnh&rdquo; khi tập Dojo
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void refreshStaticSamples()}
+                className="tv-btn h-6 px-2 text-[11px]"
+                title="Làm mới danh sách mẫu tĩnh Dojo"
+              >
+                <RefreshCw className={`w-3 h-3 ${loadingStaticSamples ? 'animate-spin' : ''}`} />
+                <span>Làm mới</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setStaticSamplesOpen(false)}
+                className="tv-btn h-6 px-2 text-[11px]"
+              >
+                Đóng
+              </button>
+            </div>
+          </div>
+          {staticSamples.length === 0 ? (
+            <div className="py-2 text-center" style={{ color: 'var(--tv-text-secondary)' }}>
+              Chưa có mẫu tĩnh nào. Khi đang chạy Bar Replay hoặc Thi Mù Dojo, bấm nút <strong>+Mẫu tĩnh</strong> trên thanh điều khiển để lưu mẫu hình vào kho 100 biểu đồ.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-1.5">
+              {staticSamples.map((sample) => (
+                <div
+                  key={sample.id}
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border tabular-nums"
+                  style={{
+                    backgroundColor: 'var(--tv-bg-elevated)',
+                    borderColor: 'var(--tv-border)',
+                  }}
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">
+                      {sample.aliasOrTicker} · Phiên #{sample.cursorBarIndex + 1} · R:R{' '}
+                      {sample.estimatedRr.toFixed(1)}
+                    </div>
+                    <div className="truncate text-[10.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                      [{sample.patternTag}] {sample.note}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleReviewStaticSample(sample)}
+                    className="h-6 px-2 rounded text-[10.5px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1 shrink-0"
+                    title="Mở ôn tập lại mẫu hình này"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>Ôn tập</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Active Lab Tool Workspace Body */}
       <div

@@ -24,7 +24,7 @@ function createPositionOverlay(side: 'long' | 'short'): OverlayTemplate {
     needDefaultPointFigure: true,
     needDefaultXAxisFigure: true,
     needDefaultYAxisFigure: true,
-    createPointFigures: ({ chart, coordinates, overlay }) => {
+    createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
       if (coordinates.length < 2) return []
       const pts = overlay.points
       const entryPt = pts[0]
@@ -63,6 +63,20 @@ function createPositionOverlay(side: 'long' | 'short'): OverlayTemplate {
       const tpHeight = Math.max(2, Math.abs(tpY - entryY))
       const slTop = Math.min(entryY, slY)
       const slHeight = Math.max(2, Math.abs(slY - entryY))
+      const paneH = bounding?.height ?? 0
+      const safeBottomBadgeMaxY = paneH > 64 ? paneH - 12 : Number.POSITIVE_INFINITY
+      const rawTpBadgeY = isLong ? tpTop - 4 : tpTop + tpHeight + 4
+      const tpBadgeBaseline: 'top' | 'bottom' = isLong ? 'bottom' : 'top'
+      const tpBadgeY =
+        tpBadgeBaseline === 'top'
+          ? Math.min(rawTpBadgeY, Math.max(6, safeBottomBadgeMaxY - 18))
+          : Math.max(20, Math.min(rawTpBadgeY, safeBottomBadgeMaxY))
+      const rawSlBadgeY = isLong ? slTop + slHeight + 4 : slTop - 4
+      const slBadgeBaseline: 'top' | 'bottom' = isLong ? 'top' : 'bottom'
+      const slBadgeY =
+        slBadgeBaseline === 'top'
+          ? Math.min(rawSlBadgeY, Math.max(6, safeBottomBadgeMaxY - 18))
+          : Math.max(20, Math.min(rawSlBadgeY, safeBottomBadgeMaxY))
 
       const figures: OverlayFigure[] = [
         // Profit (Target) Zone — Emerald Green
@@ -104,9 +118,9 @@ function createPositionOverlay(side: 'long' | 'short'): OverlayTemplate {
           ignoreEvent: true,
           attrs: {
             x: x1 + 6,
-            y: isLong ? tpTop - 4 : tpTop + tpHeight + 4,
+            y: tpBadgeY,
             text: `TP ${formatChartPrice(chart, tpVal)} (${targetPct >= 0 ? '+' : ''}${targetPct.toFixed(2)}%)`,
-            baseline: isLong ? 'bottom' : 'top',
+            baseline: tpBadgeBaseline,
           },
           styles: {
             style: 'fill',
@@ -152,9 +166,9 @@ function createPositionOverlay(side: 'long' | 'short'): OverlayTemplate {
           ignoreEvent: true,
           attrs: {
             x: x1 + 6,
-            y: isLong ? slTop + slHeight + 4 : slTop - 4,
+            y: slBadgeY,
             text: `SL ${formatChartPrice(chart, slVal)} (-${Math.abs(stopPct).toFixed(2)}%)`,
-            baseline: isLong ? 'top' : 'bottom',
+            baseline: slBadgeBaseline,
           },
           styles: {
             style: 'fill',
@@ -183,7 +197,7 @@ export const priceDateRange: OverlayTemplate = {
   needDefaultPointFigure: true,
   needDefaultXAxisFigure: true,
   needDefaultYAxisFigure: true,
-  createPointFigures: ({ chart, coordinates, overlay }) => {
+  createPointFigures: ({ chart, coordinates, bounding, overlay }) => {
     if (coordinates.length < 2) return []
     const c0 = coordinates[0]
     const c1 = coordinates[1]
@@ -269,7 +283,14 @@ export const priceDateRange: OverlayTemplate = {
         ignoreEvent: true,
         attrs: {
           x: midX,
-          y: isUp ? y - 6 : y + height + 6,
+          y:
+            bounding && bounding.height > 64
+              ? isUp
+                ? Math.max(24, Math.min(y - 6, bounding.height - 12))
+                : Math.min(y + height + 6, Math.max(6, bounding.height - 34))
+              : isUp
+                ? y - 6
+                : y + height + 6,
           text: label,
           align: 'center',
           baseline: isUp ? 'bottom' : 'top',

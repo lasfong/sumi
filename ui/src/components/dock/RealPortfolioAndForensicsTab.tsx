@@ -72,9 +72,10 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
   const personalForensics = useWorkspaceStore((s) => s.personalForensics)
   const companionHydrating = useWorkspaceStore((s) => s.companionHydrating)
+  const dataStatus = useWorkspaceStore((s) => s.dataStatus)
   const syncStatus = useWorkspaceStore((s) => s.syncStatus)
   const syncingRealPortfolio = useWorkspaceStore((s) => s.syncingRealPortfolio)
-  const syncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
+  const rawSyncRealPortfolioNow = useWorkspaceStore((s) => s.syncRealPortfolioNow)
   const syncUniverseEod = useWorkspaceStore((s) => s.syncUniverseEod)
   const syncingEod = useWorkspaceStore((s) => s.syncingEod)
   const theme = useWorkspaceStore((s) => s.theme)
@@ -96,7 +97,25 @@ export const RealPortfolioAndForensicsTab: React.FC<RealPortfolioAndForensicsTab
     replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
   )
 
+  const syncRealPortfolioNow = async (force: boolean) => {
+    if (dataStatus?.offlineMode) {
+      pushToast(
+        'warning',
+        'Đang bật Chế độ Ngoại tuyến — hãy tắt Ngoại tuyến trong Trung tâm Dữ liệu trước khi đồng bộ Danh mục từ Doraemi/Yumeko.',
+      )
+      return
+    }
+    await rawSyncRealPortfolioNow(force)
+  }
+
   const handleUpgradePersonalScopeOauth = async () => {
+    if (dataStatus?.offlineMode) {
+      pushToast(
+        'warning',
+        'Đang bật Chế độ Ngoại tuyến — hãy tắt Ngoại tuyến trước khi đăng nhập cấp quyền personal:read.',
+      )
+      return
+    }
     setOauthBusy(true)
     try {
       const latestSync = syncStatus ?? (await api.syncGetStatus().catch(() => null))

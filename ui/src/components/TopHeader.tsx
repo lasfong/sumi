@@ -25,9 +25,11 @@ import {
   Maximize2,
   Minimize2,
   Moon,
+  MoreHorizontal,
   PanelBottom,
   PanelRight,
   PlusCircle,
+  Redo2,
   RefreshCw,
   RotateCcw,
   Rows2,
@@ -38,6 +40,7 @@ import {
   Sun,
   Target,
   Trash2,
+  Undo2,
   Upload,
   Wifi,
   WifiOff,
@@ -147,13 +150,55 @@ export const TopHeader: React.FC = () => {
   const removeCompareTicker = useWorkspaceStore((s) => s.removeCompareTicker)
   const clearCompareTickers = useWorkspaceStore((s) => s.clearCompareTickers)
   const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
+  const undoIndicatorChange = useWorkspaceStore((s) => s.undoIndicatorChange)
+  const redoIndicatorChange = useWorkspaceStore((s) => s.redoIndicatorChange)
 
   const effectiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
   const activePane = panes.find((p) => p.slotId === effectiveSlotId) ?? panes[0]
   const activeCompares = compareTickersBySlot[activePane.slotId] ?? []
   const [openMenu, setOpenMenu] = useState<
-    'interval' | 'style' | 'templates' | 'axis' | 'layout' | 'saved' | 'data' | 'compare' | null
+    'interval' | 'style' | 'templates' | 'axis' | 'layout' | 'saved' | 'data' | 'compare' | 'more' | null
   >(null)
+
+  const handleToolbarUndo = () => {
+    if (typeof window !== 'undefined' && typeof KeyboardEvent === 'function') {
+      const ev = new KeyboardEvent('keydown', {
+        key: 'z',
+        code: 'KeyZ',
+        ctrlKey: true,
+        metaKey: true,
+        shiftKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      const handled = !window.dispatchEvent(ev)
+      if (!handled) {
+        undoIndicatorChange()
+      }
+    } else {
+      undoIndicatorChange()
+    }
+  }
+
+  const handleToolbarRedo = () => {
+    if (typeof window !== 'undefined' && typeof KeyboardEvent === 'function') {
+      const ev = new KeyboardEvent('keydown', {
+        key: 'z',
+        code: 'KeyZ',
+        ctrlKey: true,
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      })
+      const handled = !window.dispatchEvent(ev)
+      if (!handled) {
+        redoIndicatorChange()
+      }
+    } else {
+      redoIndicatorChange()
+    }
+  }
   const [compareInput, setCompareInput] = useState('')
   const [layoutNameInput, setLayoutNameInput] = useState('')
   const [tplNameInput, setTplNameInput] = useState('')
@@ -211,20 +256,20 @@ export const TopHeader: React.FC = () => {
   return (
     <header
       ref={headerRef}
-      className={`relative z-40 flex items-center justify-between px-2 shrink-0 ${openMenu === null ? 'overflow-x-auto no-scrollbar' : ''}`}
+      className="relative z-40 flex items-center justify-between px-1.5 min-[1440px]:px-2 shrink-0 overflow-visible"
       style={{
         height: 38,
         backgroundColor: 'var(--tv-bg-panel)',
         borderBottom: '1px solid var(--tv-border)',
       }}
     >
-      {/* Left Cluster: Dual-Mode Switch + Symbol Search + Timeframes + Style + Indicators + Replay + Axis Menu */}
-      <div className="flex items-center gap-0.5 shrink-0 pr-1">
+      {/* Left Cluster: Dual-Mode Switch + Symbol Search + Timeframes + Style + Indicators + Replay + Undo/Redo + Axis Menu */}
+      <div className="flex items-center gap-0.5 shrink-0 pr-0.5 min-w-0">
         {/* Sumi v4.4.0 3-Workspace Segmented Switch (`🧭 Hôm Nay` · `📈 Phân Tích & Lọc Mã` · `🧪 Luyện Tập & Lab`) */}
         <div
           role="tablist"
           aria-label="3 Không gian làm việc Sumi v4.4"
-          className="inline-flex items-center rounded p-0.5 mr-1 shrink-0"
+          className="inline-flex items-center rounded p-0.5 mr-0.5 min-[1440px]:mr-1 shrink-0"
           style={{
             backgroundColor: 'var(--tv-bg-chart)',
             border: '1px solid var(--tv-border)',
@@ -236,11 +281,14 @@ export const TopHeader: React.FC = () => {
             aria-selected={uiMode === 'companion'}
             onClick={() => setUiMode('companion')}
             data-testid="mode-switch-companion"
-            className="px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
-            style={{
-              backgroundColor: uiMode === 'companion' ? '#089981' : 'transparent',
-              color: uiMode === 'companion' ? '#FFFFFF' : 'var(--tv-text-secondary)',
-            }}
+            className={`min-h-[26px] px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap ${
+              uiMode === 'companion' ? 'bg-[#047857] hover:bg-[#065F46] text-white' : ''
+            }`}
+            style={
+              uiMode === 'companion'
+                ? undefined
+                : { backgroundColor: 'transparent', color: 'var(--tv-text-secondary)' }
+            }
             title="Không gian 1 — Hôm Nay (15 phút/ngày: Kế hoạch & Hộp số Slot + Danh mục + Kỷ luật + Sumi AI + Biểu đồ sạch)"
           >
             🧭 Hôm Nay
@@ -251,7 +299,7 @@ export const TopHeader: React.FC = () => {
             aria-selected={uiMode === 'pro'}
             onClick={() => setUiMode('pro')}
             data-testid="mode-switch-pro"
-            className="px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
+            className="min-h-[26px] px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: uiMode === 'pro' ? '#2962FF' : 'transparent',
               color: uiMode === 'pro' ? '#FFFFFF' : 'var(--tv-text-secondary)',
@@ -266,7 +314,7 @@ export const TopHeader: React.FC = () => {
             aria-selected={uiMode === 'lab'}
             onClick={() => setUiMode('lab')}
             data-testid="mode-switch-lab"
-            className="px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
+            className="min-h-[26px] px-1.5 2xl:px-2 py-0.5 rounded text-[11px] font-bold border-0 cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: uiMode === 'lab' ? '#7E22CE' : 'transparent',
               color: uiMode === 'lab' ? '#FFFFFF' : 'var(--tv-text-secondary)',
@@ -280,15 +328,15 @@ export const TopHeader: React.FC = () => {
         {/* Symbol Search Trigger */}
         <button
           type="button"
-          className="tv-btn font-semibold px-2"
+          className="tv-btn font-semibold px-1.5 min-[1440px]:px-2"
           onClick={() => openSymbolSearch('')}
-          title="Tìm kiếm mã chứng khoán / Crypto / Phái sinh (gõ phím bất kỳ)"
+          title="Tìm kiếm mã chứng khoán / Crypto / Phái sinh (gõ chữ cái bất kỳ)"
         >
-          <Search className="w-3.5 h-3.5 text-[#2962FF]" />
-          <span className="text-[13px] tracking-tight">{shortSymbol}</span>
+          <Search className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-accent-text)' }} />
+          <span className="text-[12.5px] tracking-tight">{shortSymbol}</span>
           {exchangeLabel && (
             <span
-              className="text-[10px] px-1 py-0.2 rounded font-medium"
+              className="hidden min-[1440px]:inline text-[10px] px-1 py-0.2 rounded font-medium"
               style={{
                 backgroundColor: 'var(--tv-hover)',
                 color: 'var(--tv-text-secondary)',
@@ -299,11 +347,11 @@ export const TopHeader: React.FC = () => {
           )}
         </button>
 
-        {/* Compare (+) & Synthetic Formula Quick Popover (Wave 4) */}
+        {/* Compare (+) & Synthetic Formula Quick Popover (Wave 4 — grouped into `[⋯]` below 1440px unless active) */}
         <div className="relative">
           <button
             type="button"
-            className="tv-btn px-1.5"
+            className={`tv-btn px-1.5 ${activeCompares.length > 0 || openMenu === 'compare' ? 'inline-flex' : 'hidden min-[1440px]:inline-flex'}`}
             data-active={activeCompares.length > 0 || openMenu === 'compare'}
             onClick={() => setOpenMenu(openMenu === 'compare' ? null : 'compare')}
             title="So sánh đa mã (% quy chiếu) & Biểu đồ Công thức Tổng hợp (Ratio/Spread)"
@@ -312,8 +360,8 @@ export const TopHeader: React.FC = () => {
             <PlusCircle className="w-3.5 h-3.5" />
             {activeCompares.length > 0 && (
               <span
-                className="px-1 rounded-full text-[9.5px] font-bold"
-                style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
+                className="px-1 rounded-full text-[10px] font-bold"
+                style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent-text)' }}
               >
                 {activeCompares.length}
               </span>
@@ -321,7 +369,7 @@ export const TopHeader: React.FC = () => {
           </button>
           {openMenu === 'compare' && (
             <div
-              className="absolute left-0 top-[34px] w-80 rounded-md p-2.5 shadow-2xl z-50 space-y-2.5 text-[11.5px]"
+              className="absolute left-0 top-[34px] w-[320px] rounded-md p-2.5 shadow-2xl z-50 space-y-2.5 text-[11.5px]"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: '1px solid var(--tv-border)',
@@ -335,7 +383,8 @@ export const TopHeader: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => clearCompareTickers(activePane.slotId)}
-                    className="text-[10px] border-0 bg-transparent cursor-pointer text-[#F23645]"
+                    className="min-h-[26px] px-1.5 text-[11px] border-0 bg-transparent cursor-pointer"
+                    style={{ color: 'var(--tv-down-text)' }}
                   >
                     Xóa hết
                   </button>
@@ -356,7 +405,7 @@ export const TopHeader: React.FC = () => {
                   value={compareInput}
                   onChange={(e) => setCompareInput(e.target.value)}
                   placeholder="Nhập mã (VD: VNINDEX, SSI, HPG)..."
-                  className="flex-1 px-2 py-1 rounded text-[11.5px]"
+                  className="flex-1 min-h-[28px] px-2 py-1 rounded text-[11.5px]"
                   style={{
                     backgroundColor: 'var(--tv-bg-input)',
                     border: '1px solid var(--tv-border)',
@@ -365,7 +414,7 @@ export const TopHeader: React.FC = () => {
                 />
                 <button
                   type="submit"
-                  className="px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+                  className="min-h-[28px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
                 >
                   Thêm
                 </button>
@@ -383,11 +432,11 @@ export const TopHeader: React.FC = () => {
                           ? removeCompareTicker(tk, activePane.slotId)
                           : addCompareTicker(tk, activePane.slotId)
                       }
-                      className="px-1.5 py-0.5 rounded text-[10.5px] border cursor-pointer"
+                      className="min-h-[26px] px-1.5 py-0.5 rounded text-[11px] border cursor-pointer"
                       style={{
                         backgroundColor: active ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
                         borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
-                        color: active ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+                        color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
                       }}
                     >
                       {active ? '✓ ' : '+ '}
@@ -416,7 +465,7 @@ export const TopHeader: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => removeCompareTicker(tk, activePane.slotId)}
-                        className="border-0 bg-transparent p-0.5 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[#F23645]"
+                        className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center border-0 bg-transparent p-0.5 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-down-text)]"
                         aria-label={`Gỡ so sánh ${tk}`}
                       >
                         <X className="w-3 h-3" />
@@ -427,7 +476,7 @@ export const TopHeader: React.FC = () => {
               )}
 
               <div className="pt-2 border-t space-y-1" style={{ borderColor: 'var(--tv-border)' }}>
-                <div className="text-[10.5px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+                <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
                   Biểu đồ Công thức Tổng hợp (Ratio / Spread)
                 </div>
                 {[
@@ -442,9 +491,9 @@ export const TopHeader: React.FC = () => {
                       setActiveTicker(item.expr, activePane.slotId)
                       setOpenMenu(null)
                     }}
-                    className="w-full text-left px-2 py-1 rounded text-[11px] border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)] truncate"
+                    className="w-full min-h-[26px] text-left px-2 py-1 rounded text-[11px] border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)] truncate"
                   >
-                    <span className="text-[#2962FF] font-semibold">𝑓 </span>
+                    <span className="font-semibold" style={{ color: 'var(--tv-accent-text)' }}>𝑓 </span>
                     {item.label}
                   </button>
                 ))}
@@ -461,7 +510,7 @@ export const TopHeader: React.FC = () => {
             <button
               key={iv}
               type="button"
-              className="tv-btn px-1.5 text-[11.5px]"
+              className="tv-btn px-1 min-[1440px]:px-1.5 text-[11.5px]"
               data-active={activePane.interval === iv}
               onClick={() => setActiveInterval(iv)}
             >
@@ -484,14 +533,14 @@ export const TopHeader: React.FC = () => {
               type="button"
               className="tv-btn px-1"
               onClick={() => setOpenMenu(openMenu === 'interval' ? null : 'interval')}
-              title="Tất cả khung thời gian"
+              title="Tất cả khung thời gian (phím tắt: gõ số hoặc phím , trên biểu đồ)"
               aria-label="Tất cả khung thời gian"
             >
               <ChevronDown className="w-3.5 h-3.5" style={{ color: 'var(--tv-text-secondary)' }} />
             </button>
             {openMenu === 'interval' && (
               <div
-                className="absolute left-0 top-[34px] w-40 rounded-md p-1.5 shadow-2xl z-50"
+                className="absolute left-0 top-[34px] w-[176px] rounded-md p-1.5 shadow-2xl z-50"
                 style={{
                   backgroundColor: 'var(--tv-bg-elevated)',
                   border: '1px solid var(--tv-border)',
@@ -501,15 +550,15 @@ export const TopHeader: React.FC = () => {
                   <button
                     key={iv.key}
                     type="button"
-                    className="w-full flex items-center justify-between px-2 py-1.5 rounded text-left text-[12px] hover:bg-[var(--tv-hover)] cursor-pointer border-0 bg-transparent text-[var(--tv-text-primary)]"
-                    style={activePane.interval === iv.key ? { color: 'var(--tv-accent)', fontWeight: 600 } : undefined}
+                    className="w-full min-h-[28px] flex items-center justify-between px-2 py-1 rounded text-left text-[12px] hover:bg-[var(--tv-hover)] cursor-pointer border-0 bg-transparent text-[var(--tv-text-primary)]"
+                    style={activePane.interval === iv.key ? { color: 'var(--tv-accent-text)', fontWeight: 600 } : undefined}
                     onClick={() => {
                       setActiveInterval(iv.key)
                       setOpenMenu(null)
                     }}
                   >
                     <span>{iv.label}</span>
-                    <span className="text-[10px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
                       {iv.group}
                     </span>
                   </button>
@@ -525,7 +574,7 @@ export const TopHeader: React.FC = () => {
         <div className="relative">
           <button
             type="button"
-            className="tv-btn"
+            className="tv-btn px-1.5"
             onClick={() => setOpenMenu(openMenu === 'style' ? null : 'style')}
             title="Kiểu biểu đồ (Nến Nhật / Rỗng / Heikin-Ashi / Đường / Vùng)"
           >
@@ -534,7 +583,7 @@ export const TopHeader: React.FC = () => {
           </button>
           {openMenu === 'style' && (
             <div
-              className="absolute left-0 top-[34px] w-52 rounded-md p-1.5 shadow-2xl z-50"
+              className="absolute left-0 top-[34px] w-[220px] rounded-md p-1.5 shadow-2xl z-50"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: '1px solid var(--tv-border)',
@@ -544,8 +593,8 @@ export const TopHeader: React.FC = () => {
                 <button
                   key={opt.key}
                   type="button"
-                  className="w-full flex items-center justify-between px-2.5 py-1.5 rounded text-left text-[12px] hover:bg-[var(--tv-hover)] cursor-pointer border-0 bg-transparent text-[var(--tv-text-primary)]"
-                  style={activePane.chartStyle === opt.key ? { color: 'var(--tv-accent)', fontWeight: 600 } : undefined}
+                  className="w-full min-h-[28px] flex items-center justify-between px-2.5 py-1 rounded text-left text-[12px] hover:bg-[var(--tv-hover)] cursor-pointer border-0 bg-transparent text-[var(--tv-text-primary)]"
+                  style={activePane.chartStyle === opt.key ? { color: 'var(--tv-accent-text)', fontWeight: 600 } : undefined}
                   onClick={() => {
                     setActiveChartStyle(opt.key)
                     setOpenMenu(null)
@@ -565,7 +614,7 @@ export const TopHeader: React.FC = () => {
         <button
           type="button"
           aria-label="Chỉ báo kỹ thuật"
-          className="tv-btn"
+          className="tv-btn px-1.5"
           onClick={() => setIndicatorsModalOpen(true)}
           title={`Chỉ báo kỹ thuật (${INDICATOR_CATALOG.length} chỉ báo QMV, Price Action Medio/Nukida & BCTC PIT 59 cột)`}
         >
@@ -574,7 +623,7 @@ export const TopHeader: React.FC = () => {
           {activePane.indicators.length > 0 && (
             <span
               className="px-1.5 py-0 rounded-full text-[11px] font-semibold"
-              style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
+              style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent-text)' }}
             >
               {activePane.indicators.length}
             </span>
@@ -593,14 +642,14 @@ export const TopHeader: React.FC = () => {
             title="Mẫu chỉ báo chuẩn Sumi v4 (áp dụng nhanh 1 chạm)"
             aria-label="Mẫu chỉ báo chuẩn Sumi v4"
           >
-            <Layers className="w-3.5 h-3.5 text-[#089981] shrink-0" />
+            <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-up-text)' }} />
             <span className="whitespace-nowrap">Mẫu v4</span>
             <ChevronDown className="w-3 h-3 shrink-0" style={{ color: 'var(--tv-text-secondary)' }} />
           </button>
           {openMenu === 'templates' && (
             <div
               data-testid="topheader-indicator-templates-popover"
-              className="absolute left-0 top-[34px] w-80 max-h-[calc(100vh-48px)] overflow-y-auto tv-scroll rounded-md p-2.5 shadow-2xl z-50 space-y-2"
+              className="absolute left-0 top-[34px] w-[320px] max-h-[calc(100vh-48px)] overflow-y-auto tv-scroll rounded-md p-2.5 shadow-2xl z-50 space-y-2"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: '1px solid var(--tv-border)',
@@ -701,7 +750,7 @@ export const TopHeader: React.FC = () => {
         <button
           type="button"
           aria-label="Phát lại nến nhân quả"
-          className="tv-btn"
+          className="tv-btn px-1.5"
           data-active={Boolean(replay?.active) || replaySelectingCut}
           onClick={() => {
             if (replay?.active) {
@@ -716,13 +765,35 @@ export const TopHeader: React.FC = () => {
           <span className="hidden 2xl:inline">Phát lại</span>
         </button>
 
-        <div className="tv-divider-v" />
+        {/* `[↶]` Undo & `[↷]` Redo Drawing / Indicator Toolbar Buttons (`28×28px`, `[P0-06]`) */}
+        <button
+          type="button"
+          data-testid="topheader-undo-btn"
+          aria-label="Hoàn tác nét vẽ hoặc chỉ báo"
+          className="tv-icon-btn min-w-[28px] min-h-[28px] !w-[28px] !h-[28px] shrink-0"
+          onClick={handleToolbarUndo}
+          title={`Hoàn tác nét vẽ / chỉ báo (${formatShortcut('Z', { mod: true })})`}
+        >
+          <Undo2 className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          data-testid="topheader-redo-btn"
+          aria-label="Làm lại nét vẽ hoặc chỉ báo"
+          className="tv-icon-btn min-w-[28px] min-h-[28px] !w-[28px] !h-[28px] shrink-0"
+          onClick={handleToolbarRedo}
+          title={`Làm lại nét vẽ / chỉ báo (${formatShortcut('Z', { mod: true, shift: true })})`}
+        >
+          <Redo2 className="w-3.5 h-3.5" />
+        </button>
+
+        <div className="tv-divider-v hidden min-[1440px]:block" />
 
         {/* Compact Axis, VN Bands, Session Breaks & Timezone Menu (`BUG-V32-006`) */}
         <div className="relative shrink-0">
           <button
             type="button"
-            className="tv-btn px-1.5 text-[11px]"
+            className={`tv-btn px-1.5 text-[11px] ${openMenu === 'axis' || activePane.priceScale !== 'normal' ? 'inline-flex' : 'hidden min-[1440px]:inline-flex'}`}
             data-active={openMenu === 'axis' || activePane.priceScale !== 'normal'}
             onClick={() => setOpenMenu(openMenu === 'axis' ? null : 'axis')}
             title="Cài đặt Thang giá (TĐ / % / Log), Biên độ Trần/TC/Sàn, Vạch Phiên & Múi giờ"
@@ -734,14 +805,14 @@ export const TopHeader: React.FC = () => {
           </button>
           {openMenu === 'axis' && (
             <div
-              className="absolute left-0 top-[34px] w-64 rounded-md p-2.5 shadow-2xl z-50 space-y-2.5 text-[11.5px]"
+              className="absolute left-0 top-[34px] w-[320px] rounded-md p-2.5 shadow-2xl z-50 space-y-2.5 text-[11.5px]"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: '1px solid var(--tv-border)',
               }}
             >
               <div className="space-y-1">
-                <div className="text-[10.5px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+                <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
                   Thang trục giá Y
                 </div>
                 <div className="grid grid-cols-3 gap-1">
@@ -750,11 +821,11 @@ export const TopHeader: React.FC = () => {
                       key={sc.key}
                       type="button"
                       onClick={() => setActivePriceScale(sc.key)}
-                      className="py-1 px-1.5 rounded text-[11px] font-semibold border cursor-pointer"
+                      className="min-h-[28px] py-1 px-1.5 rounded text-[11px] font-semibold border cursor-pointer"
                       style={{
                         backgroundColor: activePane.priceScale === sc.key ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
                         borderColor: activePane.priceScale === sc.key ? 'var(--tv-accent)' : 'var(--tv-border)',
-                        color: activePane.priceScale === sc.key ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+                        color: activePane.priceScale === sc.key ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
                       }}
                       title={sc.label}
                     >
@@ -849,13 +920,13 @@ export const TopHeader: React.FC = () => {
         </div>
       </div>
 
-      {/* Right Cluster: Direct Trade Planner + Ask Yumeko AI + Layout + Data & Backup + Guides + Theme + Panel Toggles */}
-      <div className="flex items-center gap-0.5 shrink-0 pl-1">
+      {/* Right Cluster: Direct Trade Planner + Ask Yumeko AI + Layout + Data & Backup + More `[⋯]` + Sumi AI */}
+      <div className="flex items-center gap-0.5 shrink-0 pl-0.5">
         {/* Direct 1-Click Trade Planner & Deja-Vu Gate (`🎯 Lập Lệnh`) */}
         <button
           type="button"
           data-testid="topheader-open-trade-planner-btn"
-          className="tv-btn px-2 text-[11.5px] font-bold"
+          className="tv-btn px-1.5 min-[1440px]:px-2 text-[11.5px] font-bold"
           style={{
             backgroundColor: 'rgba(41, 98, 255, 0.16)',
             color: 'var(--tv-accent-text)',
@@ -864,18 +935,18 @@ export const TopHeader: React.FC = () => {
           onClick={() => openTradePlanner({ ticker: activePane.ticker })}
           title={`Lập kế hoạch đi vốn 1 Slot (12.5% NAV · Lô 100 · R:R) & Kiểm tra Gác cổng Deja-Vu cho ${effectiveHeaderTicker}`}
         >
-          <Target className="w-3.5 h-3.5 shrink-0 text-[#2962FF]" />
+          <Target className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-accent-text)' }} />
           <span className="whitespace-nowrap">Lập Lệnh</span>
         </button>
 
-        {/* 1-Click Companion Bridge: Ask Yumeko AI (exports KT01 + focuses Yumeko.app <10ms; locked in Blind Drill) */}
+        {/* 1-Click Companion Bridge: Ask Yumeko AI (grouped into `[⋯]` below 1440px) */}
         <button
           type="button"
           disabled={askingYumeko || isBlindMasked}
-          className="tv-btn px-2 text-[11.5px] font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
+          className="tv-btn hidden min-[1440px]:inline-flex px-2 text-[11.5px] font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
           style={{
             backgroundColor: 'rgba(8, 153, 129, 0.14)',
-            color: '#089981',
+            color: 'var(--tv-up-text)',
             border: '1px solid rgba(8, 153, 129, 0.35)',
           }}
           onClick={() => {
@@ -922,7 +993,7 @@ export const TopHeader: React.FC = () => {
                   : 'Chế độ Zen Chart toàn màn hình biểu đồ'
               }
               onClick={toggleZenChartMode}
-              title={`Chế độ Zen Chart toàn màn hình biểu đồ (${formatShortcut('Z', { alt: true })})`}
+              title={`Chế độ Zen Chart toàn màn hình biểu đồ (${formatShortcut('Z', { alt: true })} / Shift+F)`}
             >
               {companionPreset === 'zen_chart' ? (
                 <Minimize2 className="w-3.5 h-3.5" />
@@ -938,7 +1009,7 @@ export const TopHeader: React.FC = () => {
         <div className="relative">
           <button
             type="button"
-            className="tv-btn"
+            className="tv-btn px-1.5"
             onClick={() => setOpenMenu(openMenu === 'layout' ? null : 'layout')}
             title="Bố cục đa biểu đồ & Đồng bộ"
           >
@@ -947,7 +1018,7 @@ export const TopHeader: React.FC = () => {
           </button>
           {openMenu === 'layout' && (
             <div
-              className="absolute right-0 top-[34px] w-76 rounded-md p-2.5 shadow-2xl z-50 space-y-2.5"
+              className="absolute right-0 top-[34px] w-[320px] rounded-md p-2.5 shadow-2xl z-50 space-y-2.5"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: '1px solid var(--tv-border)',
@@ -969,11 +1040,11 @@ export const TopHeader: React.FC = () => {
                   <button
                     key={key}
                     type="button"
-                    className="flex flex-col items-center gap-1 py-1.5 px-1 rounded border cursor-pointer text-[10px] whitespace-nowrap"
+                    className="flex flex-col items-center gap-1 py-1.5 px-1 rounded border cursor-pointer text-[11px] whitespace-nowrap"
                     style={{
                       backgroundColor: gridLayout === key ? 'var(--tv-accent-soft)' : 'transparent',
                       borderColor: gridLayout === key ? 'var(--tv-accent)' : 'var(--tv-border)',
-                      color: gridLayout === key ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+                      color: gridLayout === key ? 'var(--tv-accent-text)' : 'var(--tv-text-primary)',
                     }}
                     onClick={() => {
                       setGridLayout(key)
@@ -1035,11 +1106,11 @@ export const TopHeader: React.FC = () => {
           )}
         </div>
 
-        {/* Saved Layouts (SQLite) */}
+        {/* Saved Layouts (SQLite — grouped into `[⋯]` below 1440px unless open) */}
         <div className="relative">
           <button
             type="button"
-            className="tv-btn"
+            className={`tv-btn px-1.5 ${openMenu === 'saved' ? 'inline-flex' : 'hidden min-[1440px]:inline-flex'}`}
             onClick={() => setOpenMenu(openMenu === 'saved' ? null : 'saved')}
             title="Lưu & Khôi phục Bố cục (SQLite)"
           >
@@ -1048,7 +1119,7 @@ export const TopHeader: React.FC = () => {
           </button>
           {openMenu === 'saved' && (
             <div
-              className="absolute right-0 top-[34px] w-64 rounded-md p-2.5 shadow-2xl z-50 space-y-2"
+              className="absolute right-0 top-[34px] w-[320px] rounded-md p-2.5 shadow-2xl z-50 space-y-2"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
                 border: '1px solid var(--tv-border)',
@@ -1120,14 +1191,14 @@ export const TopHeader: React.FC = () => {
           )}
         </div>
 
-        <div className="tv-divider-v" />
+        <div className="tv-divider-v hidden min-[1440px]:block" />
           </>
         ) : null}
 
-        {/* Export PNG */}
+        {/* Export PNG (grouped into `[⋯]` below 1440px) */}
         <button
           type="button"
-          className="tv-icon-btn"
+          className="tv-icon-btn hidden min-[1440px]:inline-flex"
           onClick={triggerExportPng}
           title="Chụp ảnh biểu đồ PNG"
         >
@@ -1179,7 +1250,7 @@ export const TopHeader: React.FC = () => {
                 }
               >
                 {isAnySyncRunning ? (
-                  <RefreshCw aria-hidden="true" className="w-3.5 h-3.5 animate-spin text-[#089981]" />
+                  <RefreshCw aria-hidden="true" className="w-3.5 h-3.5 animate-spin" style={{ color: 'var(--tv-up-text)' }} />
                 ) : (
                   <Database
                     aria-hidden="true"
@@ -1198,7 +1269,7 @@ export const TopHeader: React.FC = () => {
           })()}
           <button
             type="button"
-            className="tv-icon-btn"
+            className={`tv-icon-btn ${dataStatus?.offlineMode ? 'inline-flex' : 'hidden min-[1440px]:inline-flex'}`}
             data-active={dataStatus?.offlineMode}
             aria-pressed={Boolean(dataStatus?.offlineMode)}
             aria-label={dataStatus?.offlineMode ? 'Bật lại chế độ Online Realtime' : 'Chuyển sang chế độ Offline SQLite'}
@@ -1212,7 +1283,7 @@ export const TopHeader: React.FC = () => {
             {dataStatus?.offlineMode ? (
               <WifiOff aria-hidden="true" className="w-4 h-4" style={{ color: 'var(--tv-warn-text)' }} />
             ) : (
-              <Wifi aria-hidden="true" className="w-4 h-4 text-[#089981]" />
+              <Wifi aria-hidden="true" className="w-4 h-4" style={{ color: 'var(--tv-up-text)' }} />
             )}
           </button>
 
@@ -1233,11 +1304,11 @@ export const TopHeader: React.FC = () => {
                     aria-selected={dataHubTab === 'market'}
                     data-testid="data-hub-tab-market"
                     onClick={() => setDataHubTab('market')}
-                    className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
+                    className="min-h-[28px] px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
                     style={{
                       backgroundColor: dataHubTab === 'market' ? 'var(--tv-accent-soft)' : 'transparent',
                       borderColor: dataHubTab === 'market' ? 'var(--tv-accent)' : 'var(--tv-border)',
-                      color: dataHubTab === 'market' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                      color: dataHubTab === 'market' ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                     }}
                   >
                     🗄️ Kho Dữ Liệu
@@ -1253,11 +1324,11 @@ export const TopHeader: React.FC = () => {
                       void refreshSyncStatus()
                       void refreshBackupSnapshots()
                     }}
-                    className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
+                    className="min-h-[28px] px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer"
                     style={{
                       backgroundColor: dataHubTab === 'sync' ? 'var(--tv-accent-soft)' : 'transparent',
                       borderColor: dataHubTab === 'sync' ? 'var(--tv-accent)' : 'var(--tv-border)',
-                      color: dataHubTab === 'sync' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                      color: dataHubTab === 'sync' ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
                     }}
                   >
                     💾 Sao Lưu &amp; Đồng Bộ Máy
@@ -1267,7 +1338,7 @@ export const TopHeader: React.FC = () => {
                   className="px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
                   style={{
                     backgroundColor: dataStatus?.offlineMode ? 'rgba(251, 192, 45, 0.16)' : 'var(--tv-up-soft)',
-                    color: dataStatus?.offlineMode ? 'var(--tv-warn-text)' : 'var(--tv-up)',
+                    color: dataStatus?.offlineMode ? 'var(--tv-warn-text)' : 'var(--tv-up-text)',
                   }}
                 >
                   {dataStatus?.offlineMode ? 'OFFLINE' : 'ONLINE'}
@@ -1288,7 +1359,7 @@ export const TopHeader: React.FC = () => {
                         Boolean(replay?.active)
                       }
                       onClick={() => void syncAllDataOneClick()}
-                      className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded text-[11.5px] font-bold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
+                      className="w-full min-h-[32px] flex items-center justify-center gap-1.5 py-2 px-3 rounded text-[11.5px] font-bold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer disabled:opacity-50"
                       title="1 Chạm làm mới tất cả: Kéo Kế hoạch Tuần & Danh mục từ Yumeko/Doraemi + Đồng bộ nến EOD toàn sàn (Splits + Raw) + BCTC mùa công bố + làm mới toàn bộ bảng"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${syncingAllOneClick || syncingEod ? 'animate-spin' : ''}`} />
@@ -1391,7 +1462,7 @@ export const TopHeader: React.FC = () => {
                       <div className="p-2 space-y-0.5" style={{ borderColor: 'var(--tv-border)' }}>
                         <div className="flex items-center justify-between font-bold">
                           <span>1. Giá &amp; Nến Thị Trường</span>
-                          <span style={{ color: 'var(--tv-up)' }}>
+                          <span style={{ color: 'var(--tv-up-text)' }}>
                             VNINDEX: {dataStatus?.vnindexLatestDate ?? dataStatus?.freshness?.expectedSessionDate ?? '—'}
                           </span>
                         </div>
@@ -1621,7 +1692,7 @@ export const TopHeader: React.FC = () => {
                           setBackupBusy(true)
                           void createFullLocalBackupNow().finally(() => setBackupBusy(false))
                         }}
-                        className="flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-bold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
+                        className="min-h-[30px] flex items-center justify-center gap-1 py-1.5 px-2 rounded text-[11px] font-bold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer disabled:opacity-50"
                       >
                         <Save className="w-3.5 h-3.5 shrink-0" />
                         <span>{backupBusy ? 'Đang sao lưu...' : 'Sao Lưu Toàn Bộ Ngay'}</span>
@@ -1720,7 +1791,7 @@ export const TopHeader: React.FC = () => {
                                           setConfirmRestoreId(null)
                                         })
                                       }}
-                                      className="px-2 py-0.5 rounded text-[11px] font-bold bg-[#089981] text-white border-0 cursor-pointer"
+                                      className="min-h-[26px] px-2 py-0.5 rounded text-[11px] font-bold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer"
                                     >
                                       Xác nhận
                                     </button>
@@ -1809,7 +1880,7 @@ export const TopHeader: React.FC = () => {
                                   .catch((err) => pushToast('error', String(err)))
                                   .finally(() => setSyncBusy(false))
                               }}
-                              className="flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-50"
+                              className="min-h-[30px] flex items-center justify-center gap-1 py-1.5 rounded text-[11px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer disabled:opacity-50"
                             >
                               <Upload className="w-3 h-3" />
                               <span>Đẩy lên Doraemi</span>
@@ -2066,7 +2137,7 @@ export const TopHeader: React.FC = () => {
                                 .catch((err) => pushToast('error', String(err)))
                                 .finally(() => setSyncBusy(false))
                             }}
-                            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer disabled:opacity-50"
+                            className="min-h-[28px] flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer disabled:opacity-50"
                           >
                             <Upload className="w-3 h-3" />
                             <span>Nhập</span>
@@ -2081,27 +2152,27 @@ export const TopHeader: React.FC = () => {
           )}
         </div>
 
-        {/* `? Cẩm Nang (F1)` Button */}
+        {/* `? Cẩm Nang (F1)` Button (grouped into `[⋯]` below 1440px) */}
         <button
           type="button"
           aria-label="Cẩm Nang (F1)"
           onClick={() => setHelpGuideModalOpen(true)}
           data-testid="open-help-guide-btn"
-          className="flex items-center gap-1 px-1.5 2xl:px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
+          className="hidden min-[1440px]:flex min-h-[28px] items-center gap-1 px-1.5 2xl:px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer bg-transparent hover:opacity-90 shrink-0"
           style={{
             borderColor: 'var(--tv-border)',
             color: 'var(--tv-text-primary)',
           }}
           title="Mở Cẩm nang hướng dẫn sử dụng Sumi 5 tập bằng tiếng Việt đời thường (Phím tắt F1)"
         >
-          <HelpCircle className="w-3.5 h-3.5 text-[#089981]" />
+          <HelpCircle className="w-3.5 h-3.5" style={{ color: 'var(--tv-up-text)' }} />
           <span className="hidden 2xl:inline">Cẩm Nang (F1)</span>
         </button>
 
-        {/* Dark / Light Theme Toggle */}
+        {/* Dark / Light Theme Toggle (grouped into `[⋯]` below 1440px) */}
         <button
           type="button"
-          className="tv-icon-btn"
+          className="tv-icon-btn hidden min-[1440px]:inline-flex"
           onClick={toggleTheme}
           title={theme === 'dark' ? 'Chuyển sang Giao diện Sáng (Light)' : 'Chuyển sang Giao diện Tối (Dark)'}
         >
@@ -2119,7 +2190,7 @@ export const TopHeader: React.FC = () => {
               data-active={proZenMode}
               aria-pressed={proZenMode}
               onClick={toggleZenChartMode}
-              title={`Chế độ Zen Chart toàn màn hình (${formatShortcut('Z', { alt: true })})`}
+              title={`Chế độ Zen Chart toàn màn hình (${formatShortcut('Z', { alt: true })} / Shift+F)`}
             >
               <Maximize2 className="w-3.5 h-3.5" />
             </button>
@@ -2134,7 +2205,7 @@ export const TopHeader: React.FC = () => {
             </button>
             <button
               type="button"
-              className="tv-icon-btn"
+              className="tv-icon-btn hidden min-[1440px]:inline-flex"
               data-active={rightPanelOpen}
               onClick={() => setRightPanelOpen(!rightPanelOpen)}
               title="Ẩn/Hiện Bảng Theo dõi & Chẩn đoán Nhanh bên phải"
@@ -2143,13 +2214,192 @@ export const TopHeader: React.FC = () => {
             </button>
           </>
         )}
+
+        {/* Compact `[⋯]` Secondary Tools Menu on `< 1440px` (`1280px`) ensuring `0px` TopHeader overflow (`[P0-06]`) */}
+        <div className="relative min-[1440px]:hidden shrink-0">
+          <button
+            type="button"
+            data-testid="topheader-more-tools-btn"
+            aria-label="Công cụ khác"
+            aria-expanded={openMenu === 'more'}
+            data-active={openMenu === 'more'}
+            onClick={() => setOpenMenu(openMenu === 'more' ? null : 'more')}
+            className="tv-icon-btn min-w-[28px] min-h-[28px] !w-[28px] !h-[28px]"
+            title="Công cụ bổ sung (So sánh mã · Trục giá & Phiên · Chụp ảnh PNG · Giao diện · Cẩm nang F1)"
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </button>
+          {openMenu === 'more' && (
+            <div
+              data-testid="topheader-more-tools-popover"
+              className="absolute right-0 top-[34px] w-[320px] rounded-md p-2 shadow-2xl z-50 space-y-1 text-[11.5px]"
+              style={{
+                backgroundColor: 'var(--tv-bg-elevated)',
+                border: '1px solid var(--tv-border)',
+              }}
+            >
+              <div className="px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+                Công cụ &amp; Cài đặt nhanh
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpenMenu('compare')}
+                className="w-full min-h-[28px] flex items-center justify-between px-2 py-1 rounded text-left border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <PlusCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>So sánh đa mã &amp; Công thức tỷ số</span>
+                </span>
+                {activeCompares.length > 0 && (
+                  <span className="text-[11px] font-bold" style={{ color: 'var(--tv-accent-text)' }}>
+                    {activeCompares.length} mã
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setOpenMenu('axis')}
+                className="w-full min-h-[28px] flex items-center justify-between px-2 py-1 rounded text-left border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                  <span>Trục giá Y, Biên độ Trần/Sàn &amp; Múi giờ</span>
+                </span>
+                <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  {activePane.priceScale}
+                </span>
+              </button>
+              {uiMode === 'pro' && (
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu('saved')}
+                  className="w-full min-h-[28px] flex items-center justify-between px-2 py-1 rounded text-left border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Save className="w-3.5 h-3.5 shrink-0" />
+                    <span>Lưu &amp; Khôi phục Bố cục</span>
+                  </span>
+                  <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    {layouts.length}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={askingYumeko || isBlindMasked}
+                onClick={() => {
+                  if (askingYumeko || isBlindMasked) return
+                  setOpenMenu(null)
+                  setAskingYumeko(true)
+                  void api
+                    .yumekoAskAi(activePane.ticker, activePane.interval, yumekoAsOf)
+                    .then((res) => {
+                      if (res.verdictReceipt) {
+                        useWorkspaceStore.setState({ lastExportedReceipt: res.verdictReceipt })
+                        void useWorkspaceStore.getState().refreshExportedVerdicts()
+                      }
+                      pushToast('success', res.launch.message)
+                    })
+                    .catch((err) => pushToast('error', `Không thể mở Yumeko AI: ${String(err)}`))
+                    .finally(() => setAskingYumeko(false))
+                }}
+                className="w-full min-h-[28px] flex items-center justify-between px-2 py-1 rounded text-left border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)] disabled:opacity-45"
+              >
+                <span className="inline-flex items-center gap-2" style={{ color: 'var(--tv-up-text)' }}>
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  <span>Hỏi Yumeko AI (Xuất KT01)</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null)
+                  triggerExportPng()
+                }}
+                className="w-full min-h-[28px] flex items-center gap-2 px-2 py-1 rounded text-left border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)]"
+              >
+                <Camera className="w-3.5 h-3.5 shrink-0" />
+                <span>Chụp ảnh biểu đồ PNG</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null)
+                  void toggleOfflineMode()
+                }}
+                className="w-full min-h-[28px] flex items-center justify-between px-2 py-1 rounded text-left border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  {dataStatus?.offlineMode ? (
+                    <WifiOff className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-warn-text)' }} />
+                  ) : (
+                    <Wifi className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-up-text)' }} />
+                  )}
+                  <span>Chế độ kết nối dữ liệu</span>
+                </span>
+                <span
+                  className="text-[11px] font-semibold"
+                  style={{ color: dataStatus?.offlineMode ? 'var(--tv-warn-text)' : 'var(--tv-up-text)' }}
+                >
+                  {dataStatus?.offlineMode ? 'Ngoại tuyến' : 'Trực tuyến'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null)
+                  toggleTheme()
+                }}
+                className="w-full min-h-[28px] flex items-center justify-between px-2 py-1 rounded text-left border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  {theme === 'dark' ? <Sun className="w-3.5 h-3.5 shrink-0" /> : <Moon className="w-3.5 h-3.5 shrink-0" />}
+                  <span>Đổi giao diện Sáng / Tối</span>
+                </span>
+                <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                  {theme === 'dark' ? 'Tối (Dark)' : 'Sáng (Light)'}
+                </span>
+              </button>
+              {uiMode === 'pro' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu(null)
+                    setRightPanelOpen(!rightPanelOpen)
+                  }}
+                  className="w-full min-h-[28px] flex items-center justify-between px-2 py-1 rounded text-left border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)]"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <PanelRight className="w-3.5 h-3.5 shrink-0" />
+                    <span>Bảng Theo dõi bên phải</span>
+                  </span>
+                  <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+                    {rightPanelOpen ? 'Đang mở' : 'Đã thu'}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null)
+                  setHelpGuideModalOpen(true)
+                }}
+                className="w-full min-h-[28px] flex items-center gap-2 px-2 py-1 rounded text-left border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer text-[var(--tv-text-primary)]"
+              >
+                <HelpCircle className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--tv-up-text)' }} />
+                <span>Cẩm Nang Hướng Dẫn 5 Tập (F1)</span>
+              </button>
+            </div>
+          )}
+        </div>
+
         <div className="tv-divider-v" />
         <button
           type="button"
           data-testid="topheader-toggle-sumi-ai-btn"
           onClick={toggleSumiAgentDrawer}
           data-active={sumiAgentOpen}
-          className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
+          className="min-h-[28px] h-[28px] flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer shrink-0"
           style={{
             backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
             borderColor: 'rgba(41, 98, 255, 0.45)',
@@ -2157,7 +2407,7 @@ export const TopHeader: React.FC = () => {
           }}
           title={`Mở/Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Toàn màn hình ${formatShortcut('J', { mod: true, shift: true })} / ${formatShortcut('C', { alt: true })})`}
         >
-          <Bot className="w-3.5 h-3.5" />
+          <Bot className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden 2xl:inline">Sumi&nbsp;</span>
           <span>AI</span>
         </button>

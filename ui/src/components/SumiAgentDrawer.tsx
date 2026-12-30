@@ -131,6 +131,50 @@ function renderInlineMarkdown(line: string, keyPrefix: string): React.ReactNode[
   return nodes
 }
 
+function splitGfmTableCells(rawLine: string): string[] {
+  let trimmed = rawLine.trim()
+  if (trimmed.startsWith('|')) {
+    trimmed = trimmed.slice(1)
+  }
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) {
+    trimmed = trimmed.slice(0, -1)
+  }
+  const cells: string[] = []
+  let current = ''
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]
+    if (ch === '\\' && i + 1 < trimmed.length && trimmed[i + 1] === '|') {
+      current += '|'
+      i++
+    } else if (ch === '|') {
+      cells.push(current.trim())
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  cells.push(current.trim())
+  return cells
+}
+
+function isGfmTableDelimiterRow(rawLine: string): boolean {
+  const trimmed = rawLine.trim()
+  if (!trimmed.includes('|') || !trimmed.includes('-')) return false
+  const cells = splitGfmTableCells(trimmed)
+  if (cells.length === 0) return false
+  return cells.every((c) => /^:?-{2,}:?$/.test(c))
+}
+
+function parseGfmTableAlignments(delimLine: string): Array<'left' | 'center' | 'right'> {
+  return splitGfmTableCells(delimLine).map((c) => {
+    const left = c.startsWith(':')
+    const right = c.endsWith(':')
+    if (left && right) return 'center'
+    if (right) return 'right'
+    return 'left'
+  })
+}
+
 export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boolean }> = ({
   text,
   fullscreen = false,
@@ -153,16 +197,132 @@ export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boole
     bulletBuffer = []
   }
 
-  lines.forEach((rawLine, i) => {
+  let i = 0
+  while (i < lines.length) {
+    const rawLine = lines[i]!
     const trimmed = rawLine.trim()
     if (!trimmed) {
       flushBullets(i)
-      return
+      i++
+      continue
     }
+
+    // GFM Markdown Table (`| Cột 1 | Cột 2 |` + `| :--- | :---: | ---: |`)
+    if (
+      trimmed.includes('|') &&
+      !isGfmTableDelimiterRow(trimmed) &&
+      i + 1 < lines.length &&
+      isGfmTableDelimiterRow(lines[i + 1]!)
+    ) {
+      flushBullets(i)
+      const tableStartIdx = i
+      const headers = splitGfmTableCells(trimmed)
+      const aligns = parseGfmTableAlignments(lines[i + 1]!)
+      i += 2
+      const bodyRows: string[][] = []
+      while (i < lines.length) {
+        const rowTrim = lines[i]!.trim()
+        if (
+          !rowTrim ||
+          !rowTrim.includes('|') ||
+          rowTrim === '---' ||
+          rowTrim.startsWith('#') ||
+          rowTrim.startsWith('> ')
+        ) {
+          break
+        }
+        if (!isGfmTableDelimiterRow(rowTrim)) {
+          bodyRows.push(splitGfmTableCells(rowTrim))
+        }
+        i++
+      }
+      elements.push(
+        <div
+          key={`tbl_wrap_${tableStartIdx}`}
+          className="overflow-x-auto my-2 tv-scroll rounded"
+          style={{ border: '1px solid var(--tv-border)' }}
+        >
+          <table
+            className={`w-full text-left border-collapse tabular-nums ${
+              fullscreen ? 'text-[12.5px]' : 'text-[11px]'
+            }`}
+          >
+            <thead>
+              <tr
+                style={{
+                  backgroundColor: 'var(--tv-bg-elevated)',
+                  borderBottom: '1px solid var(--tv-border)',
+                }}
+              >
+                {headers.map((hCell, ci) => {
+                  const align = aligns[ci] ?? 'left'
+                  const alignCls =
+                    align === 'right'
+                      ? 'text-right'
+                      : align === 'center'
+                        ? 'text-center'
+                        : 'text-left'
+                  return (
+                    <th
+                      key={`th_${tableStartIdx}_${ci}`}
+                      scope="col"
+                      className={`px-2.5 py-1.5 font-bold whitespace-nowrap ${alignCls}`}
+                      style={{ color: 'var(--tv-text-primary)' }}
+                    >
+                      {renderInlineMarkdown(hCell, `th_${tableStartIdx}_${ci}`)}
+                    </th>
+                  )
+                })}
+              </tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((rowCells, ri) => (
+                <tr
+                  key={`tr_${tableStartIdx}_${ri}`}
+                  style={{
+                    borderBottom:
+                      ri < bodyRows.length - 1
+                        ? '1px solid color-mix(in srgb, var(--tv-border) 60%, transparent)'
+                        : undefined,
+                  }}
+                >
+                  {headers.map((_, ci) => {
+                    const cellText = rowCells[ci] ?? ''
+                    const align = aligns[ci] ?? 'left'
+                    const alignCls =
+                      align === 'right'
+                        ? 'text-right'
+                        : align === 'center'
+                          ? 'text-center'
+                          : 'text-left'
+                    return (
+                      <td
+                        key={`td_${tableStartIdx}_${ri}_${ci}`}
+                        className={`px-2.5 py-1.5 align-top ${alignCls}`}
+                      >
+                        {renderInlineMarkdown(cellText, `td_${tableStartIdx}_${ri}_${ci}`)}
+                      </td>
+                    )
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      )
+      continue
+    }
+
+    if (isGfmTableDelimiterRow(trimmed)) {
+      i++
+      continue
+    }
+
     if (trimmed === '---') {
       flushBullets(i)
       elements.push(<hr key={`hr_${i}`} className="my-1.5 border-0 border-t" style={{ borderColor: 'var(--tv-border)' }} />)
-      return
+      i++
+      continue
     }
     if (trimmed.startsWith('#### ')) {
       flushBullets(i)
@@ -175,7 +335,8 @@ export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boole
           {renderInlineMarkdown(trimmed.slice(5), `h4_${i}`)}
         </h5>,
       )
-      return
+      i++
+      continue
     }
     if (trimmed.startsWith('### ')) {
       flushBullets(i)
@@ -187,7 +348,8 @@ export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boole
           {renderInlineMarkdown(trimmed.slice(4), `h3_${i}`)}
         </h4>,
       )
-      return
+      i++
+      continue
     }
     if (trimmed.startsWith('## ') || trimmed.startsWith('# ')) {
       flushBullets(i)
@@ -200,7 +362,8 @@ export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boole
           {renderInlineMarkdown(content, `h2_${i}`)}
         </h3>,
       )
-      return
+      i++
+      continue
     }
     if (trimmed.startsWith('> ')) {
       flushBullets(i)
@@ -216,11 +379,13 @@ export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boole
           {renderInlineMarkdown(trimmed.slice(2), `bq_${i}`)}
         </blockquote>,
       )
-      return
+      i++
+      continue
     }
     if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
       bulletBuffer.push(trimmed.slice(2))
-      return
+      i++
+      continue
     }
     flushBullets(i)
     elements.push(
@@ -228,7 +393,8 @@ export const FormattedAgentMarkdown: React.FC<{ text: string; fullscreen?: boole
         {renderInlineMarkdown(trimmed, `p_${i}`)}
       </p>,
     )
-  })
+    i++
+  }
   flushBullets(lines.length)
 
   return (
@@ -532,6 +698,9 @@ export const SumiAgentDrawer: React.FC<{
   const [emptySessionDismissedKey, setEmptySessionDismissedKey] = useState<string | null>(null)
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false)
   const [draggingDrawerEdge, setDraggingDrawerEdge] = useState<boolean>(false)
+  const [userResizedDrawer, setUserResizedDrawer] = useState<boolean>(
+    () => width !== DEFAULT_SUMI_AGENT_WIDTH,
+  )
   const drawerDragRef = useRef<{ startX: number; startWidth: number }>({
     startX: 0,
     startWidth: DEFAULT_SUMI_AGENT_WIDTH,
@@ -560,7 +729,7 @@ export const SumiAgentDrawer: React.FC<{
   const [newSkillSlug, setNewSkillSlug] = useState<string>('learned-sumi-v4-tight-retest')
   const [newSkillPlaybook, setNewSkillPlaybook] = useState<string>('SUMI_V4')
   const [newSkillMd, setNewSkillMd] = useState<string>(
-    '---\ndescription: Tinh chỉnh lọc M3 Retest Flip-Zone Tiết Cung cho Sumi v4\n---\n# Quy tắc Thực nghiệm Sumi v4\nƯu tiên giải ngân 1 Full Slot (12.5% NAV) tại M3 Retest Flip-Zone khi VPA Tiết cung và đặt Stop-Loss cứng dưới đáy Flip-Zone.',
+    '---\ndescription: Điều kiện lọc xác suất M3 Retest Flip-Zone Tiết Cung cho Sumi v4 (Advisory-Only)\n---\n# Giả thuyết Nghiên cứu Sumi v4 (Tham chiếu Xác suất)\nQuan sát xác suất phản ứng cầu tại vùng M3 Retest Flip-Zone khi VPA cạn cung (RVol < 0.8x) và cấu trúc phủ nhận kịch bản rõ ràng dưới đáy Flip-Zone (R:R dự kiến >= 1.5).',
   )
   const [skillBusy, setSkillBusy] = useState<boolean>(false)
 
@@ -785,25 +954,6 @@ export const SumiAgentDrawer: React.FC<{
       viewingSkillRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     })
   }, [viewingSkill])
-
-  const [compactSlideOver, setCompactSlideOver] = useState<boolean>(() => {
-    if (isEmbedded || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      return false
-    }
-    return window.matchMedia('(max-width: 1799px)').matches
-  })
-
-  useEffect(() => {
-    if (isEmbedded || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      setCompactSlideOver(false)
-      return
-    }
-    const mql = window.matchMedia('(max-width: 1799px)')
-    const onChange = (ev: MediaQueryListEvent) => setCompactSlideOver(ev.matches)
-    setCompactSlideOver(mql.matches)
-    mql.addEventListener('change', onChange)
-    return () => mql.removeEventListener('change', onChange)
-  }, [isEmbedded])
 
   useEffect(() => {
     if (!runtimePopoverOpen) return
@@ -1597,7 +1747,7 @@ export const SumiAgentDrawer: React.FC<{
               <button
                 type="submit"
                 aria-label="Lưu tên phiên"
-                className="tv-icon-btn !w-[24px] !h-[24px]"
+                className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px]"
                 title="Lưu tên mới"
               >
                 <Check className="w-3 h-3" style={{ color: 'var(--tv-up-text)' }} />
@@ -1606,7 +1756,7 @@ export const SumiAgentDrawer: React.FC<{
                 type="button"
                 aria-label="Hủy đổi tên"
                 onClick={() => setRenamingSessionKey(null)}
-                className="tv-icon-btn !w-[24px] !h-[24px]"
+                className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px]"
                 title="Hủy"
               >
                 <X className="w-3 h-3" />
@@ -1656,7 +1806,7 @@ export const SumiAgentDrawer: React.FC<{
                     setRenamingSessionKey(sess.sessionKey)
                     setRenameDraftTitle(sess.title)
                   }}
-                  className="tv-icon-btn !w-[24px] !h-[24px] disabled:opacity-50"
+                  className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] disabled:opacity-50"
                 >
                   <Pencil className="w-3 h-3" />
                 </button>
@@ -1670,7 +1820,7 @@ export const SumiAgentDrawer: React.FC<{
                     setRenamingSessionKey(null)
                     setConfirmDeleteSessionKey(isConfirmingDelete ? null : sess.sessionKey)
                   }}
-                  className="tv-icon-btn !w-[24px] !h-[24px] disabled:opacity-50"
+                  className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] disabled:opacity-50"
                 >
                   <Trash2 className="w-3 h-3" />
                 </button>
@@ -1690,14 +1840,14 @@ export const SumiAgentDrawer: React.FC<{
                   type="button"
                   data-testid={`sumi-ai-confirm-delete-yes-${sess.sessionKey}`}
                   onClick={() => void handleDeleteSession(sess.sessionKey)}
-                  className="px-1.5 py-0.5 rounded font-semibold bg-[#F23645] text-white border-0 cursor-pointer"
+                  className="min-h-[26px] px-2 py-0.5 rounded font-semibold bg-[#C81E1E] hover:bg-[#B91C1C] text-white border-0 cursor-pointer"
                 >
                   Xóa
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmDeleteSessionKey(null)}
-                  className="px-1.5 py-0.5 rounded border bg-transparent cursor-pointer"
+                  className="min-h-[26px] px-2 py-0.5 rounded border bg-transparent cursor-pointer"
                   style={{ borderColor: 'var(--tv-border)', color: 'var(--tv-text-secondary)' }}
                 >
                   Hủy
@@ -1710,7 +1860,8 @@ export const SumiAgentDrawer: React.FC<{
     })
   }
 
-  const isFloatingSlideOver = !isEmbedded && (compactSlideOver || uiMode !== 'pro')
+  const useCustomDrawerWidth =
+    !isEmbedded && (userResizedDrawer || width !== DEFAULT_SUMI_AGENT_WIDTH)
   const shortDisplaySym = isBlindMasked
     ? displayTicker
     : displayTicker.includes(':')
@@ -1743,11 +1894,9 @@ export const SumiAgentDrawer: React.FC<{
       className={
         isFullscreen
           ? 'absolute inset-0 z-40 flex flex-row w-full h-full overflow-hidden select-text'
-          : `${
-              isFloatingSlideOver
-                ? 'absolute right-0 top-0 bottom-0 z-40 shadow-2xl'
-                : 'relative'
-            } flex flex-col h-full shrink-0 overflow-hidden select-text`
+          : `relative flex flex-col h-full shrink-0 overflow-hidden select-text ${
+              isEmbedded ? 'w-full' : useCustomDrawerWidth ? '' : 'w-[340px] xl:w-[372px] shrink-0'
+            }`
       }
       style={
         isFullscreen
@@ -1756,7 +1905,7 @@ export const SumiAgentDrawer: React.FC<{
               backgroundColor: 'var(--tv-bg-chart)',
             }
           : {
-              width: isEmbedded ? '100%' : `${width}px`,
+              width: isEmbedded ? '100%' : useCustomDrawerWidth ? `${width}px` : undefined,
               maxWidth: !isEmbedded ? 'min(760px, 60vw)' : undefined,
               backgroundColor: 'var(--tv-bg-panel)',
               borderLeft: isEmbedded ? 'none' : '1px solid var(--tv-border)',
@@ -1770,14 +1919,17 @@ export const SumiAgentDrawer: React.FC<{
           role="separator"
           tabIndex={0}
           aria-orientation="vertical"
-          aria-label="Kéo thay đổi độ rộng Sumi Agent (Nhấp đúp để khôi phục 380px)"
+          aria-label="Kéo thay đổi độ rộng Sumi Agent (Nhấp đúp để khôi phục mặc định)"
           aria-valuemin={300}
           aria-valuemax={maxDrawerW}
           aria-valuenow={width}
-          title="Kéo thay đổi độ rộng Sumi Agent · Nhấp đúp khôi phục 380px"
+          title="Kéo thay đổi độ rộng Sumi Agent · Nhấp đúp khôi phục mặc định"
           data-dragging={draggingDrawerEdge}
           className="absolute left-0 top-0 bottom-0 w-1.5 z-30 cursor-col-resize hover:bg-[var(--tv-accent)] data-[dragging=true]:bg-[var(--tv-accent)] transition-colors"
-          onDoubleClick={() => setSumiAgentWidth(DEFAULT_SUMI_AGENT_WIDTH)}
+          onDoubleClick={() => {
+            setSumiAgentWidth(DEFAULT_SUMI_AGENT_WIDTH)
+            setUserResizedDrawer(false)
+          }}
           onPointerDown={(e) => {
             e.preventDefault()
             try {
@@ -1785,7 +1937,10 @@ export const SumiAgentDrawer: React.FC<{
             } catch {
               // ignore synthetic pointer events
             }
-            drawerDragRef.current = { startX: e.clientX, startWidth: width }
+            const currentBoxW =
+              e.currentTarget.parentElement?.getBoundingClientRect().width || width
+            drawerDragRef.current = { startX: e.clientX, startWidth: Math.round(currentBoxW) }
+            setUserResizedDrawer(true)
             setDraggingDrawerEdge(true)
           }}
           onPointerMove={(e) => {
@@ -1808,15 +1963,19 @@ export const SumiAgentDrawer: React.FC<{
           onKeyDown={(e) => {
             if (e.key === 'ArrowLeft') {
               e.preventDefault()
+              setUserResizedDrawer(true)
               setSumiAgentWidth(width + 24)
             } else if (e.key === 'ArrowRight') {
               e.preventDefault()
+              setUserResizedDrawer(true)
               setSumiAgentWidth(width - 24)
             } else if (e.key === 'Home') {
               e.preventDefault()
+              setUserResizedDrawer(true)
               setSumiAgentWidth(300)
             } else if (e.key === 'End') {
               e.preventDefault()
+              setUserResizedDrawer(true)
               setSumiAgentWidth(maxDrawerW)
             }
           }}
@@ -2003,7 +2162,7 @@ export const SumiAgentDrawer: React.FC<{
                     {historyPopoverOpen && (
                       <div
                         data-testid="sumi-ai-history-popover"
-                        className="absolute left-0 top-[28px] w-72 rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
+                        className="absolute left-0 top-[30px] w-[320px] rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
                         style={{
                           backgroundColor: 'var(--tv-bg-elevated)',
                           border: '1px solid var(--tv-border)',
@@ -2099,8 +2258,8 @@ export const SumiAgentDrawer: React.FC<{
                 }}
                 className={
                   isFullscreen
-                    ? 'inline-flex items-center gap-1 min-h-[24px] px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer bg-transparent shrink-0 whitespace-nowrap'
-                    : 'tv-icon-btn !w-[24px] !h-[24px] border shrink-0'
+                    ? 'inline-flex items-center gap-1 min-h-[26px] px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer bg-transparent shrink-0 whitespace-nowrap'
+                    : 'tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] border shrink-0'
                 }
                 style={{
                   borderColor: showOnboardingPanel ? '#089981' : 'var(--tv-border)',
@@ -2127,7 +2286,7 @@ export const SumiAgentDrawer: React.FC<{
                     : 'Đang chạy Động cơ Định lượng Rust (<5ms Offline) — Bấm cấu hình Model / agy ACP'
                 }
                 onClick={() => setRuntimePopoverOpen((v) => !v)}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+                className="inline-flex items-center gap-1 min-h-[26px] px-1.5 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
                 style={{
                   backgroundColor: isLiveAcpActive
                     ? 'rgba(8, 153, 129, 0.16)'
@@ -2145,7 +2304,7 @@ export const SumiAgentDrawer: React.FC<{
               {runtimePopoverOpen && (
                 <div
                   data-testid="sumi-agent-runtime-popover"
-                  className="absolute right-0 top-[28px] w-80 rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
+                  className="absolute right-0 top-[30px] w-[320px] rounded-md p-2.5 shadow-2xl z-50 space-y-2 text-[11px]"
                   style={{
                     backgroundColor: 'var(--tv-bg-elevated)',
                     border: '1px solid var(--tv-border)',
@@ -2247,7 +2406,7 @@ export const SumiAgentDrawer: React.FC<{
                 onClick={() =>
                   embeddedInCompanion ? toggleCompanionFocusAi() : toggleSumiAgentFullscreen()
                 }
-                className="tv-icon-btn !w-[24px] !h-[24px]"
+                className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px]"
                 data-active={isFullscreen}
               >
                 {isFullscreen ? (
@@ -2264,7 +2423,7 @@ export const SumiAgentDrawer: React.FC<{
                 data-testid="sumi-agent-collapse-btn"
                 aria-label="Thu gọn hộp chat Sumi AI"
                 onClick={() => setSumiAgentOpen(false)}
-                className="tv-icon-btn !w-[24px] !h-[24px]"
+                className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px]"
                 title={`Thu gọn hộp chat Sumi AI (Esc / ${formatShortcut('J', { mod: true })})`}
               >
                 <Minus className="w-3.5 h-3.5" />
@@ -2349,14 +2508,18 @@ export const SumiAgentDrawer: React.FC<{
               </div>
             )}
 
-            {/* Message Stream & Interactive Onboarding Panel (`max-w-3xl` / `768px` centered in Full-Screen) */}
+            {/* Message Stream & Interactive Onboarding Panel (`max-w-[768px]` centered in Full-Screen) */}
             <div
               className={`flex-1 overflow-y-auto tv-scroll ${
                 isFullscreen ? 'px-6 py-5 text-[13px]' : 'p-2.5 text-[11.5px]'
               }`}
             >
               <div
-                className={isFullscreen ? 'w-full max-w-3xl mx-auto space-y-3.5' : 'space-y-2.5'}
+                className={
+                  isFullscreen
+                    ? 'w-full max-w-3xl max-w-[768px] mx-auto space-y-3.5'
+                    : 'space-y-2.5'
+                }
                 style={isFullscreen ? { maxWidth: 768 } : undefined}
               >
                 {/* Interactive `📖 Hướng dẫn tôi sử dụng Sumi` Panel */}
@@ -2619,7 +2782,7 @@ export const SumiAgentDrawer: React.FC<{
                 }}
                 className={
                   isFullscreen
-                    ? 'w-full max-w-3xl mx-auto flex items-end gap-2'
+                    ? 'w-full max-w-3xl max-w-[768px] mx-auto flex items-end gap-2'
                     : 'flex items-end gap-1.5'
                 }
                 style={isFullscreen ? { maxWidth: 768 } : undefined}
@@ -2657,7 +2820,7 @@ export const SumiAgentDrawer: React.FC<{
                 aria-label="Dừng lượt trả lời hiện tại (Esc)"
                 title="Dừng lượt trả lời (Esc)"
                 onClick={cancelActiveTurn}
-                className="min-h-[28px] px-2.5 py-1.5 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[11px] font-semibold shrink-0"
+                className="min-w-[28px] min-h-[28px] px-2.5 py-1.5 rounded bg-[#C81E1E] hover:bg-[#B91C1C] text-white border-0 cursor-pointer text-[11px] font-semibold shrink-0"
               >
                 Dừng
               </button>
@@ -3107,7 +3270,7 @@ export const SumiAgentDrawer: React.FC<{
                       setSkillBusy(false)
                     }
                   }}
-                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#089981] text-white border-0 cursor-pointer text-[11px] font-semibold disabled:opacity-50"
+                  className="flex-1 min-h-[28px] flex items-center justify-center gap-1 py-1 rounded bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer text-[11px] font-semibold disabled:opacity-50"
                 >
                   <CheckCircle2 aria-hidden="true" className="w-3 h-3" /> Duyệt
                 </button>
@@ -3126,7 +3289,7 @@ export const SumiAgentDrawer: React.FC<{
                       setSkillBusy(false)
                     }
                   }}
-                  className="flex-1 flex items-center justify-center gap-1 py-1 rounded bg-[#F23645] text-white border-0 cursor-pointer text-[11px] font-semibold disabled:opacity-50"
+                  className="flex-1 min-h-[28px] flex items-center justify-center gap-1 py-1 rounded bg-[#C81E1E] hover:bg-[#B91C1C] text-white border-0 cursor-pointer text-[11px] font-semibold disabled:opacity-50"
                 >
                   <XCircle aria-hidden="true" className="w-3 h-3" /> Bác bỏ
                 </button>

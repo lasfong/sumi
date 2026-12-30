@@ -346,7 +346,7 @@ pub(crate) fn extract_vn_ticker_token_impl(
         }
     }
 
-    // Pass 2: Explicit Vietnamese context `"mã <SYM>"` or `"cổ phiếu <SYM>"` (supports `"mã vnd"`, `"mã hpg"`)
+    // Pass 2: Explicit `@<SYM>`, `"mã <SYM>"`, or `"cổ phiếu <SYM>"` (supports `"@FPT"`, `"@vcb"`, `"mã vnd"`, `"mã hpg"`)
     let folded_prompt = fold_vn_ascii(user_prompt);
     let raw_words: Vec<&str> = user_prompt
         .split(|c: char| {
@@ -360,11 +360,13 @@ pub(crate) fn extract_vn_ticker_token_impl(
         .collect();
     let folded_words: Vec<String> = raw_words.iter().map(|w| fold_vn_ascii(w)).collect();
     for idx in 0..raw_words.len() {
-        let after_marker = (idx >= 1 && raw_words[idx - 1].eq_ignore_ascii_case("mã"))
+        let at_prefixed = raw_words[idx].strip_prefix('@');
+        let after_marker = at_prefixed.is_some()
+            || (idx >= 1 && raw_words[idx - 1].eq_ignore_ascii_case("mã"))
             || (idx >= 2 && folded_words[idx - 2] == "co" && folded_words[idx - 1] == "phieu");
         if after_marker {
-            let cand_raw = raw_words[idx];
-            if cand_raw.is_ascii() {
+            let cand_raw = at_prefixed.unwrap_or(raw_words[idx]);
+            if cand_raw.is_ascii() && !cand_raw.contains('@') {
                 let up = cand_raw.to_ascii_uppercase();
                 if (up.len() == 3
                     && up.as_bytes()[0].is_ascii_uppercase()
@@ -427,7 +429,7 @@ pub(crate) fn extract_vn_ticker_token_impl(
 }
 
 /// Extracts ALL distinct VN ticker tokens from a full user sentence in order of appearance,
-/// preserving Pass-2 Vietnamese markers (`"mã M10"`, `"mã S99"`) and Layer-3 concept suppression.
+/// preserving Pass-2 Vietnamese markers (`"@FPT"`, `"mã M10"`, `"mã S99"`) and Layer-3 concept suppression.
 pub(crate) fn extract_all_vn_ticker_tokens(
     user_prompt: &str,
     keep_exchange_prefix: bool,
@@ -457,8 +459,9 @@ pub(crate) fn extract_all_vn_ticker_tokens(
     let folded_words: Vec<String> = raw_words.iter().map(|w| fold_vn_ascii(w)).collect();
 
     for (idx, raw_word) in raw_words.iter().enumerate() {
-        // 1. Explicit `EXCHANGE:SYMBOL`
-        if let Some((ex, right)) = raw_word.split_once(':') {
+        let clean_word = raw_word.strip_prefix('@').unwrap_or(raw_word);
+        // 1. Explicit `EXCHANGE:SYMBOL` (including `@HOSE:FPT`)
+        if let Some((ex, right)) = clean_word.split_once(':') {
             let ex_up = ex.to_ascii_uppercase();
             let sym_up = right.to_ascii_uppercase();
             if matches!(ex_up.as_str(), "HOSE" | "HNX" | "UPCOM" | "INDEX")
@@ -475,16 +478,20 @@ pub(crate) fn extract_all_vn_ticker_tokens(
                 continue;
             }
         }
-        // 2. Explicit `"mã <SYM>"` or `"cổ phiếu <SYM>"` (preserves `M10`, `S99`, `DT4`)
-        let after_marker = (idx >= 1 && raw_words[idx - 1].eq_ignore_ascii_case("mã"))
+        // 2. Explicit `@<SYM>`, `"mã <SYM>"` or `"cổ phiếu <SYM>"` (preserves `@FPT`, `M10`, `S99`, `DT4`)
+        let is_at = raw_word.starts_with('@') && !clean_word.contains('@');
+        let after_marker = is_at
+            || (idx >= 1 && raw_words[idx - 1].eq_ignore_ascii_case("mã"))
             || (idx >= 2 && folded_words[idx - 2] == "co" && folded_words[idx - 1] == "phieu");
         if after_marker {
-            let phrase =
-                if idx >= 2 && folded_words[idx - 2] == "co" && folded_words[idx - 1] == "phieu" {
-                    format!("cổ phiếu {}", raw_word)
-                } else {
-                    format!("mã {}", raw_word)
-                };
+            let phrase = if is_at {
+                format!("@{clean_word}")
+            } else if idx >= 2 && folded_words[idx - 2] == "co" && folded_words[idx - 1] == "phieu"
+            {
+                format!("cổ phiếu {raw_word}")
+            } else {
+                format!("mã {raw_word}")
+            };
             if let Some(tk) = extract_vn_ticker_token_impl(&phrase, keep_exchange_prefix, false) {
                 push_unique(&mut found, tk);
                 continue;

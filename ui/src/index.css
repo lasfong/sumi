@@ -12,7 +12,7 @@
   --tv-hover-dark: #2A2E39;
   --tv-active-dark: #363A45;
   --tv-text-primary-dark: #D1D4DC;
-  --tv-text-secondary-dark: #787B86;
+  --tv-text-secondary-dark: #9498A4;
   --tv-text-muted-dark: #5D606B;
   --tv-vn-ceil-dark: #CE93D8;
   --tv-vn-floor-dark: #26C6DA;
@@ -333,6 +333,8 @@ dialog.tv-dialog::backdrop {
     align-items: center;
     justify-content: center;
     gap: 5px;
+    min-width: 26px;
+    min-height: 28px;
     height: 28px;
     padding: 0 8px;
     border: none;
@@ -350,7 +352,7 @@ dialog.tv-dialog::backdrop {
   }
 
   .tv-btn[data-active="true"] {
-    color: var(--tv-accent);
+    color: var(--tv-accent-text);
     background-color: var(--tv-accent-soft);
   }
 
@@ -358,8 +360,10 @@ dialog.tv-dialog::backdrop {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 30px;
-    height: 30px;
+    min-width: 28px;
+    min-height: 28px;
+    width: 28px;
+    height: 28px;
     border: none;
     border-radius: 4px;
     background: transparent;
@@ -373,7 +377,7 @@ dialog.tv-dialog::backdrop {
   }
 
   .tv-icon-btn[data-active="true"] {
-    color: var(--tv-accent);
+    color: var(--tv-accent-text);
     background-color: var(--tv-accent-soft);
   }
 
@@ -438,7 +442,7 @@ dialog.tv-dialog::backdrop {
   }
 
   table.tv-table th[aria-sort] {
-    color: var(--tv-accent);
+    color: var(--tv-accent-text);
   }
 
   table.tv-table td {
@@ -587,6 +591,15 @@ textarea:focus-visible {
 .split-handle-h:focus-visible {
   outline: 1px solid var(--tv-accent);
   outline-offset: 0;
+}
+
+[data-testid="pro-zen-restore-pill"] {
+  opacity: 0.62;
+  transition: opacity 150ms ease;
+}
+[data-testid="pro-zen-restore-pill"]:hover,
+[data-testid="pro-zen-restore-pill"]:focus-visible {
+  opacity: 1;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   BellPlus,
+  Bot,
   Compass,
   Database,
   Edit3,
@@ -18,6 +19,7 @@ import {
   Trash2,
   Unlock,
   Volume2,
+  X,
 } from 'lucide-react'
 import * as api from '../api/tauri'
 import { drawingSyncBus } from '../chart/drawingSyncBus'
@@ -36,6 +38,7 @@ import type {
   WatchlistQuoteSnapshot,
 } from '../types/market'
 import { playAlertChime } from '../utils/alertSound'
+import { formatShortcut } from '../utils/platform'
 import {
   lastCompletedVnEodSessionYmd,
   latestActiveOrCompletedVnSessionYmd,
@@ -232,7 +235,7 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
                 e.stopPropagation()
                 onCycleFlag()
               }}
-              className="w-[24px] h-[24px] -ml-[6px] -my-[6px] flex items-center justify-center shrink-0 bg-transparent border-0 p-0 cursor-pointer rounded"
+              className="min-w-[26px] min-h-[26px] w-[26px] h-[26px] -ml-[6px] -my-[6px] flex items-center justify-center shrink-0 bg-transparent border-0 p-0 cursor-pointer rounded"
             >
               {/* unslop-anything-ignore status-dot */}
               <span
@@ -295,7 +298,187 @@ const WatchlistRow: React.FC<WatchlistRowProps> = React.memo(
   },
 )
 
-export const RightWidgetBar: React.FC = () => {
+export const RightActivityRail: React.FC<{
+  onReloadDrawings?: () => void
+}> = ({ onReloadDrawings }) => {
+  const rightPanelOpen = useWorkspaceStore((s) => s.rightPanelOpen)
+  const rightTab = useWorkspaceStore((s) => s.rightTab)
+  const sumiAgentOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
+  const alerts = useWorkspaceStore((s) => s.alerts)
+  const setRightTab = useWorkspaceStore((s) => s.setRightTab)
+  const setRightPanelOpen = useWorkspaceStore((s) => s.setRightPanelOpen)
+  const toggleSumiAgentDrawer = useWorkspaceStore((s) => s.toggleSumiAgentDrawer)
+
+  const armedAlertsCount = useMemo(
+    () => alerts.filter((a) => a.status === 'armed').length,
+    [alerts],
+  )
+
+  return (
+    <div
+      data-testid="right-activity-rail"
+      aria-label="Dải công cụ dọc bên phải"
+      className="w-[42px] shrink-0 h-full flex flex-col items-center justify-between py-1.5 select-none"
+      style={{
+        backgroundColor: 'var(--tv-bg-panel)',
+        borderLeft: '1px solid var(--tv-border)',
+      }}
+    >
+      <div
+        role="tablist"
+        aria-orientation="vertical"
+        aria-label="Chuyển đổi bảng phải"
+        className="flex flex-col items-center gap-1.5 w-full"
+      >
+        <button
+          type="button"
+          role="tab"
+          id="rw-tab-watchlist"
+          aria-label="Theo dõi"
+          aria-selected={rightPanelOpen && rightTab === 'watchlist'}
+          data-active={rightPanelOpen && rightTab === 'watchlist'}
+          title="Danh sách mã theo dõi (Watchlist — bấm lại để thu gọn)"
+          className="tv-icon-btn min-w-[28px] min-h-[28px] !w-[28px] !h-[28px]"
+          onClick={() => {
+            setRightTab('watchlist')
+            if (rightPanelOpen && rightTab === 'watchlist') {
+              setRightPanelOpen(false)
+            }
+          }}
+        >
+          <List className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span className="sr-only">Theo dõi</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          id="rw-tab-alerts"
+          aria-label="Cảnh báo"
+          aria-selected={rightPanelOpen && rightTab === 'alerts'}
+          data-active={rightPanelOpen && rightTab === 'alerts'}
+          title="Cảnh báo giá & tín hiệu kỹ thuật (bấm lại để thu gọn)"
+          className="tv-icon-btn relative min-w-[28px] min-h-[28px] !w-[28px] !h-[28px]"
+          onClick={() => {
+            setRightTab('alerts')
+            if (rightPanelOpen && rightTab === 'alerts') {
+              setRightPanelOpen(false)
+            }
+          }}
+        >
+          <Bell className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span className="sr-only">Cảnh báo</span>
+          {armedAlertsCount > 0 && (
+            <span
+              className="absolute -top-1 -right-1 px-1 rounded-full text-[10px] font-bold leading-tight pointer-events-none"
+              style={{
+                backgroundColor: 'var(--tv-accent-soft)',
+                color: 'var(--tv-accent-text)',
+                border: '1px solid var(--tv-border)',
+              }}
+            >
+              {armedAlertsCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          id="rw-tab-objects"
+          aria-label="Nét vẽ"
+          aria-selected={rightPanelOpen && rightTab === 'objects'}
+          data-active={rightPanelOpen && rightTab === 'objects'}
+          title="Cây đối tượng hình vẽ & chỉ báo (bấm lại để thu gọn)"
+          className="tv-icon-btn min-w-[28px] min-h-[28px] !w-[28px] !h-[28px]"
+          onClick={() => {
+            setRightTab('objects')
+            if (rightPanelOpen && rightTab === 'objects') {
+              setRightPanelOpen(false)
+            } else {
+              onReloadDrawings?.()
+            }
+          }}
+        >
+          <Layers className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span className="sr-only">Nét vẽ</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          id="rw-tab-copilot"
+          aria-label="Co-Pilot"
+          aria-selected={rightPanelOpen && rightTab === 'copilot'}
+          data-active={rightPanelOpen && rightTab === 'copilot'}
+          className="tv-icon-btn min-w-[28px] min-h-[28px] !w-[28px] !h-[28px]"
+          onClick={() => {
+            setRightTab('copilot')
+            if (rightPanelOpen && rightTab === 'copilot') {
+              setRightPanelOpen(false)
+            }
+          }}
+          title="Chẩn đoán Nhanh 6 bước QMV × Medio × Nukida & Hồ sơ Tính nết Cáo (Fox DNA)"
+        >
+          <Compass
+            className="w-4 h-4 shrink-0"
+            style={{ color: 'var(--tv-cyan-text)' }}
+            aria-hidden="true"
+          />
+          <span className="sr-only">Co-Pilot</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          id="rw-tab-yumeko"
+          aria-label="Yumeko"
+          aria-selected={rightPanelOpen && rightTab === 'yumeko'}
+          data-active={rightPanelOpen && rightTab === 'yumeko'}
+          title="Cầu nối Chỉ Đọc Yumeko Top-Down & Xuất KT01 (bấm lại để thu gọn)"
+          className="tv-icon-btn min-w-[28px] min-h-[28px] !w-[28px] !h-[28px]"
+          onClick={() => {
+            setRightTab('yumeko')
+            if (rightPanelOpen && rightTab === 'yumeko') {
+              setRightPanelOpen(false)
+            }
+          }}
+        >
+          <Database className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span className="sr-only">Yumeko</span>
+        </button>
+
+        <div
+          className="w-5 h-px my-0.5"
+          style={{ backgroundColor: 'var(--tv-border)' }}
+          aria-hidden="true"
+        />
+
+        <button
+          type="button"
+          data-testid="rw-tab-sumi-ai"
+          aria-label="Sumi AI"
+          aria-pressed={sumiAgentOpen}
+          data-active={sumiAgentOpen}
+          onClick={toggleSumiAgentDrawer}
+          title={`Mở / Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Toàn màn hình ${formatShortcut('J', { mod: true, shift: true })})`}
+          className="tv-icon-btn min-w-[28px] min-h-[28px] !w-[28px] !h-[28px]"
+        >
+          <Bot
+            className="w-4 h-4 shrink-0"
+            style={{ color: sumiAgentOpen ? 'var(--tv-accent-text)' : 'var(--tv-accent-text)' }}
+            aria-hidden="true"
+          />
+          <span className="sr-only">Sumi AI</span>
+        </button>
+      </div>
+    </div>
+  )
+}
+
+export const RightWidgetBar: React.FC<{
+  showActivityRail?: boolean
+}> = ({ showActivityRail = true }) => {
   const rightPanelWidth = useWorkspaceStore((s) => s.rightPanelWidth)
   const watchlists = useWorkspaceStore((s) => s.watchlists)
   const activeWatchlistId = useWorkspaceStore((s) => s.activeWatchlistId)
@@ -469,7 +652,7 @@ export const RightWidgetBar: React.FC = () => {
   )
 
   const rightTab = useWorkspaceStore((s) => s.rightTab)
-  const setRightTab = useWorkspaceStore((s) => s.setRightTab)
+  const setRightPanelOpen = useWorkspaceStore((s) => s.setRightPanelOpen)
   const [addTickerInput, setAddTickerInput] = useState('')
   const [showNewListForm, setShowNewListForm] = useState(false)
   const [newListName, setNewListName] = useState('')
@@ -696,111 +879,64 @@ export const RightWidgetBar: React.FC = () => {
     replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed,
   )
 
+  const activeSectionTitleVi =
+    rightTab === 'watchlist'
+      ? 'Theo dõi (Watchlist)'
+      : rightTab === 'alerts'
+        ? `Cảnh báo${armedAlertsCount > 0 ? ` (${armedAlertsCount} chờ)` : ''}`
+        : rightTab === 'objects'
+          ? 'Nét vẽ & Chỉ báo'
+          : rightTab === 'copilot'
+            ? 'Chẩn đoán Nhanh 6 bước QMV'
+            : 'Yumeko Top-Down & KT01'
+
   return (
     <aside
       aria-label="Bảng Danh mục theo dõi và Cảnh báo"
-      className="flex flex-col shrink-0 h-full overflow-y-hidden overflow-x-hidden"
+      className="flex flex-row shrink-0 h-full overflow-hidden"
       style={{
-        width: rightPanelWidth,
         backgroundColor: 'var(--tv-bg-panel)',
         borderLeft: '1px solid var(--tv-border)',
       }}
     >
-      {/* Right Rail Mode Switcher Tabs (`BUG-V32-001` 5-col zero-overflow grid) */}
       <div
-        className="flex items-center justify-between gap-0.5 px-1 shrink-0 overflow-hidden"
-        style={{ height: 38, borderBottom: '1px solid var(--tv-border)' }}
+        className="flex flex-col shrink-0 h-full overflow-y-hidden overflow-x-hidden"
+        style={{ width: rightPanelWidth }}
       >
-        <div role="tablist" aria-label="Chuyển đổi bảng phải" className="flex items-stretch flex-1 min-w-0 h-full gap-0.5">
-          <button
-            type="button"
-            role="tab"
-            id="rw-tab-watchlist"
-            aria-label="Theo dõi"
-            aria-selected={rightTab === 'watchlist'}
-            title="Danh sách mã theo dõi (Watchlist — tách biệt khỏi Danh Mục)"
-            className="tv-tab flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
-            onClick={() => setRightTab('watchlist')}
-          >
-            <List className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
-            <span className="max-w-full truncate">Theo dõi</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="rw-tab-alerts"
-            aria-label="Cảnh báo"
-            aria-selected={rightTab === 'alerts'}
-            title="Cảnh báo giá & tín hiệu kỹ thuật"
-            className="tv-tab relative flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
-            onClick={() => setRightTab('alerts')}
-          >
-            <Bell className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
-            <span className="max-w-full truncate">Cảnh báo</span>
-            {armedAlertsCount > 0 && (
-              <span
-                className="absolute top-0.5 right-0.5 px-1 rounded-full text-[11px] font-bold leading-tight"
-                style={{ backgroundColor: 'var(--tv-accent-soft)', color: 'var(--tv-accent)' }}
-              >
-                {armedAlertsCount}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="rw-tab-objects"
-            aria-label="Nét vẽ"
-            aria-selected={rightTab === 'objects'}
-            title="Cây đối tượng hình vẽ & chỉ báo"
-            className="tv-tab flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
-            onClick={() => {
-              setRightTab('objects')
-              reloadTickerDrawings()
-            }}
-          >
-            <Layers className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
-            <span className="max-w-full truncate">Nét vẽ</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="rw-tab-copilot"
-            aria-label="Co-Pilot"
-            aria-selected={rightTab === 'copilot'}
-            className="tv-tab flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
-            onClick={() => setRightTab('copilot')}
-            title="Chẩn đoán Nhanh 6 bước QMV × Medio × Nukida & Hồ sơ Tính nết Cáo (Fox DNA)"
-          >
-            <Compass className="w-[13px] h-[13px] shrink-0" style={{ color: 'var(--tv-cyan-text)' }} aria-hidden="true" />
-            <span className="max-w-full truncate">Co-Pilot</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            id="rw-tab-yumeko"
-            aria-label="Yumeko"
-            aria-selected={rightTab === 'yumeko'}
-            title="Cầu nối Chỉ Đọc Yumeko Top-Down & Xuất KT01"
-            className="tv-tab flex-auto min-w-0 px-1 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] leading-none overflow-hidden"
-            onClick={() => setRightTab('yumeko')}
-          >
-            <Database className="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
-            <span className="max-w-full truncate">Yumeko</span>
-          </button>
-        </div>
-
-        <button
-          type="button"
-          data-testid="watchlist-refresh-online-btn"
-          disabled={miniSyncingPriority}
-          className="tv-icon-btn w-6 h-6 shrink-0 disabled:opacity-60"
-          onClick={() => void refreshWatchlistQuotes(true)}
-          title="Làm mới bảng giá & kéo nến mới nhất (Splits + Raw) cho Danh mục + Watchlist"
+        {/* Active Panel Header Strip */}
+        <div
+          className="flex items-center justify-between gap-1 px-2.5 shrink-0 overflow-hidden"
+          style={{ height: 34, borderBottom: '1px solid var(--tv-border)' }}
         >
-          <RefreshCw className={`w-3 h-3 ${miniSyncingPriority ? 'animate-spin text-[#089981]' : ''}`} />
-        </button>
-      </div>
+          <span className="text-[11.5px] font-bold truncate" style={{ color: 'var(--tv-text-primary)' }}>
+            {activeSectionTitleVi}
+          </span>
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              data-testid="watchlist-refresh-online-btn"
+              disabled={miniSyncingPriority}
+              className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] shrink-0 disabled:opacity-60"
+              onClick={() => void refreshWatchlistQuotes(true)}
+              title="Làm mới bảng giá & kéo nến mới nhất (Splits + Raw) cho Danh mục + Watchlist"
+              aria-label="Làm mới bảng giá và kéo nến mới nhất"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${miniSyncingPriority ? 'animate-spin' : ''}`}
+                style={miniSyncingPriority ? { color: 'var(--tv-up-text)' } : undefined}
+              />
+            </button>
+            <button
+              type="button"
+              aria-label="Thu gọn bảng bên phải"
+              title="Thu gọn bảng bên phải (chỉ giữ dải icon 42px)"
+              onClick={() => setRightPanelOpen(false)}
+              className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
 
       {rightTab === 'watchlist' ? (
         isDojoBlindUnrevealed ? (
@@ -851,7 +987,7 @@ export const RightWidgetBar: React.FC = () => {
               </select>
               <button
                 type="button"
-                className="tv-icon-btn w-6 h-6 shrink-0"
+                className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] shrink-0"
                 onClick={() => {
                   if (activeWatchlist) {
                     setRenameDraft(activeWatchlist.name)
@@ -865,7 +1001,7 @@ export const RightWidgetBar: React.FC = () => {
               </button>
               <button
                 type="button"
-                className="tv-icon-btn w-6 h-6 shrink-0"
+                className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] shrink-0"
                 onClick={() => {
                   setShowNewListForm((v) => !v)
                   setRenamingList(false)
@@ -877,7 +1013,7 @@ export const RightWidgetBar: React.FC = () => {
               {watchlists.length > 1 && activeWatchlist && (
                 <button
                   type="button"
-                  className="tv-icon-btn w-6 h-6 shrink-0 hover:text-[#F23645]"
+                  className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] shrink-0 hover:text-[var(--tv-down-text)]"
                   onClick={() => void deleteWatchlistById(activeWatchlist.id)}
                   title="Xóa danh mục hiện tại"
                 >
@@ -903,7 +1039,7 @@ export const RightWidgetBar: React.FC = () => {
                 />
                 <button
                   type="button"
-                  className="px-2 py-1 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer"
+                  className="min-h-[26px] px-2 py-1 rounded text-[11px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer"
                   onClick={() => {
                     if (!renameDraft.trim()) return
                     void renameWatchlist(activeWatchlist.id, renameDraft)
@@ -1078,15 +1214,15 @@ export const RightWidgetBar: React.FC = () => {
                   type="button"
                   disabled={syncingEod}
                   onClick={() => void syncUniverseEod()}
-                  className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer shrink-0 disabled:opacity-50"
+                  className="min-h-[26px] px-2 py-0.5 rounded text-[11px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer shrink-0 disabled:opacity-50"
                 >
                   {syncingEod ? 'Đang đồng bộ...' : 'Đồng bộ EOD ngay'}
                 </button>
               </div>
             )}
 
-          {/* Watchlist Rows with Section Headers, Color Flags, Drag Reorder & Blind Mode */}
-          <div className="flex-1 overflow-y-auto tv-scroll">
+          {/* Watchlist Rows with Section Headers, Color Flags, Drag Reorder & Blind Mode (`min-h-[140px]` 5+ rows guaranteed at 200% zoom) */}
+          <div className="flex-1 min-h-[140px] overflow-y-auto tv-scroll">
             {(() => {
               const rawTickers = activeWatchlist?.tickers ?? []
               let items = rawTickers.filter((tk) => {
@@ -1182,9 +1318,9 @@ export const RightWidgetBar: React.FC = () => {
             })()}
           </div>
 
-          {/* Active Symbol Detail Card (Trần / Tham chiếu / Sàn / Bước giá / Khối lượng) */}
+          {/* Active Symbol Detail Card (`max-h-[42%] overflow-y-auto` so Watchlist above never collapses at 200% zoom) */}
           <div
-            className="p-2.5 shrink-0 space-y-2"
+            className="p-2.5 shrink-0 max-h-[42%] overflow-y-auto tv-scroll space-y-2"
             style={{
               borderTop: '1px solid var(--tv-border)',
               backgroundColor: 'var(--tv-bg-elevated)',
@@ -1909,7 +2045,7 @@ export const RightWidgetBar: React.FC = () => {
                               />
                               <button
                                 type="button"
-                                className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#089981] text-white border-0 cursor-pointer"
+                                className="min-h-[26px] px-2 py-0.5 rounded text-[11px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer"
                                 onClick={() => {
                                   void updateExistingAlert({
                                     id: a.id,
@@ -1999,7 +2135,7 @@ export const RightWidgetBar: React.FC = () => {
                         type="button"
                         aria-label={ind.visible ? `Ẩn ${displayIndTitle}` : `Hiện ${displayIndTitle}`}
                         title={ind.visible ? `Ẩn ${displayIndTitle}` : `Hiện ${displayIndTitle}`}
-                        className="tv-icon-btn w-6 h-6"
+                        className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px]"
                         onClick={() => updateIndicatorInActivePane(ind.id, { visible: !ind.visible })}
                       >
                         {ind.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -2008,7 +2144,7 @@ export const RightWidgetBar: React.FC = () => {
                         type="button"
                         aria-label={`Cài đặt ${displayIndTitle}`}
                         title={`Cài đặt ${displayIndTitle}`}
-                        className="tv-icon-btn w-6 h-6"
+                        className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px]"
                         onClick={() => openIndicatorSettings(activePane.slotId, ind.id)}
                       >
                         <Settings className="w-3.5 h-3.5" />
@@ -2017,7 +2153,7 @@ export const RightWidgetBar: React.FC = () => {
                         type="button"
                         aria-label={`Xóa ${displayIndTitle}`}
                         title={`Xóa ${displayIndTitle}`}
-                        className="tv-icon-btn w-6 h-6 hover:text-[#F23645]"
+                        className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] hover:text-[var(--tv-down-text)]"
                         onClick={() => removeIndicatorFromActivePane(ind.id)}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -2109,7 +2245,7 @@ export const RightWidgetBar: React.FC = () => {
                               type="button"
                               aria-label={`Đặt cảnh báo cắt ${rec.name}`}
                               title="Đặt cảnh báo cắt đường vẽ này"
-                              className="tv-icon-btn w-6 h-6"
+                              className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px]"
                               style={{ color: 'var(--tv-warn-text)' }}
                               onClick={() =>
                                 void createNewAlert(
@@ -2136,7 +2272,7 @@ export const RightWidgetBar: React.FC = () => {
                           <button
                             type="button"
                             aria-label={rec.visible ? 'Ẩn hình vẽ' : 'Hiện hình vẽ'}
-                            className="tv-icon-btn w-6 h-6"
+                            className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px]"
                             onClick={() => mutateDrawingObject(rec, { visible: !rec.visible })}
                           >
                             {rec.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -2144,7 +2280,7 @@ export const RightWidgetBar: React.FC = () => {
                           <button
                             type="button"
                             aria-label={rec.lock ? 'Mở khóa hình vẽ' : 'Khóa hình vẽ'}
-                            className="tv-icon-btn w-6 h-6"
+                            className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px]"
                             onClick={() => mutateDrawingObject(rec, { lock: !rec.lock })}
                           >
                             {rec.lock ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
@@ -2152,7 +2288,7 @@ export const RightWidgetBar: React.FC = () => {
                           <button
                             type="button"
                             aria-label="Xóa hình vẽ"
-                            className="tv-icon-btn w-6 h-6 hover:text-[#F23645]"
+                            className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] hover:text-[var(--tv-down-text)]"
                             onClick={() => deleteDrawingObject(rec)}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -2221,6 +2357,8 @@ export const RightWidgetBar: React.FC = () => {
           </div>
         </div>
       )}
+      </div>
+      {showActivityRail && <RightActivityRail onReloadDrawings={reloadTickerDrawings} />}
     </aside>
   )
 }

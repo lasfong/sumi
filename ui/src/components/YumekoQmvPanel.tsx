@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Briefcase,
@@ -18,7 +18,11 @@ import {
   resolveEffectiveActiveSlotId,
   useWorkspaceStore,
 } from '../store/workspaceStore'
-import type { Kt01GateVerdict, ResearchExportVerificationDto } from '../types/market'
+import type {
+  DivisionSymbolEntryDto,
+  Kt01GateVerdict,
+  ResearchExportVerificationDto,
+} from '../types/market'
 import { resolveEffectiveCausalAsOf } from '../utils/indicatorSeriesCache'
 import { isSyntheticFormulaTicker } from '../utils/vnMarket'
 
@@ -61,12 +65,15 @@ export const YumekoQmvPanel: React.FC = () => {
   const loadYumekoForActiveTicker = useWorkspaceStore((s) => s.loadYumekoForActiveTicker)
   const exportActiveKt01Verdict = useWorkspaceStore((s) => s.exportActiveKt01Verdict)
   const addIndicatorToActivePane = useWorkspaceStore((s) => s.addIndicatorToActivePane)
+  const setActiveTicker = useWorkspaceStore((s) => s.setActiveTicker)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
   const [exportCheckDir, setExportCheckDir] = useState('')
   const [exportCheckRes, setExportCheckRes] = useState<ResearchExportVerificationDto | null>(null)
   const [checkingDir, setCheckingDir] = useState(false)
   const [askingYumeko, setAskingYumeko] = useState(false)
+  const [divisionMap, setDivisionMap] = useState<Record<string, DivisionSymbolEntryDto>>({})
+  const [divisionTierFilter, setDivisionTierFilter] = useState<'DT1' | 'DT2' | 'DT3' | 'DT4'>('DT1')
   const requestSeqRef = useRef(0)
 
   const uiMode = useWorkspaceStore((s) => s.uiMode)
@@ -74,6 +81,68 @@ export const YumekoQmvPanel: React.FC = () => {
   const effSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
   const activePane = panes.find((p) => p.slotId === effSlotId) ?? panes[0]
   const effAsOf = resolveEffectiveCausalAsOf(yumekoAsOf, replay)
+
+  useEffect(() => {
+    if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) {
+      setDivisionMap({})
+      return
+    }
+    let cancelled = false
+    void api
+      .yumekoGetDivisionMap(effAsOf)
+      .then((res) => {
+        if (!cancelled && res && typeof res === 'object') {
+          setDivisionMap(res)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDivisionMap({})
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [effAsOf, yumekoStatus?.available, replay?.active, replay?.blindDrill?.enabled, replay?.blindDrill?.revealed])
+
+  const divisionSummary = useMemo(() => {
+    const entries = Object.values(divisionMap)
+    const counts: Record<'DT1' | 'DT2' | 'DT3' | 'DT4', number> = {
+      DT1: 0,
+      DT2: 0,
+      DT3: 0,
+      DT4: 0,
+    }
+    for (const e of entries) {
+      const tier = e.moneyTierCode?.trim().toUpperCase()
+      if (tier === 'DT1' || tier === 'DT2' || tier === 'DT3' || tier === 'DT4') {
+        counts[tier] += 1
+      }
+    }
+    const filtered = entries
+      .filter((e) => e.moneyTierCode?.trim().toUpperCase() === divisionTierFilter)
+      .sort((a, b) => {
+        if (a.isTraDaUnder10k !== b.isTraDaUnder10k) {
+          return a.isTraDaUnder10k ? 1 : -1
+        }
+        const rankA = a.qmvIndustryFlowRank ?? 99
+        const rankB = b.qmvIndustryFlowRank ?? 99
+        if (rankA !== rankB) return rankA - rankB
+        return (b.tmc ?? -999) - (a.tmc ?? -999)
+      })
+    const sectorCounts = new Map<string, number>()
+    for (const e of filtered) {
+      const label = (e.icbName || e.qmvSectorCode || e.sectorGroupCode || 'Khác').trim()
+      sectorCounts.set(label, (sectorCounts.get(label) ?? 0) + 1)
+    }
+    const topSectors = Array.from(sectorCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+    return {
+      total: entries.length,
+      counts,
+      topSymbols: filtered.slice(0, 10),
+      topSectors,
+    }
+  }, [divisionMap, divisionTierFilter])
 
   useEffect(() => {
     const tk = activePane?.ticker
@@ -253,7 +322,7 @@ export const YumekoQmvPanel: React.FC = () => {
           </div>
           <button
             type="button"
-            className="tv-icon-btn w-6 h-6 shrink-0"
+            className="tv-icon-btn min-w-[26px] min-h-[26px] !w-[26px] !h-[26px] shrink-0"
             title="Tải lại ngữ cảnh Yumeko Chỉ Đọc"
             onClick={() => {
               void refreshYumekoStatus()
@@ -359,7 +428,7 @@ export const YumekoQmvPanel: React.FC = () => {
             type="button"
             disabled={exportingKt01}
             onClick={() => void exportActiveKt01Verdict(true)}
-            className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11.5px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-60"
+            className="w-full min-h-[28px] flex items-center justify-center gap-1.5 py-1.5 rounded text-[11.5px] font-semibold bg-[#2962FF] hover:bg-[#1E53E5] text-white border-0 cursor-pointer disabled:opacity-60"
           >
             <FileCheck2 className="w-3.5 h-3.5" />
             <span>{exportingKt01 ? 'Đang tính MTF + AFC + SHA-256...' : 'Đánh giá & Xuất KT01 Verdict'}</span>
@@ -368,7 +437,7 @@ export const YumekoQmvPanel: React.FC = () => {
             type="button"
             disabled={askingYumeko}
             onClick={() => void handleAskYumekoAi()}
-            className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded text-[11.5px] font-semibold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer disabled:opacity-60"
+            className="w-full min-h-[28px] flex items-center justify-center gap-1.5 py-1.5 rounded text-[11.5px] font-semibold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer disabled:opacity-60"
             title="Tự xuất bằng chứng KT01 ra thư mục chung và bật thẳng cửa sổ Chat AI của Yumeko.app"
           >
             <Database className="w-3.5 h-3.5" />
@@ -638,6 +707,144 @@ export const YumekoQmvPanel: React.FC = () => {
           )}
         </div>
       )}
+
+      {/* 6b. QMV Sector & Money-Tier Division Map (`api.yumekoGetDivisionMap`, `[UX-04]`) */}
+      <div
+        data-testid="yumeko-division-map-card"
+        className="p-2 rounded space-y-1.5"
+        style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+      >
+        <div className="flex items-center justify-between gap-1">
+          <span className="text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--tv-cyan-text)' }}>
+            Bản Đồ Phân Tầng Dòng Tiền QMV
+          </span>
+          <span className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+            {divisionSummary.total > 0 ? `${divisionSummary.total} mã` : 'Độc lập'}
+          </span>
+        </div>
+
+        {activeSymBare && divisionMap[activeSymBare] && (() => {
+          const curDiv = divisionMap[activeSymBare]!
+          return (
+            <div
+              className="px-2 py-1 rounded flex items-center justify-between gap-1.5 text-[11px]"
+              style={{
+                backgroundColor: 'var(--tv-bg-panel)',
+                border: '1px solid var(--tv-border)',
+              }}
+            >
+              <span className="truncate">
+                <strong>@{curDiv.symbol}</strong> · {curDiv.icbName || curDiv.qmvSectorCode || curDiv.sectorGroupCode}
+              </span>
+              <span
+                className="px-1.5 py-0.5 rounded font-bold shrink-0"
+                style={{
+                  backgroundColor:
+                    curDiv.moneyTierCode === 'DT1'
+                      ? 'rgba(8, 153, 129, 0.16)'
+                      : curDiv.moneyTierCode === 'DT2'
+                        ? 'var(--tv-accent-soft)'
+                        : 'var(--tv-hover)',
+                  color:
+                    curDiv.moneyTierCode === 'DT1'
+                      ? 'var(--tv-up-text)'
+                      : curDiv.moneyTierCode === 'DT2'
+                        ? 'var(--tv-accent-text)'
+                        : 'var(--tv-text-secondary)',
+                }}
+              >
+                {curDiv.moneyTierCode}
+                {curDiv.qmvIndustryFlowRank != null ? ` · Ngành #${curDiv.qmvIndustryFlowRank}` : ''}
+              </span>
+            </div>
+          )
+        })()}
+
+        {divisionSummary.total > 0 ? (
+          <>
+            <div className="grid grid-cols-4 gap-1">
+              {(['DT1', 'DT2', 'DT3', 'DT4'] as const).map((tier) => {
+                const active = divisionTierFilter === tier
+                return (
+                  <button
+                    key={tier}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setDivisionTierFilter(tier)}
+                    className="min-h-[26px] px-1 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--tv-accent-soft)' : 'var(--tv-bg-panel)',
+                      borderColor: active ? 'var(--tv-accent)' : 'var(--tv-border)',
+                      color: active ? 'var(--tv-accent-text)' : 'var(--tv-text-secondary)',
+                    }}
+                  >
+                    {tier} ({divisionSummary.counts[tier]})
+                  </button>
+                )
+              })}
+            </div>
+
+            {divisionSummary.topSectors.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                {divisionSummary.topSectors.map(([secName, cnt]) => (
+                  <span
+                    key={secName}
+                    className="px-1.5 py-0.5 rounded text-[11px] truncate max-w-full"
+                    style={{
+                      backgroundColor: 'var(--tv-bg-panel)',
+                      color: 'var(--tv-text-secondary)',
+                      border: '1px solid var(--tv-border)',
+                    }}
+                  >
+                    {secName}: <strong style={{ color: 'var(--tv-text-primary)' }}>{cnt}</strong>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-1 pt-0.5">
+              {divisionSummary.topSymbols.map((entry) => (
+                <button
+                  key={entry.symbol}
+                  type="button"
+                  onClick={() => setActiveTicker(entry.symbol)}
+                  className="min-h-[26px] px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      entry.symbol.toUpperCase() === activeSymBare
+                        ? 'var(--tv-accent-soft)'
+                        : 'var(--tv-bg-panel)',
+                    borderColor:
+                      entry.symbol.toUpperCase() === activeSymBare
+                        ? 'var(--tv-accent)'
+                        : 'var(--tv-border)',
+                    color: 'var(--tv-text-primary)',
+                  }}
+                  title={`${entry.symbol} · ${entry.icbName || entry.sectorGroupCode} · TMC ${fmtNum(entry.tmc, 1)} · DSPI ${fmtNum(entry.dspi, 1)}`}
+                >
+                  <span>{entry.symbol}</span>
+                  {entry.pctChange != null && (
+                    <span
+                      className="ml-1"
+                      style={{
+                        color:
+                          entry.pctChange >= 0 ? 'var(--tv-up-text)' : 'var(--tv-down-text)',
+                      }}
+                    >
+                      {entry.pctChange >= 0 ? '+' : ''}
+                      {entry.pctChange.toFixed(1)}%
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </>
+        ) : (
+          <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+            Chưa có bảng phân tầng dòng tiền ngành từ Yumeko SQLite — dùng Bộ lọc QMV Tầng 1 Native BB để tầm soát trực tiếp trên kho OHLCV cục bộ.
+          </div>
+        )}
+      </div>
 
       {/* 7. Episodic Theses from Yumeko Memory */}
       {theses.length > 0 && (

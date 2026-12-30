@@ -1,5 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, Calculator, Send, ShieldAlert, ShieldCheck, Wallet, X } from 'lucide-react'
+import {
+  AlertTriangle,
+  Calculator,
+  Maximize2,
+  PanelRight,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Wallet,
+  X,
+} from 'lucide-react'
 import * as api from '../../api/tauri'
 import {
   resolveEffectiveActiveSlotId,
@@ -301,6 +311,92 @@ export function computeRealHoldingTrimPlanVi(
   }
 }
 
+export type TradePlannerLayoutMode = 'docked' | 'modal'
+
+export const DEFAULT_TRADE_PLANNER_LAYOUT_MODE: TradePlannerLayoutMode = 'docked'
+
+/**
+ * Automatically mirrors `stopLoss` and `targetPrice` distances around `entryPrice` (`roundTick(entry ± dist)`)
+ * whenever the user switches `LONG <-> SHORT` while `SL / TP` sit on the previous side's polarity (`[P1-10]`).
+ */
+export function flipTradePlannerBracketsForSideChange(params: {
+  ticker: string
+  nextSide: 'LONG' | 'SHORT'
+  entryPrice: string | number
+  stopLoss: string | number
+  targetPrice: string | number
+  isBlindUnrevealed?: boolean
+}): { stopLoss: string; targetPrice: string; flipped: boolean } {
+  const ent = Number(params.entryPrice)
+  const sl = Number(params.stopLoss)
+  const tp = Number(params.targetPrice)
+  if (!Number.isFinite(ent) || ent <= 0) {
+    return {
+      stopLoss: String(params.stopLoss),
+      targetPrice: String(params.targetPrice),
+      flipped: false,
+    }
+  }
+
+  const isDeriv = !params.isBlindUnrevealed && isVn30FuturesTicker(params.ticker)
+  const isSmallDecimal = Boolean(params.isBlindUnrevealed) || ent < 1_000
+  const upper = params.ticker.trim().toUpperCase()
+  const minTick = isDeriv
+    ? 0.1
+    : isSmallDecimal
+      ? 0.01
+      : upper.startsWith('HOSE:')
+        ? ent < 10_000
+          ? 10
+          : ent < 50_000
+            ? 50
+            : 100
+        : upper.startsWith('HNX:') || upper.startsWith('UPCOM:')
+          ? 100
+          : 0.01
+  const roundTick = (v: number): number => {
+    if (isDeriv) return Number((Math.round(v * 10) / 10).toFixed(1))
+    if (isSmallDecimal) return Number((Math.round(v * 100) / 100).toFixed(2))
+    return snapPriceToVenueTick(params.ticker, v)
+  }
+
+  let nextSl = sl
+  let nextTp = tp
+  let flipped = false
+
+  if (params.nextSide === 'SHORT') {
+    if (Number.isFinite(sl) && sl > 0 && sl <= ent) {
+      const distSl = Math.abs(ent - sl) || (isDeriv ? ent * 0.008 : ent * 0.05)
+      nextSl = roundTick(Math.max(ent + minTick, ent + distSl))
+      flipped = true
+    }
+    if (Number.isFinite(tp) && tp > 0 && tp >= ent) {
+      const distTp = Math.abs(tp - ent) || (isDeriv ? ent * 0.018 : ent * 0.1)
+      nextTp = roundTick(Math.min(ent - minTick, Math.max(minTick, ent - distTp)))
+      flipped = true
+    }
+  } else {
+    if (Number.isFinite(sl) && sl > 0 && sl >= ent) {
+      const distSl = Math.abs(sl - ent) || (isDeriv ? ent * 0.008 : ent * 0.05)
+      nextSl = roundTick(Math.min(ent - minTick, Math.max(minTick, ent - distSl)))
+      flipped = true
+    }
+    if (Number.isFinite(tp) && tp > 0 && tp <= ent) {
+      const distTp = Math.abs(ent - tp) || (isDeriv ? ent * 0.018 : ent * 0.1)
+      nextTp = roundTick(Math.max(ent + minTick, ent + distTp))
+      flipped = true
+    }
+  }
+
+  return {
+    stopLoss:
+      flipped && Number.isFinite(nextSl) && nextSl > 0 ? String(nextSl) : String(params.stopLoss),
+    targetPrice:
+      flipped && Number.isFinite(nextTp) && nextTp > 0 ? String(nextTp) : String(params.targetPrice),
+    flipped,
+  }
+}
+
 export function resolveEffectiveComputePlanCash(
   equity: number,
   availableCash: number,
@@ -367,6 +463,37 @@ export const TradePlannerModal: React.FC = () => {
   const [dejaVuExpanded, setDejaVuExpanded] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [layoutMode, setLayoutMode] = useState<TradePlannerLayoutMode>(
+    DEFAULT_TRADE_PLANNER_LAYOUT_MODE,
+  )
+  const layoutModeRef = useRef<TradePlannerLayoutMode>(layoutMode)
+  layoutModeRef.current = layoutMode
+
+  const togglePlannerLayoutMode = () => {
+    const nextMode: TradePlannerLayoutMode = layoutMode === 'docked' ? 'modal' : 'docked'
+    layoutModeRef.current = nextMode
+    if (nextMode === 'docked' && dialogRef.current?.open) {
+      dialogRef.current.close()
+    }
+    setLayoutMode(nextMode)
+  }
+
+  const handleSideChange = (nextSide: 'LONG' | 'SHORT') => {
+    setErrorMsg(null)
+    setSide(nextSide)
+    const flipped = flipTradePlannerBracketsForSideChange({
+      ticker,
+      nextSide,
+      entryPrice,
+      stopLoss,
+      targetPrice,
+      isBlindUnrevealed,
+    })
+    if (flipped.flipped) {
+      setStopLoss(flipped.stopLoss)
+      setTargetPrice(flipped.targetPrice)
+    }
+  }
 
   useEffect(() => {
     setDejaVuExpanded(false)
@@ -375,16 +502,36 @@ export const TradePlannerModal: React.FC = () => {
 
   const quoteLastPrice = quotesMap[ticker]?.lastPrice ?? null
 
+  // Manage native `<dialog>` top-layer lifecycle strictly when `layoutMode === 'modal'` (`[UX-03]`)
   useEffect(() => {
     const dlg = dialogRef.current
     if (!dlg) return
+    if (open && layoutMode === 'modal') {
+      if (!dlg.open) dlg.showModal()
+    } else if (dlg.open) {
+      dlg.close()
+    }
+  }, [open, layoutMode])
+
+  // Close non-modal Docked Side Ticket on `Esc` while keeping `<canvas>` pointer events 100% live (`[UX-03]`)
+  useEffect(() => {
+    if (!open || layoutMode !== 'docked' || typeof window === 'undefined') return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault()
+        closeTradePlanner()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, layoutMode, closeTradePlanner])
+
+  useEffect(() => {
     if (!open) {
       hydratedDraftKeyRef.current = null
       awaitingBrokerPriceTickerRef.current = null
-      if (dlg.open) dlg.close()
       return
     }
-    if (!dlg.open) dlg.showModal()
 
     const draftKey = JSON.stringify([
       ticker.toUpperCase(),
@@ -485,7 +632,11 @@ export const TradePlannerModal: React.FC = () => {
   useEffect(() => {
     const dlg = dialogRef.current
     if (!dlg) return
-    const onClose = () => closeTradePlanner()
+    const onClose = () => {
+      if (layoutModeRef.current === 'modal') {
+        closeTradePlanner()
+      }
+    }
     dlg.addEventListener('close', onClose)
     return () => dlg.removeEventListener('close', onClose)
   }, [closeTradePlanner])
@@ -954,68 +1105,20 @@ export const TradePlannerModal: React.FC = () => {
     }
   }
 
-  return (
-    <dialog
-      ref={dialogRef}
-      className="tv-dialog"
-      style={{ maxWidth: 'min(94vw, 640px)', maxHeight: 'min(90vh, 710px)' }}
-      aria-labelledby="trade-planner-title"
-      onCancel={(e) => {
-        e.preventDefault()
-        closeTradePlanner()
-      }}
-      onKeyDown={(e) => {
-        if (e.key === 'Escape' && !e.defaultPrevented) {
-          e.preventDefault()
-          e.stopPropagation()
-          closeTradePlanner()
-        }
-      }}
-      onPointerDown={(e) => {
-        const dlg = dialogRef.current
-        if (!dlg || e.target !== dlg || (e.clientX === 0 && e.clientY === 0)) {
-          backdropPointerDownOutsideRef.current = false
-          return
-        }
-        const rect = dlg.getBoundingClientRect()
-        backdropPointerDownOutsideRef.current =
-          e.clientX < rect.left ||
-          e.clientX > rect.right ||
-          e.clientY < rect.top ||
-          e.clientY > rect.bottom
-      }}
-      onPointerUp={(e) => {
-        const dlg = dialogRef.current
-        if (
-          backdropPointerDownOutsideRef.current &&
-          dlg &&
-          e.target === dlg &&
-          !(e.clientX === 0 && e.clientY === 0)
-        ) {
-          const rect = dlg.getBoundingClientRect()
-          if (
-            e.clientX < rect.left ||
-            e.clientX > rect.right ||
-            e.clientY < rect.top ||
-            e.clientY > rect.bottom
-          ) {
-            closeTradePlanner()
-          }
-        }
-        backdropPointerDownOutsideRef.current = false
-      }}
-      {...({ closedby: 'any' } as Record<string, string>)}
-    >
+  const isDocked = layoutMode === 'docked'
+
+  const plannerInnerContent = (
+    <>
       <div
-        className="flex items-center justify-between px-4 py-2.5 shrink-0"
+        className="flex items-center justify-between gap-2 px-3.5 py-2.5 shrink-0"
         style={{ borderBottom: '1px solid var(--tv-border)' }}
       >
-        <div className="flex items-center gap-2">
-          <Calculator className="w-4 h-4" style={{ color: 'var(--tv-accent-text)' }} />
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 id="trade-planner-title" className="m-0 text-[14.5px] font-semibold">
-                Kế Hoạch Đi Vốn &amp; Quản Trị Rủi Ro — {ticker}
+        <div className="flex items-center gap-2 min-w-0">
+          <Calculator className="w-4 h-4 shrink-0" style={{ color: 'var(--tv-accent-text)' }} />
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <h2 id="trade-planner-title" className="m-0 text-[13.5px] font-semibold truncate">
+                {isDocked ? `Phiếu Lập Lệnh — ${ticker}` : `Kế Hoạch Đi Vốn & Quản Trị Rủi Ro — ${ticker}`}
               </h2>
               {isVn30Futures && (
                 <span
@@ -1029,18 +1132,50 @@ export const TradePlannerModal: React.FC = () => {
                 </span>
               )}
             </div>
-            <div className="text-[11px]" style={{ color: 'var(--tv-text-secondary)' }}>
+            <div className="text-[11px] truncate" style={{ color: 'var(--tv-text-secondary)' }}>
               {isVn30Futures
-                ? 'Hợp đồng tương lai VN30 · Hệ số nhân: 100,000 ₫/điểm · Bước giá 0.1 điểm · Thanh toán & Ký quỹ T+0'
+                ? 'HĐTL VN30 · 100,000 ₫/điểm · Bước 0.1đ · Ký quỹ T+0'
                 : isBlindMoney
-                  ? 'Chế độ Luyện Mù Dojo · Đơn vị trung tính (Điểm / đv) · Tính Net R:R chuẩn kỷ luật QMV'
-                  : 'Chuẩn 1 Full Slot = 12.5% NAV · Lô chẵn 100 CP · Trừ phí/thuế/trượt giá T+2.5 và đối chiếu Tiền mặt khả dụng'}
+                  ? 'Luyện Mù Dojo · Đơn vị trung tính (Điểm / đv) · Net R:R QMV'
+                  : isDocked
+                    ? '1 Slot = 12.5% NAV · Lô 100 CP · Vừa kéo/zoom biểu đồ vừa chỉnh lệnh'
+                    : 'Chuẩn 1 Full Slot = 12.5% NAV · Lô chẵn 100 CP · Trừ phí/thuế/trượt giá T+2.5 và đối chiếu Tiền mặt khả dụng'}
             </div>
           </div>
         </div>
-        <button type="button" className="tv-icon-btn w-7 h-7" onClick={closeTradePlanner} aria-label="Đóng Trade Planner">
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="trade-planner-toggle-layout-btn"
+            onClick={togglePlannerLayoutMode}
+            className="tv-btn h-[26px] px-2 text-[11px] font-semibold"
+            title={
+              isDocked
+                ? 'Mở rộng phiếu lệnh ra giữa màn hình (Modal)'
+                : 'Neo phiếu lệnh sang cạnh phải để vừa kéo/zoom biểu đồ vừa tinh chỉnh Entry / SL / TP'
+            }
+          >
+            {isDocked ? (
+              <>
+                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Rộng giữa màn</span>
+              </>
+            ) : (
+              <>
+                <PanelRight className="w-3.5 h-3.5 shrink-0" />
+                <span>Neo cạnh</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            className="tv-icon-btn w-[28px] h-[28px] min-w-[28px] min-h-[28px]"
+            onClick={closeTradePlanner}
+            aria-label="Đóng Trade Planner"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Tier-2 Pre-Trade Deja-Vu Guard: pinned ABOVE scroll fold, default <= 36px height */}
@@ -1328,14 +1463,15 @@ export const TradePlannerModal: React.FC = () => {
         )}
 
         {/* Direction & Capital Inputs */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11.5px]">
+        <div className={`grid grid-cols-2 ${isDocked ? '' : 'sm:grid-cols-5'} gap-2 text-[11.5px]`}>
           <label className="space-y-1">
             <span style={{ color: 'var(--tv-text-secondary)' }}>Chiều vị thế</span>
             <select
+              data-testid="trade-planner-side-select"
               value={side}
               onChange={(e) => {
                 setAppliedTrimShares(null)
-                setSide(e.target.value as 'LONG' | 'SHORT')
+                handleSideChange(e.target.value as 'LONG' | 'SHORT')
               }}
               className="w-full px-2 py-1 rounded"
               style={{ backgroundColor: 'var(--tv-bg-input)', color: 'var(--tv-text-primary)', border: '1px solid var(--tv-border)' }}
@@ -1551,7 +1687,7 @@ export const TradePlannerModal: React.FC = () => {
           <>
             {/* Key Sizing Metrics */}
             <div
-              className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 rounded tabular-nums"
+              className={`grid grid-cols-2 ${isDocked ? '' : 'sm:grid-cols-4'} gap-2 p-3 rounded tabular-nums`}
               style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
             >
               <div>
@@ -1612,7 +1748,7 @@ export const TradePlannerModal: React.FC = () => {
             </div>
 
             {/* Tick-snapped prices & Notional detail */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums px-1" style={{ color: 'var(--tv-text-secondary)' }}>
+            <div className={`grid grid-cols-2 ${isDocked ? '' : 'sm:grid-cols-4'} gap-2 text-[11px] tabular-nums px-1`} style={{ color: 'var(--tv-text-secondary)' }}>
               <div>Entry làm tròn: <strong style={{ color: 'var(--tv-text-primary)' }}>{activePlan.snappedEntry.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
               <div>SL làm tròn: <strong style={{ color: 'var(--tv-down)' }}>{activePlan.snappedStop.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
               <div>Hòa vốn (BE): <strong style={{ color: 'var(--tv-text-primary)' }}>{activePlan.breakevenPrice.toLocaleString('en-US', { maximumFractionDigits: isVn30Futures || isBlindMoney ? 2 : 0 })}</strong></div>
@@ -1771,6 +1907,95 @@ export const TradePlannerModal: React.FC = () => {
           </button>
         )}
       </div>
+    </>
+  )
+
+  if (isDocked) {
+    return (
+      <div
+        data-testid="trade-planner-docked-shell"
+        data-planner-layout="docked"
+        data-modal-open={open ? 'true' : undefined}
+        className={
+          open
+            ? 'fixed inset-x-0 top-[38px] bottom-0 z-40 flex justify-end pointer-events-none'
+            : 'hidden pointer-events-none'
+        }
+      >
+        <aside
+          role="dialog"
+          aria-modal="false"
+          aria-labelledby="trade-planner-title"
+          data-testid="trade-planner-docked-ticket"
+          className="pointer-events-auto w-[380px] max-w-[95vw] h-full flex flex-col overflow-hidden shadow-2xl border-l"
+          style={{
+            backgroundColor: 'var(--tv-bg-panel)',
+            borderColor: 'var(--tv-border)',
+            color: 'var(--tv-text-primary)',
+          }}
+        >
+          {plannerInnerContent}
+        </aside>
+      </div>
+    )
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      data-testid="trade-planner-modal-dialog"
+      data-planner-layout="modal"
+      data-modal-open={open ? 'true' : undefined}
+      className="tv-dialog"
+      style={{ maxWidth: 'min(94vw, 640px)', maxHeight: 'min(90vh, 710px)' }}
+      aria-labelledby="trade-planner-title"
+      onCancel={(e) => {
+        e.preventDefault()
+        closeTradePlanner()
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.preventDefault()
+          e.stopPropagation()
+          closeTradePlanner()
+        }
+      }}
+      onPointerDown={(e) => {
+        const dlg = dialogRef.current
+        if (!dlg || e.target !== dlg || (e.clientX === 0 && e.clientY === 0)) {
+          backdropPointerDownOutsideRef.current = false
+          return
+        }
+        const rect = dlg.getBoundingClientRect()
+        backdropPointerDownOutsideRef.current =
+          e.clientX < rect.left ||
+          e.clientX > rect.right ||
+          e.clientY < rect.top ||
+          e.clientY > rect.bottom
+      }}
+      onPointerUp={(e) => {
+        const dlg = dialogRef.current
+        if (
+          backdropPointerDownOutsideRef.current &&
+          dlg &&
+          e.target === dlg &&
+          !(e.clientX === 0 && e.clientY === 0)
+        ) {
+          const rect = dlg.getBoundingClientRect()
+          if (
+            e.clientX < rect.left ||
+            e.clientX > rect.right ||
+            e.clientY < rect.top ||
+            e.clientY > rect.bottom
+          ) {
+            closeTradePlanner()
+          }
+        }
+        backdropPointerDownOutsideRef.current = false
+      }}
+      {...({ closedby: 'any' } as Record<string, string>)}
+    >
+      {plannerInnerContent}
     </dialog>
   )
 }

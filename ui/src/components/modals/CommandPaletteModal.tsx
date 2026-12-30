@@ -16,10 +16,14 @@ import {
   TrendingUp,
 } from 'lucide-react'
 import * as api from '../../api/tauri'
+import {
+  SUMI_DRAWING_REDO_EVENT,
+  SUMI_DRAWING_UNDO_EVENT,
+} from '../../chart/klineDrawingPersistence'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import type { GridLayoutKind, IntervalKey, SymbolSearchResult } from '../../types/market'
 import { SUMI_WORKSTATION_VERSION } from '../../utils/platform'
-import { matchesViQuery } from '../../utils/vnMarket'
+import { matchesViQuery, normalizeViSearch } from '../../utils/vnMarket'
 
 export interface PaletteCommandItem {
   id: string
@@ -31,12 +35,67 @@ export interface PaletteCommandItem {
   run: () => void
 }
 
+/**
+ * Scores a matching `PaletteCommandItem` so direct `title` matches (`+100`..`+250`) always rank
+ * well ahead of incidental `subtitle` mentions (`+20`), preventing `> 141 Chiến Dịch` from opening
+ * `F1 Cẩm Nang` above `Mở 🛡️ Danh Mục & 141 Chiến Dịch` (`[P2-06]`).
+ */
+export function scorePaletteCommandMatch(item: PaletteCommandItem, rawQuery: string): number {
+  const qNorm = normalizeViSearch(rawQuery.replace(/^>\s*/, '').trim())
+  if (!qNorm) return 0
+  const tokens = qNorm.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return 0
+
+  const titleNorm = normalizeViSearch(item.title)
+  const subtitleNorm = normalizeViSearch(item.subtitle)
+  const catNorm = normalizeViSearch(item.category)
+  const kwNorm = normalizeViSearch(item.keywords)
+
+  let score = 0
+  if (titleNorm.startsWith(qNorm)) {
+    score += 150
+  } else if (titleNorm.includes(qNorm)) {
+    score += 120
+  }
+  if (tokens.every((t) => titleNorm.includes(t))) {
+    score += 100
+  } else {
+    for (const t of tokens) {
+      if (titleNorm.includes(t)) score += 40
+    }
+  }
+
+  if (catNorm.includes(qNorm) || tokens.every((t) => catNorm.includes(t))) {
+    score += 35
+  }
+  if (kwNorm.includes(qNorm) || tokens.every((t) => kwNorm.includes(t))) {
+    score += 30
+  }
+  if (subtitleNorm.includes(qNorm) || tokens.every((t) => subtitleNorm.includes(t))) {
+    score += 20
+  } else {
+    for (const t of tokens) {
+      if (subtitleNorm.includes(t)) score += 6
+    }
+  }
+  return score
+}
+
 export function filterPaletteCommands(items: PaletteCommandItem[], rawQuery: string): PaletteCommandItem[] {
   const q = rawQuery.replace(/^>\s*/, '').trim()
   if (!q) return items
-  return items.filter((item) =>
-    matchesViQuery(q, item.title, item.subtitle, item.category, item.keywords),
-  )
+  return items
+    .map((item, idx) => ({ item, idx }))
+    .filter(({ item }) =>
+      matchesViQuery(q, item.title, item.subtitle, item.category, item.keywords),
+    )
+    .map(({ item, idx }) => ({
+      item,
+      idx,
+      score: scorePaletteCommandMatch(item, q),
+    }))
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .map(({ item }) => item)
 }
 
 export const CommandPaletteModal: React.FC = () => {
@@ -454,11 +513,38 @@ export const CommandPaletteModal: React.FC = () => {
         },
       },
       {
+        id: 'cmd-undo-drawing',
+        category: 'Biểu đồ',
+        title: 'Hoàn tác nét vẽ gần nhất (Undo)',
+        subtitle: 'Hoàn tác thao tác thêm, xóa hoặc di chuyển nét vẽ trên ô biểu đồ đang chọn',
+        shortcut: 'Ctrl/Cmd+Z',
+        keywords: 'undo drawing hoan tac net ve hinh ve',
+        run: () => {
+          close()
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(SUMI_DRAWING_UNDO_EVENT))
+          }
+        },
+      },
+      {
+        id: 'cmd-redo-drawing',
+        category: 'Biểu đồ',
+        title: 'Làm lại nét vẽ vừa hoàn tác (Redo)',
+        subtitle: 'Khôi phục lại nét vẽ hoặc chỉnh sửa vừa hoàn tác trên ô biểu đồ đang chọn',
+        shortcut: 'Cmd+Shift+Z',
+        keywords: 'redo drawing lam lai net ve hinh ve vua hoan tac',
+        run: () => {
+          close()
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(SUMI_DRAWING_REDO_EVENT))
+          }
+        },
+      },
+      {
         id: 'cmd-undo-ind',
         category: 'Biểu đồ',
         title: 'Hoàn tác thay đổi chỉ báo gần nhất (Undo Indicator)',
         subtitle: 'Khôi phục trạng thái chỉ báo trước đó trên ô hiện tại',
-        shortcut: 'Ctrl/Cmd+Z',
         keywords: 'undo indicator hoan tac chi bao',
         run: () => {
           close()
@@ -578,7 +664,9 @@ export const CommandPaletteModal: React.FC = () => {
         list.push({ kind: 'symbol', key: `sym:${s.ticker}`, sym: s })
       }
     }
-    for (const c of matchedCommands.slice(0, isCommandOnlyMode || !trimmed ? 20 : 8)) {
+    const commandRows =
+      isCommandOnlyMode || !trimmed ? matchedCommands : matchedCommands.slice(0, 20)
+    for (const c of commandRows) {
       list.push({ kind: 'cmd', key: c.id, cmd: c })
     }
     return list
@@ -793,6 +881,7 @@ export const CommandPaletteModal: React.FC = () => {
                 <button
                   key={row.key}
                   type="button"
+                  data-palette-command-id={row.cmd.id}
                   onMouseEnter={() => setActiveIdx(idx)}
                   onClick={() => executeRow(row)}
                   className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded text-left border-0 cursor-pointer"

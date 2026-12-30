@@ -9,7 +9,7 @@ Biết lỗi cũ của mình mới là 50% chặng đường; **50% quyết đ�
 2. **Cách 2 — Đánh lại chính lệnh sai cũ của bạn (`2021–2026`):**
    - Mở **`📈 Phân Tích & Lọc Mã → 🛡️ Danh Mục & 141 Chiến Dịch`** (hoặc bấm từ gợi ý bài tập cuối thẻ `🧭 Hôm Nay → 📋 Kế Hoạch`).
    - Bấm nút **`🥋 Dojo`** ở cột phải cùng của bất kỳ chiến dịch từng phạm `M02`, `M04` hay `M06`.
-   - Sumi tự động chuyển sang `🧪 Luyện Tập & Lab`, tua ngược về trước ngày bạn vào lệnh năm xưa, **che tên mã thành `MÃ ẨN`**, chuẩn hóa giá về mốc `100.00` và **ẩn bảo mật `100%` lịch sử các phiên trò chuyện chính** trong `Sumi AI` để không lộ đề (`SUMI_BLIND_LOCK=1`).
+   - Sumi tự động chuyển sang `🧪 Luyện Tập & Lab`, tua ngược về trước ngày bạn vào lệnh năm xưa, **che tên mã thành `MÃ ẨN`**, chuẩn hóa giá về mốc `100.00` và **ẩn bảo mật `100%` lịch sử các phiên trò chuyện chính** trong `Sumi AI` để không lộ đề.
    - Sau khi đi lệnh tập `T+2` (`[Giả lập]`) và bấm **`Lật Mở Đề`**, Sumi chấm **Điểm Kỷ Luật (`0 – 100`)** đối chiếu trực tiếp với kết quả lịch sử.
 
 ## 2. Tận Dụng Đa Phiên Hội Thoại (`Multi-Session`) Trong `Sumi AI`
@@ -18,5 +18,5 @@ Biết lỗi cũ của mình mới là 50% chặng đường; **50% quyết đ�
 
 ## 3. Phản Tư `1 Chạm (5 Giây)` & Nuôi Dưỡng `Chuỗi Ngày Kỷ Luật 🔥`
 - Sau `15:10` chiều những ngày có lệnh khớp mới, mở mục *Checklist & Phản tư* trong **`🧭 Hôm Nay → 📋 Kế Hoạch`** và chọn 1 trong 3 nút (`A. Đúng kế hoạch`, `B. Hơi vội FOMO`, `C. Cảm tính`) — chỉ mất 5 giây, không phải gõ nhật ký dài.
-- Chuỗi **`Streak 🔥`** tự động bỏ qua Thứ 7, Chủ Nhật và toàn bộ ngày Lễ/Tết sàn chứng khoán Việt Nam (`VIETNAM_HOLIDAYS_V1`).
+- Chuỗi **`Streak 🔥`** tự động bỏ qua Thứ 7, Chủ Nhật và toàn bộ ngày Lễ/Tết sàn chứng khoán Việt Nam (`171` ngày nghỉ lễ `2016–2030`).
 - Bạn cũng có thể gõ tự nhiên vào `Sumi AI`: *"Nhắc tôi chiều thứ Năm 15:15 kiểm tra mã HPG khi hàng T+2 về"* -> Sumi tự đặt lịch theo giờ sàn VN và nhắc đúng hẹn trên máy (đồng bộ cả `Mac ↔ Windows PC`).

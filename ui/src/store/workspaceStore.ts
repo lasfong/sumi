@@ -249,6 +249,8 @@ export interface WorkspaceState {
   rightPanelWidth: number
   rightTab: 'watchlist' | 'alerts' | 'objects' | 'copilot' | 'yumeko'
   restoreRightPanelAfterAgent: boolean
+  userForcedRightPanelOnZoom: boolean
+  autoCollapsedRightPanelForZoom: boolean
   bottomDockOpen: boolean
   bottomDockMaximized: boolean
   bottomDockFullTableMode: boolean
@@ -735,7 +737,24 @@ export function resolveEffectiveActiveSlotId(state: {
   return state.activeSlotId || 'pane-0'
 }
 
+const OFFLINE_MODE_REFRESH_TOAST_VI =
+  'Đang ở chế độ Ngoại tuyến — hãy tắt Ngoại tuyến trên thanh trên cùng để làm mới dữ liệu'
+
+function isViewportUnder1600(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth < 1600
+}
+
+function isZoomCompactViewport(viewportW: number, viewportH: number): boolean {
+  return (viewportW > 0 && viewportW < 800) || (viewportH > 0 && viewportH < 460)
+}
+
+function isZoomCompactCurrentViewport(): boolean {
+  if (typeof window === 'undefined') return false
+  return isZoomCompactViewport(window.innerWidth, window.innerHeight)
+}
+
 const initialDeviceGeom = readDeviceLayoutGeometry()
+const initialZoomCompact = isZoomCompactCurrentViewport()
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   initialized: false,
@@ -760,10 +779,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   inspectedAutonomousCampaign: null,
   agentBacktestSync: null,
 
-  rightPanelOpen: true,
+  rightPanelOpen: !initialZoomCompact,
   rightPanelWidth: 288,
   rightTab: 'watchlist',
   restoreRightPanelAfterAgent: false,
+  userForcedRightPanelOnZoom: false,
+  autoCollapsedRightPanelForZoom: initialZoomCompact,
   bottomDockOpen: true,
   bottomDockMaximized: false,
   bottomDockFullTableMode: false,
@@ -918,6 +939,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           ? saved.activeWatchlistId
           : (watchlists[0]?.id ?? 'wl_vn30')
 
+      const zoomCompactBoot = isZoomCompactCurrentViewport() && !get().userForcedRightPanelOnZoom
       set({
         initialized: true,
         theme,
@@ -926,7 +948,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         sync,
         activeSlotId: typeof saved.activeSlotId === 'string' ? saved.activeSlotId : 'pane-0',
         panes,
-        rightPanelOpen,
+        rightPanelOpen: zoomCompactBoot ? false : rightPanelOpen,
+        autoCollapsedRightPanelForZoom: zoomCompactBoot && rightPanelOpen,
         rightPanelWidth: typeof saved.rightPanelWidth === 'number' ? saved.rightPanelWidth : 288,
         bottomDockOpen,
         bottomDockHeight: typeof saved.bottomDockHeight === 'number' ? saved.bottomDockHeight : 276,
@@ -1809,12 +1832,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   setRightPanelOpen: (rightPanelOpen) => {
+    const zoomCompact = isZoomCompactCurrentViewport()
     set((s) => ({
       rightPanelOpen,
       proZenMode: rightPanelOpen ? false : s.proZenMode,
       proZenRestoreSnapshot: rightPanelOpen ? null : s.proZenRestoreSnapshot,
-      sumiAgentOpen: rightPanelOpen && isCompactViewport() ? false : s.sumiAgentOpen,
+      sumiAgentOpen:
+        rightPanelOpen && (isViewportUnder1600() || isCompactViewport()) ? false : s.sumiAgentOpen,
       restoreRightPanelAfterAgent: false,
+      userForcedRightPanelOnZoom: rightPanelOpen && zoomCompact,
+      autoCollapsedRightPanelForZoom: false,
     }))
     schedulePersistSettings(get())
   },
@@ -1822,16 +1849,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ rightPanelWidth: Math.max(220, Math.min(460, Math.round(width))) })
     schedulePersistSettings(get())
   },
-  setRightTab: (rightTab) =>
+  setRightTab: (rightTab) => {
+    const zoomCompact = isZoomCompactCurrentViewport()
     set((s) => ({
       rightTab,
       rightPanelOpen: true,
       proZenMode: false,
       proZenRestoreSnapshot: null,
-      sumiAgentOpen: isCompactViewport() ? false : s.sumiAgentOpen,
+      sumiAgentOpen: isViewportUnder1600() || isCompactViewport() ? false : s.sumiAgentOpen,
       sumiAgentViewMode: 'drawer',
       restoreRightPanelAfterAgent: false,
-    })),
+      userForcedRightPanelOnZoom: zoomCompact ? true : s.userForcedRightPanelOnZoom,
+      autoCollapsedRightPanelForZoom: false,
+    }))
+  },
 
   refreshYumekoStatus: async () => {
     try {
@@ -2152,7 +2183,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const isBlind = Boolean(
       state.replay?.active && state.replay.blindDrill?.enabled && !state.replay.blindDrill.revealed,
     )
-    if (pullOnline && !state.dataStatus?.offlineMode && !state.replay?.active && !isBlind) {
+    if (pullOnline && state.dataStatus?.offlineMode) {
+      get().pushToast('info', OFFLINE_MODE_REFRESH_TOAST_VI)
+    } else if (pullOnline && !state.dataStatus?.offlineMode && !state.replay?.active && !isBlind) {
       const rep = await get().runPriorityMiniSync(false, false)
       if (rep && !rep.skippedFresh) {
         return
@@ -2915,6 +2948,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   syncUniverseEod: async (scope = 'ALL_VN', maxSymbols = 1500, syncPitBctc) => {
+    if (get().dataStatus?.offlineMode) {
+      get().pushToast('info', OFFLINE_MODE_REFRESH_TOAST_VI)
+      return
+    }
     if (get().syncingEod) return
     const explicitOrChecked =
       syncPitBctc !== undefined ? syncPitBctc : get().eodSyncIncludePitBctc ? true : null
@@ -3614,7 +3651,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setSumiAgentOpen: (open) =>
     set((s) => {
       if (open) {
-        return { sumiAgentOpen: true }
+        const collapseRightForChartSpace =
+          s.uiMode === 'pro' && s.rightPanelOpen && isViewportUnder1600()
+        return {
+          sumiAgentOpen: true,
+          proZenMode: false,
+          proZenRestoreSnapshot: null,
+          companionPreset: s.companionPreset === 'zen_chart' ? 'balanced' : s.companionPreset,
+          rightPanelOpen: collapseRightForChartSpace ? false : s.rightPanelOpen,
+          restoreRightPanelAfterAgent: false,
+        }
       }
       return {
         sumiAgentOpen: false,
@@ -3627,7 +3673,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set((s) => {
       const nextOpen = !s.sumiAgentOpen
       if (nextOpen) {
-        return { sumiAgentOpen: true }
+        const collapseRightForChartSpace =
+          s.uiMode === 'pro' && s.rightPanelOpen && isViewportUnder1600()
+        return {
+          sumiAgentOpen: true,
+          proZenMode: false,
+          proZenRestoreSnapshot: null,
+          companionPreset: s.companionPreset === 'zen_chart' ? 'balanced' : s.companionPreset,
+          rightPanelOpen: collapseRightForChartSpace ? false : s.rightPanelOpen,
+          restoreRightPanelAfterAgent: false,
+        }
       }
       return {
         sumiAgentOpen: false,
@@ -3996,17 +4051,38 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   clampGeometryToViewport: (viewportW, viewportH) => {
-    set((s) => ({
-      companionLeftWidth:
-        s.companionLeftWidth === null
-          ? null
-          : clampCompanionLeftWidth(s.companionLeftWidth, viewportW),
-      companionTopCardHeight: clampCompanionTopCardHeight(
-        s.companionTopCardHeight,
-        Math.max(240, viewportH - 38),
-      ),
-      sumiAgentWidth: clampSumiAgentDrawerWidth(s.sumiAgentWidth, viewportW),
-    }))
+    const zoomCompact = isZoomCompactViewport(viewportW, viewportH)
+    set((s) => {
+      const shouldCollapseRight =
+        zoomCompact && s.rightPanelOpen && !s.userForcedRightPanelOnZoom
+      const shouldRestoreRight = !zoomCompact && s.autoCollapsedRightPanelForZoom
+      return {
+        companionLeftWidth:
+          s.companionLeftWidth === null
+            ? null
+            : clampCompanionLeftWidth(s.companionLeftWidth, viewportW),
+        companionTopCardHeight: clampCompanionTopCardHeight(
+          s.companionTopCardHeight,
+          Math.max(240, viewportH - 38),
+        ),
+        sumiAgentWidth: clampSumiAgentDrawerWidth(s.sumiAgentWidth, viewportW),
+        rightPanelOpen: shouldCollapseRight
+          ? false
+          : shouldRestoreRight
+            ? true
+            : s.rightPanelOpen,
+        autoCollapsedRightPanelForZoom: shouldCollapseRight
+          ? true
+          : !zoomCompact
+            ? false
+            : s.autoCollapsedRightPanelForZoom,
+        userForcedRightPanelOnZoom: !zoomCompact ? false : s.userForcedRightPanelOnZoom,
+        bottomDockHeight:
+          viewportH > 0 && viewportH < 460
+            ? Math.min(s.bottomDockHeight, Math.max(150, Math.round(viewportH * 0.42)))
+            : s.bottomDockHeight,
+      }
+    })
   },
 
   setHelpGuideModalOpen: (open, guideId) =>
@@ -4328,6 +4404,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   syncRealPortfolioNow: async (forceFull = false) => {
+    if (get().dataStatus?.offlineMode) {
+      get().pushToast('info', OFFLINE_MODE_REFRESH_TOAST_VI)
+      return
+    }
     if (get().syncingRealPortfolio) return
     set({ syncingRealPortfolio: true })
     try {

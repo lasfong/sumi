@@ -12,6 +12,47 @@ export function isFormulaExpressionQuery(raw: string): boolean {
   return (t.match(/:/g)?.length ?? 0) >= 2 && t.includes('-')
 }
 
+/**
+ * Coalesces rapid type-to-search keystrokes (`"V"` -> `"VC"` -> `"VCB"`) arriving within the first
+ * `150ms` (`<= 180ms` grace window) after `SymbolSearchModal` opens so fast typing never drops letters.
+ */
+export function mergeRapidInitialSearchQuery(
+  currentQuery: string,
+  prevInitialQuery: string,
+  nextInitialQuery: string,
+  elapsedSinceOpenMs: number,
+): string {
+  if (elapsedSinceOpenMs > 180) {
+    return nextInitialQuery
+  }
+  if (!nextInitialQuery) {
+    return currentQuery || nextInitialQuery
+  }
+  if (!prevInitialQuery) {
+    return currentQuery ? `${currentQuery}${nextInitialQuery}` : nextInitialQuery
+  }
+  if (nextInitialQuery === prevInitialQuery) {
+    return currentQuery
+  }
+  if (
+    nextInitialQuery.length > prevInitialQuery.length &&
+    nextInitialQuery.toUpperCase().startsWith(prevInitialQuery.toUpperCase())
+  ) {
+    const addedSuffix = nextInitialQuery.slice(prevInitialQuery.length)
+    if (!currentQuery || currentQuery.toUpperCase() === prevInitialQuery.toUpperCase()) {
+      return nextInitialQuery
+    }
+    if (currentQuery.toUpperCase().endsWith(nextInitialQuery.toUpperCase())) {
+      return currentQuery
+    }
+    return `${currentQuery}${addedSuffix}`
+  }
+  if (nextInitialQuery.length === 1) {
+    return `${currentQuery}${nextInitialQuery}`
+  }
+  return nextInitialQuery
+}
+
 const SEARCH_TABS = [
   { id: 'all', label: 'Tất cả' },
   { id: 'hose', label: 'HOSE' },
@@ -37,20 +78,50 @@ export const SymbolSearchModal: React.FC = () => {
   const [loading, setLoading] = useState(false)
   const [highlightIdx, setHighlightIdx] = useState(0)
   const searchSeqRef = useRef(0)
+  const wasOpenRef = useRef(false)
+  const openedAtMsRef = useRef(0)
+  const prevInitialQueryRef = useRef('')
 
-  // Open/close native <dialog> via showModal() + Safari/WebKit light-dismiss fallback
+  const focusInputAtEnd = () => {
+    const inp = inputRef.current
+    if (!inp) return
+    inp.focus()
+    try {
+      const len = inp.value.length
+      inp.setSelectionRange(len, len)
+    } catch {
+      // ignore non-text selection errors
+    }
+  }
+
+  // Open/close native <dialog> via showModal() + coalesce rapid `initialQuery` updates within 150ms (`[P0-04]`)
   useEffect(() => {
     const dlg = dialogRef.current
     if (!dlg) return
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
     if (open) {
-      setQuery(initialQuery)
+      if (!wasOpenRef.current) {
+        wasOpenRef.current = true
+        openedAtMsRef.current = nowMs
+        prevInitialQueryRef.current = initialQuery
+        setQuery(initialQuery)
+      } else if (initialQuery !== prevInitialQueryRef.current) {
+        const elapsed = Math.max(0, nowMs - openedAtMsRef.current)
+        const prevInit = prevInitialQueryRef.current
+        prevInitialQueryRef.current = initialQuery
+        setQuery((cur) => mergeRapidInitialSearchQuery(cur, prevInit, initialQuery, elapsed))
+      }
       setResolvedQuery('\0__pending__')
       setHighlightIdx(0)
       if (!dlg.open) {
         dlg.showModal()
       }
-      window.setTimeout(() => inputRef.current?.focus(), 0)
+      focusInputAtEnd()
+      window.setTimeout(focusInputAtEnd, 0)
     } else {
+      wasOpenRef.current = false
+      openedAtMsRef.current = 0
+      prevInitialQueryRef.current = ''
       setQuery('')
       setResolvedQuery('\0__pending__')
       if (dlg.open) {
@@ -58,6 +129,26 @@ export const SymbolSearchModal: React.FC = () => {
       }
     }
   }, [open, initialQuery])
+
+  // Capture any rapid alphanumeric keystrokes fired while modal is mounting before `<input>` holds focus (`[P0-04]`)
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') return
+    const onPreFocusKeyDown = (e: KeyboardEvent) => {
+      const inp = inputRef.current
+      if (!inp) return
+      if (e.target === inp || document.activeElement === inp) return
+      if (e.ctrlKey || e.metaKey || e.altKey || !/^[a-zA-Z0-9]$/.test(e.key)) return
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      if (nowMs - openedAtMsRef.current > 250) return
+      e.preventDefault()
+      const ch = e.key.toUpperCase()
+      setResolvedQuery('\0__pending__')
+      setQuery((cur) => `${cur}${ch}`)
+      window.requestAnimationFrame(focusInputAtEnd)
+    }
+    window.addEventListener('keydown', onPreFocusKeyDown)
+    return () => window.removeEventListener('keydown', onPreFocusKeyDown)
+  }, [open])
 
   useEffect(() => {
     const dlg = dialogRef.current

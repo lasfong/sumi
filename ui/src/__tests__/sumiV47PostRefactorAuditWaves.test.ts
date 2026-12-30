@@ -16,7 +16,7 @@ vi.mock('klinecharts', () => ({
 
 import * as api from '../api/tauri'
 import { webFallbackApi } from '../api/webFallback'
-import { KLineViewport } from '../chart/KLineViewport'
+import { KLineViewport, shouldSuppressChartViewportKeydown } from '../chart/KLineViewport'
 import {
   MAX_VRVP_PROFILE_BARS,
   computeVrvpProfile,
@@ -32,7 +32,11 @@ import {
   sumiV4PaStructureIndicator,
 } from '../chart/indicators/sumiV4SignatureIndicators'
 import {
+  SUMI_DRAWING_REDO_EVENT,
+  SUMI_DRAWING_UNDO_EVENT,
+  buildWeeklyScenarioPlanOverlaySpecs,
   extractRecordDrawnAdjustment,
+  formatCompactWeekCode,
   normalizeDrawingAdjustment,
   overlayToRecord,
   recordToOverlayCreate,
@@ -40,19 +44,35 @@ import {
 } from '../chart/klineDrawingPersistence'
 import { highlighter } from '../chart/overlays/proOverlays'
 import { CompanionHomePanel } from '../components/CompanionHomePanel'
+import { LAB_DOJO_THEME_OPTIONS, LabWorkspacePanel } from '../components/LabWorkspacePanel'
+import { LeftDrawingRail } from '../components/LeftDrawingRail'
 import { RightWidgetBar } from '../components/RightWidgetBar'
 import { TopDownContextStrip } from '../components/TopDownContextStrip'
 import { TopHeader } from '../components/TopHeader'
 import { PaperBrokerTab } from '../components/dock/PaperBrokerTab'
 import {
+  SCREENER_COMPACT_VIEWPORT_HEIGHT_CUTOFF_PX,
   SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX,
   SCREENER_ROW_HEIGHT_PX,
   StockScreenerTab,
   buildScreenerRowSearchKey,
   computeScreenerVirtualWindow,
   matchesPrecomputedScreenerSearchKey,
+  resolveDefaultScreenerMacroDrawerOpen,
   tokenizeScreenerSearchQuery,
 } from '../components/dock/StockScreenerTab'
+import {
+  CommandPaletteModal,
+  filterPaletteCommands,
+  scorePaletteCommandMatch,
+  type PaletteCommandItem,
+} from '../components/modals/CommandPaletteModal'
+import { mergeRapidInitialSearchQuery } from '../components/modals/SymbolSearchModal'
+import {
+  DEFAULT_TRADE_PLANNER_LAYOUT_MODE,
+  TradePlannerModal,
+  flipTradePlannerBracketsForSideChange,
+} from '../components/modals/TradePlannerModal'
 import { BUILTIN_SUMI_V4_INDICATOR_TEMPLATES } from '../store/indicatorTemplatesCatalog'
 import {
   cancelPendingActiveTickerEnrichment,
@@ -1336,5 +1356,298 @@ describe('Sumi v4.7 Post-Refactor Audit — Wave B (1,500-Row Screener Virtualiz
     expect(profile!.pocPrice).toBeLessThanOrEqual(profile!.hi)
     expect(mockCtx.fillRect).toHaveBeenCalled()
     expect(vrvpElapsedMs).toBeLessThan(60)
+  })
+})
+
+describe('Sumi v4.7 Post-Refactor Audit — Wave C (Non-Modal Docked Order Ticket, SL/TP Polarity Flip, Full Command Palette Ranking, Concise Weekly Labels & Chart/Screener/Lab Polish)', () => {
+  beforeEach(() => {
+    cancelPendingActiveTickerEnrichment()
+    clearIndicatorCalcMemoCaches()
+    clearFundamentalsCache()
+    clearQmvRealSeriesCache()
+    vi.restoreAllMocks()
+  })
+
+  it('[Wave C / UX-03 & P1-10] opens TradePlannerModal by default in non-modal docked side-ticket mode (w-[380px], pointer-events-none shell, zero backdrop blur) and symmetrically flips SL / TP on LONG <-> SHORT for HNX:VN30F1!', () => {
+    expect(DEFAULT_TRADE_PLANNER_LAYOUT_MODE).toBe('docked')
+
+    const dockedHtml = renderSsrWithStorePatch(React.createElement(TradePlannerModal), {
+      tradePlannerOpen: true,
+      tradePlannerDraft: {
+        ticker: 'HNX:VN30F1!',
+        side: 'LONG',
+        entryPrice: 1350.0,
+        stopLoss: 1339.2,
+        targetPrice: 1374.3,
+      },
+    })
+    expect(dockedHtml).toContain('data-testid="trade-planner-docked-shell"')
+    expect(dockedHtml).toContain('data-planner-layout="docked"')
+    expect(dockedHtml).toContain('pointer-events-none')
+    expect(dockedHtml).toContain('data-testid="trade-planner-docked-ticket"')
+    expect(dockedHtml).toContain('w-[380px]')
+    expect(dockedHtml).toContain('pointer-events-auto')
+    expect(dockedHtml).toContain('shadow-2xl border-l')
+    expect(dockedHtml).toContain('data-testid="trade-planner-toggle-layout-btn"')
+    expect(dockedHtml).not.toContain('backdrop-blur')
+
+    // 1. HNX:VN30F1! (`0.1` tick): LONG -> SHORT symmetrically flips `SL` below entry (`-10.8`) to `+10.8` above entry, and `TP` (`+24.3`) to `-24.3` below entry
+    const flippedToShort = flipTradePlannerBracketsForSideChange({
+      ticker: 'HNX:VN30F1!',
+      nextSide: 'SHORT',
+      entryPrice: '1350.0',
+      stopLoss: '1339.2',
+      targetPrice: '1374.3',
+    })
+    expect(flippedToShort.flipped).toBe(true)
+    expect(Number(flippedToShort.stopLoss)).toBeCloseTo(1360.8, 5)
+    expect(Number(flippedToShort.targetPrice)).toBeCloseTo(1325.7, 5)
+    expect(Number(flippedToShort.stopLoss)).toBeGreaterThan(1350.0)
+    expect(Number(flippedToShort.targetPrice)).toBeLessThan(1350.0)
+
+    // 2. Round-trip SHORT -> LONG restores original `1339.2` SL and `1374.3` TP with zero validation explosion
+    const flippedBackToLong = flipTradePlannerBracketsForSideChange({
+      ticker: 'HNX:VN30F1!',
+      nextSide: 'LONG',
+      entryPrice: '1350.0',
+      stopLoss: flippedToShort.stopLoss,
+      targetPrice: flippedToShort.targetPrice,
+    })
+    expect(flippedBackToLong.flipped).toBe(true)
+    expect(Number(flippedBackToLong.stopLoss)).toBeCloseTo(1339.2, 5)
+    expect(Number(flippedBackToLong.targetPrice)).toBeCloseTo(1374.3, 5)
+
+    // 3. HOSE equity (`100` VND tick >= 50,000): snaps cleanly to venue tick
+    const hoseFlip = flipTradePlannerBracketsForSideChange({
+      ticker: 'HOSE:FPT',
+      nextSide: 'SHORT',
+      entryPrice: '130000',
+      stopLoss: '122200',
+      targetPrice: '149500',
+    })
+    expect(hoseFlip.flipped).toBe(true)
+    expect(hoseFlip.stopLoss).toBe('137800')
+    expect(hoseFlip.targetPrice).toBe('110500')
+  })
+
+  it('[Wave C / P2-06 & UX-04] renders > 35 commands in CommandPaletteModal without .slice(0, 20) truncation, exposes Drawing Redo, and ranks "> 141 Chiến Dịch" with "141 Chiến Dịch" at #1 ahead of F1 Guide', () => {
+    expect(SUMI_DRAWING_UNDO_EVENT).toBe('sumi:drawing-undo')
+    expect(SUMI_DRAWING_REDO_EVENT).toBe('sumi:drawing-redo')
+
+    const paletteHtml = renderSsrWithStorePatch(React.createElement(CommandPaletteModal), {
+      commandPaletteOpen: true,
+    })
+    const renderedCommandRows = paletteHtml.split('data-palette-command-id="').length - 1
+    expect(renderedCommandRows).toBeGreaterThan(35)
+    expect(paletteHtml).toContain('data-palette-command-id="cmd-redo-drawing"')
+    expect(paletteHtml).toContain('Làm lại nét vẽ vừa hoàn tác (Redo)')
+
+    const sampleCommands: PaletteCommandItem[] = [
+      {
+        id: 'cmd-help-guide-f1',
+        category: 'Trợ giúp',
+        title: 'Mở Cẩm Nang Thực Chiến Sumi (F1)',
+        subtitle:
+          'Tra cứu lộ trình 15 phút làm quen, 141 Chiến Dịch, Phòng Tập Mù Dojo, Đài 16 Năm & Toàn bộ Phím tắt',
+        shortcut: 'F1',
+        keywords: 'f1 help guide cam nang huong dan',
+        run: () => {},
+      },
+      {
+        id: 'cmd-dock-real-portfolio',
+        category: 'Danh mục & Pháp y',
+        title: 'Mở 🛡️ Danh Mục & 141 Chiến Dịch (Đối Chiếu Kỷ Luật)',
+        subtitle:
+          'Giám sát Tài sản Ròng (NAV), Cảnh báo 5 Tầng Pháp y BCTC & Chấm điểm kỷ luật 141 chiến dịch lịch sử',
+        keywords: 'real portfolio danh muc 141 chien dich',
+        run: () => {},
+      },
+    ]
+
+    expect(
+      scorePaletteCommandMatch(sampleCommands[1]!, '> 141 Chiến Dịch'),
+    ).toBeGreaterThan(scorePaletteCommandMatch(sampleCommands[0]!, '> 141 Chiến Dịch'))
+
+    const ranked = filterPaletteCommands(sampleCommands, '> 141 Chiến Dịch')
+    expect(ranked[0]?.id).toBe('cmd-dock-real-portfolio')
+    expect(ranked[0]?.title).toContain('141 Chiến Dịch')
+  })
+
+  it('[Wave C / P2-02] shortens weekly scenario plan canvas labels cleanly under 130px ("KH W53 · SL 43,500đ") so secondary lanes never collide with SÀN badges', () => {
+    expect(formatCompactWeekCode('2026-W53')).toBe('W53')
+    expect(formatCompactWeekCode('2025-W07')).toBe('W07')
+
+    const plan: WeeklyScenarioPlanV1 = {
+      schema_version: 'weekly_scenario_plan.v1',
+      week_id: '2026-W53',
+      as_of: '2026-12-26',
+      active_scenario_code: 'BASE',
+      scenarios: [
+        {
+          scenario_code: 'BASE',
+          title_vi: 'Kịch bản cơ sở',
+          probability_pct: 60,
+          trigger_vi: 'Giữ trên 1,260',
+          action_plan_vi: 'Canh nhịp retest',
+          focus_symbols: [
+            {
+              symbol: 'HPG',
+              role_tag: 'rebalance_t0',
+              second_touch_buy_low_vnd: 44_800,
+              second_touch_buy_high_vnd: 45_400,
+              stop_loss_vnd: 43_500,
+              haircut_tp_minus_one_third_vnd: 49_200,
+              raw_consensus_tp_vnd: 50_800,
+              rebalance_t0_sell_resist_vnd: 47_000,
+              note_vi: 'Chạm 2 tiết cung',
+            } as never,
+          ],
+        } as never,
+      ],
+    } as unknown as WeeklyScenarioPlanV1
+
+    const specs = buildWeeklyScenarioPlanOverlaySpecs({
+      plan,
+      ticker: 'HOSE:HPG',
+      interval: '1D',
+      isAdj: false,
+      yumekoAsOf: '2026-12-28',
+    })
+    expect(specs).toHaveLength(4)
+
+    const slSpec = specs.find((s) => s.extendData.label.includes('SL'))!
+    expect(slSpec).toBeDefined()
+    expect(slSpec.extendData.label).toBe('KH W53 · SL 43,500đ')
+
+    for (const sp of specs) {
+      // At 10px/10.5px tabular sans-serif (~5.1px/char + 11px horizontal pill padding; "KH W53 · SL 43,500đ" ~= 116px < 130px)
+      const estimatedWidthPx = sp.extendData.label.length * 5.1 + 11
+      expect(sp.extendData.label).not.toContain('2026-W53')
+      expect(sp.extendData.label).not.toContain('🛡️')
+      expect(estimatedWidthPx).toBeLessThan(130)
+    }
+  })
+
+  it('[Wave C / P0-04, P1-01, P1-02, P1-03, P1-04, P1-09 & P2-05] preserves rapid type-to-search keystrokes, guards chart keydowns behind open modals, collapses empty multi-pane quick-strips to 0px, compacts Screener <860px, and unifies 6 Dojo themes + WCAG AA CTA', () => {
+    // 1. [P0-04] Rapid "V" -> "VC" -> "VCB" within 150ms never drops letters
+    let q = mergeRapidInitialSearchQuery('V', 'V', 'VC', 38)
+    expect(q).toBe('VC')
+    q = mergeRapidInitialSearchQuery(q, 'VC', 'VCB', 92)
+    expect(q).toBe('VCB')
+    expect(mergeRapidInitialSearchQuery('VC', 'V', 'B', 110)).toBe('VCB')
+
+    // 2. [P1-09] Chart keydown firewall suppresses Delete/Backspace/Cmd+Z whenever any DOM/store modal or fullscreen AI is active
+    expect(
+      shouldSuppressChartViewportKeydown({
+        targetTagName: 'DIV',
+        hasOpenDomModal: true,
+        hasOpenStoreModal: false,
+      }),
+    ).toBe(true)
+    expect(
+      shouldSuppressChartViewportKeydown({
+        targetTagName: 'DIV',
+        hasOpenDomModal: false,
+        hasOpenStoreModal: true,
+      }),
+    ).toBe(true)
+    expect(
+      shouldSuppressChartViewportKeydown({
+        targetTagName: 'DIV',
+        isAgentFullscreen: true,
+      }),
+    ).toBe(true)
+    expect(
+      shouldSuppressChartViewportKeydown({
+        activeElementTagName: 'INPUT',
+      }),
+    ).toBe(true)
+    expect(
+      shouldSuppressChartViewportKeydown({
+        targetTagName: 'DIV',
+        activeElementTagName: 'BODY',
+        hasOpenDomModal: false,
+        hasOpenStoreModal: false,
+        isAgentFullscreen: false,
+      }),
+    ).toBe(false)
+
+    // 3. [P1-01] Multi-pane empty slot collapses `chart-quick-strip` to 0px and exposes `+ Kế hoạch` inside 24px header
+    const basePane = useWorkspaceStore.getState().panes[0]!
+    const emptyMultiPaneHtml = renderSsrWithStorePatch(
+      React.createElement(KLineViewport, {
+        pane: { ...basePane, slotId: 'slot-2', ticker: 'HOSE:VCB', interval: '1h', indicators: [] },
+        isActive: false,
+        isMultiPane: true,
+        gridLayout: '4',
+        onActivate: () => {},
+      }),
+      {
+        uiMode: 'pro',
+        replay: null,
+        proZenMode: false,
+        symbolPlanNotes: {},
+        compareTickersBySlot: {},
+        inspectedRealCampaign: null,
+        inspectedAutonomousCampaign: null,
+      },
+    )
+    expect(emptyMultiPaneHtml).not.toContain('data-testid="chart-quick-strip"')
+    expect(emptyMultiPaneHtml).toContain('data-testid="multipane-header-plan-note-add-btn"')
+
+    // 4. [P1-02] Explicit >= 32x32px & >= 24x24px pixel tap targets on LeftDrawingRail
+    const railHtml = renderSsrWithStorePatch(React.createElement(LeftDrawingRail), {})
+    expect(railHtml).toContain('w-[32px] h-[32px]')
+    expect(railHtml).toContain('min-w-[24px] min-h-[24px]')
+
+    // 5. [P1-04] StockScreenerTab defaults macro drawer closed on < 860px (e.g. 1280x760) and wraps sticky-neighbor cells in `truncate pr-2.5`
+    expect(SCREENER_COMPACT_VIEWPORT_HEIGHT_CUTOFF_PX).toBe(860)
+    expect(resolveDefaultScreenerMacroDrawerOpen(760)).toBe(false)
+    expect(resolveDefaultScreenerMacroDrawerOpen(900)).toBe(true)
+
+    const sampleRow: ScreenerRowDto = {
+      ticker: 'HOSE:FPT',
+      symbol: 'FPT',
+      exchange: 'HOSE',
+      lastClose: 132_000,
+      changePct: 2.15,
+      lastVolume: 4_200_000,
+      rvol20: 1.65,
+      rsi14: 61.4,
+      macdHist: 1.2,
+      regime: 'Uptrend',
+      regimeShort: 'UP',
+      healthScore: 42,
+      matchedSignals: ['S3_BB15_UP', 'M2_LVN'],
+      qmvSectorLabel: 'Công nghệ',
+      moneyTier: 'DT1',
+      nativeBbPriorityScore: 83,
+      nativeBbStatus: 'TienKhoe',
+      nativeBbStealthAccum: true,
+    } as ScreenerRowDto
+    const screenerHtml = renderSsrWithStorePatch(
+      React.createElement(StockScreenerTab, {
+        initialResult: {
+          scannedSymbols: 1500,
+          matchedSymbols: 1,
+          elapsedMs: 9,
+          rows: [sampleRow],
+        } as StockScreenerResponse,
+      }),
+      {},
+    )
+    expect(screenerHtml).toContain('data-testid="screener-primary-bar"')
+    expect(screenerHtml).toContain('data-testid="screener-macro-drawer-toggle-btn"')
+    expect(screenerHtml).toContain('truncate pr-2.5')
+
+    // 6. [P1-03, P2-04 & P2-05] LabWorkspacePanel exposes 6 unified Dojo themes, static samples drawer button, and `#047857` WCAG AA solid button
+    expect(LAB_DOJO_THEME_OPTIONS).toHaveLength(6)
+    const labHtml = renderSsrWithStorePatch(React.createElement(LabWorkspacePanel), {
+      uiMode: 'lab',
+      activeLabTool: 'dojo_t2',
+      replay: null,
+    })
+    expect(labHtml).toContain('data-testid="lab-dojo-static-samples-btn"')
+    expect(labHtml).toContain('#047857')
   })
 })

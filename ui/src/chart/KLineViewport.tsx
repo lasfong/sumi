@@ -103,6 +103,8 @@ import {
 } from './subPaneWindowBudget'
 import {
   MULTI_PANE_INTERVALS,
+  SUMI_DRAWING_REDO_EVENT,
+  SUMI_DRAWING_UNDO_EVENT,
   buildArmedPriceAlertOverlaySpecs,
   buildAutonomousEventPinOverlaySpecs,
   buildBacktestSignalMarkerOverlaySpecs,
@@ -113,6 +115,7 @@ import {
   buildWeeklyScenarioPlanOverlaySpecs,
   extractRecordDrawnAdjustment,
   extractSelectedState,
+  formatCompactWeekCode,
   formatScissorDate,
   guessPrecision,
   hexToRgba,
@@ -135,6 +138,8 @@ import {
 export {
   BLIND_DOJO_SUPPRESSED_SUBPANE_INDICATORS,
   MULTI_PANE_INTERVALS,
+  SUMI_DRAWING_REDO_EVENT,
+  SUMI_DRAWING_UNDO_EVENT,
   buildArmedPriceAlertOverlaySpecs,
   buildAutonomousEventPinOverlaySpecs,
   buildBacktestSignalMarkerOverlaySpecs,
@@ -149,6 +154,7 @@ export {
   extractRecordDrawnAdjustment,
   extractSelectedState,
   filterMountablePaneIndicators,
+  formatCompactWeekCode,
   formatScissorDate,
   guessPrecision,
   hexToRgba,
@@ -164,6 +170,37 @@ export {
   resolveValidMaximizedPaneId,
   shouldShowDailyVnPriceBands,
   snapNearestBarByTimestamp,
+}
+
+export interface ChartKeydownSuppressionContext {
+  targetTagName?: string | null
+  targetIsContentEditable?: boolean
+  activeElementTagName?: string | null
+  activeElementIsContentEditable?: boolean
+  hasOpenDomModal?: boolean
+  hasOpenStoreModal?: boolean
+  isAgentFullscreen?: boolean
+}
+
+export function shouldSuppressChartViewportKeydown(
+  ctx: ChartKeydownSuppressionContext,
+): boolean {
+  const isEditableTag = (tag?: string | null) => {
+    const upper = (tag ?? '').toUpperCase()
+    return upper === 'INPUT' || upper === 'TEXTAREA' || upper === 'SELECT'
+  }
+  if (
+    ctx.targetIsContentEditable ||
+    ctx.activeElementIsContentEditable ||
+    isEditableTag(ctx.targetTagName) ||
+    isEditableTag(ctx.activeElementTagName)
+  ) {
+    return true
+  }
+  if (ctx.hasOpenDomModal || ctx.hasOpenStoreModal || ctx.isAgentFullscreen) {
+    return true
+  }
+  return false
 }
 export type {
   AutonomousEventPinOverlaySpec,
@@ -227,6 +264,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 }) => {
   const rootRef = useRef<HTMLDivElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const drawingToolbarBoundsRef = useRef<HTMLDivElement | null>(null)
   const chartRef = useRef<Chart | null>(null)
   const paneRef = useRef<ChartPaneConfig>(pane)
   paneRef.current = pane
@@ -3448,19 +3486,52 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exportPngNonce])
 
-  // 15. Active-pane TradingView Keyboard Shortcuts (Delete/Backspace, Esc, Ctrl/Cmd+Z, Alt+R) (fixes BUG-009!)
+  // 15. Active-pane TradingView Keyboard Shortcuts (Delete/Backspace, Esc, Ctrl/Cmd+Z, Alt+R) + Modal Leak Firewall (`[P1-09]`)
   useEffect(() => {
     if (!isActive) return
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
-      const inInput =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
+      const activeEl =
+        typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+      const hasOpenDomModal =
+        typeof document !== 'undefined' &&
+        document.querySelector(
+          'dialog[open], [role="dialog"][aria-modal="true"], [data-modal-open="true"]',
+        ) !== null
       const st = useWorkspaceStore.getState()
-      if (inInput || st.symbolSearchOpen || st.indicatorsModalOpen || st.editingIndicator) return
+      const hasOpenStoreModal = Boolean(
+        st.symbolSearchOpen ||
+          st.commandPaletteOpen ||
+          st.helpGuideModalOpen ||
+          st.indicatorsModalOpen ||
+          st.editingIndicator ||
+          st.tradePlannerOpen ||
+          st.debriefModalOpen,
+      )
+      const isAgentFullscreen = Boolean(
+        st.sumiAgentOpen && st.sumiAgentViewMode === 'fullscreen',
+      )
+      const targetEditable = Boolean(
+        target?.isContentEditable ||
+          target?.closest?.('[contenteditable="true"], [contenteditable=""]'),
+      )
+      const activeEditable = Boolean(
+        activeEl?.isContentEditable ||
+          activeEl?.closest?.('[contenteditable="true"], [contenteditable=""]'),
+      )
+      if (
+        shouldSuppressChartViewportKeydown({
+          targetTagName: target?.tagName ?? null,
+          targetIsContentEditable: targetEditable,
+          activeElementTagName: activeEl?.tagName ?? null,
+          activeElementIsContentEditable: activeEditable,
+          hasOpenDomModal,
+          hasOpenStoreModal,
+          isAgentFullscreen,
+        })
+      ) {
+        return
+      }
 
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedDrawingRef.current) {
         e.preventDefault()
@@ -3531,6 +3602,51 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     setActiveDrawingTool,
     setReplaySelectingCut,
   ])
+
+  // 15b. CustomEvent `window` Drawing Undo/Redo Bridge for `TopHeader` `[↶] [↷]` & `⌘K` (`[UX-04]`)
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const isTargetActivePane = () => {
+      if (isActiveRef.current) return true
+      const st = useWorkspaceStore.getState()
+      return (
+        paneRef.current.slotId ===
+        resolveEffectiveActiveSlotId({
+          uiMode: st.uiMode,
+          activeSlotId: st.activeSlotId,
+          replay: st.replay,
+        })
+      )
+    }
+    const onUndoEvent = (ev: Event) => {
+      if (!isTargetActivePane()) return
+      if (undoStackRef.current.length > 0) {
+        ev.preventDefault()
+        handleUndoDrawing()
+      } else if (!ev.cancelable) {
+        useWorkspaceStore.getState().undoIndicatorChange()
+      }
+    }
+    const onRedoEvent = (ev: Event) => {
+      if (!isTargetActivePane()) return
+      if (redoStackRef.current.length > 0) {
+        ev.preventDefault()
+        handleRedoDrawing()
+      } else if (!ev.cancelable) {
+        useWorkspaceStore.getState().redoIndicatorChange()
+      }
+    }
+    window.addEventListener(SUMI_DRAWING_UNDO_EVENT, onUndoEvent)
+    window.addEventListener('sumi:chart-undo', onUndoEvent)
+    window.addEventListener(SUMI_DRAWING_REDO_EVENT, onRedoEvent)
+    window.addEventListener('sumi:chart-redo', onRedoEvent)
+    return () => {
+      window.removeEventListener(SUMI_DRAWING_UNDO_EVENT, onUndoEvent)
+      window.removeEventListener('sumi:chart-undo', onUndoEvent)
+      window.removeEventListener(SUMI_DRAWING_REDO_EVENT, onRedoEvent)
+      window.removeEventListener('sumi:chart-redo', onRedoEvent)
+    }
+  }, [handleUndoDrawing, handleRedoDrawing])
 
   // ─── Floating Drawing Toolbar Handlers ────────────────────────────────────
 
@@ -3832,6 +3948,84 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   const shortSymbol = pane.ticker.includes(':') ? pane.ticker.split(':')[1] : pane.ticker
   const exchangeCode = pane.ticker.includes(':') ? pane.ticker.split(':')[0] : ''
 
+  const isBlindUnrevealedNow = Boolean(
+    (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+      pane.ticker.startsWith('MÃ ẨN'),
+  )
+  const rawShort = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
+  const canShowPlanNote =
+    !isBlindUnrevealedNow &&
+    !isSyntheticFormulaTicker(pane.ticker) &&
+    rawShort !== 'VNINDEX' &&
+    rawShort !== 'VN30'
+  const rawSavedNote = canShowPlanNote
+    ? resolveSymbolPlanNote(symbolPlanNotes, pane.ticker)
+    : null
+  const replayQuickAsOf = replay?.active ? workspaceEffectiveCausalAsOf : null
+  const savedNoteYmd = rawSavedNote ? timestampMsToIctYmd(rawSavedNote.updatedAtMs) : null
+  const suppressFuturePlanNoteInReplay = Boolean(
+    replay?.active &&
+      replayQuickAsOf &&
+      rawSavedNote &&
+      savedNoteYmd &&
+      savedNoteYmd > replayQuickAsOf,
+  )
+  const savedNote = suppressFuturePlanNoteInReplay ? null : rawSavedNote
+  const fmtNoteVnd = (v: number | null) =>
+    v && v > 0 ? formatPlanPriceLabel(v, pane.ticker) : null
+  const openEditor = (ev: React.MouseEvent) => {
+    ev.stopPropagation()
+    if (!planNotePopoverOpen) {
+      setPlanDraftStance(savedNote?.stance ?? 'BUY_WATCH')
+      setPlanDraftTrigger(
+        savedNote?.triggerPriceVnd ? String(savedNote.triggerPriceVnd) : '',
+      )
+      setPlanDraftSl(savedNote?.stopLossVnd ? String(savedNote.stopLossVnd) : '')
+      setPlanDraftTp(savedNote?.targetPriceVnd ? String(savedNote.targetPriceVnd) : '')
+      setPlanDraftText(savedNote?.noteVi ?? '')
+    }
+    setPlanNotePopoverOpen((v) => !v)
+  }
+  const parseOptVnd = (s: string): number | null => {
+    const c = s.replace(/[,_\sđĐ]/g, '').trim()
+    if (!c) return null
+    const n = Number(c)
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null
+  }
+
+  const activeRealCamp =
+    !isBlindUnrevealedNow &&
+    inspectedRealCampaign &&
+    inspectedRealCampaign.symbol.toUpperCase() === rawShort
+      ? inspectedRealCampaign
+      : null
+
+  const activeAutoCamp =
+    !isBlindUnrevealedNow &&
+    inspectedAutonomousCampaign &&
+    inspectedAutonomousCampaign.campaign.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
+    pane.interval === '1D'
+      ? inspectedAutonomousCampaign
+      : null
+
+  const isCandleMaximized = pane.maximizedPaneId === 'candle_pane'
+  const showZenRestoreHere =
+    proZenMode && (!isMultiPane || pane.slotId === effectiveActiveSlotId)
+
+  const hasActiveQuickStripChips = Boolean(
+    showZenRestoreHere ||
+      (replay?.active && !isBlindUnrevealedNow && replayQuickAsOf) ||
+      savedNote ||
+      planNotePopoverOpen ||
+      (compareTickers && compareTickers.length > 0) ||
+      activeRealCamp ||
+      activeAutoCamp,
+  )
+
+  useEffect(() => {
+    scheduleSafeResize()
+  }, [hasActiveQuickStripChips, isMultiPane, scheduleSafeResize])
+
   return (
     <div
       ref={rootRef}
@@ -3845,7 +4039,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         outlineOffset: '-1.5px',
       }}
     >
-      {/* Multi-Chart Pane Header Strip: clear Symbol + independent Timeframe switcher per pane */}
+      {/* Multi-Chart Pane Header Strip: clear Symbol + independent Timeframe switcher + compact `+ Kế hoạch` when QuickStrip auto-collapses to 0px (`[P1-01]`) */}
       {isMultiPane && (
         <div
           className="flex items-center justify-between gap-1.5 px-2 shrink-0 select-none"
@@ -3870,6 +4064,24 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             >
               {pane.interval === '1h' ? '1H' : pane.interval === '4h' ? '4H' : pane.interval}
             </span>
+            {!hasActiveQuickStripChips && canShowPlanNote && !suppressFuturePlanNoteInReplay && (
+              <button
+                type="button"
+                data-testid="multipane-header-plan-note-add-btn"
+                onClick={openEditor}
+                className="inline-flex items-center gap-0.5 h-[20px] px-1.5 rounded text-[10px] font-semibold border cursor-pointer shrink-0"
+                style={{
+                  backgroundColor: 'var(--tv-bg-elevated)',
+                  borderColor: 'var(--tv-border)',
+                  color: 'var(--tv-text-secondary)',
+                }}
+                title={`Ghim ghi chú kế hoạch chiến thuật & đường mốc giá cho @${rawShort}`}
+                aria-label={`Thêm kế hoạch cho ${rawShort}`}
+              >
+                <Pin className="w-2.5 h-2.5 text-[#2962FF]" />
+                <span>+ Kế hoạch</span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0">
@@ -3882,7 +4094,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   onActivate()
                   setActiveInterval(iv, pane.slotId)
                 }}
-                className="px-1 py-0 rounded text-[10px] border-0 cursor-pointer bg-transparent"
+                className="px-1 py-0 rounded text-[10px] border-0 cursor-pointer bg-transparent min-h-[20px]"
                 style={{
                   color: pane.interval === iv ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
                   backgroundColor: pane.interval === iv ? 'var(--tv-accent-soft)' : 'transparent',
@@ -3892,13 +4104,46 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 {iv === '1h' ? '1H' : iv === '4h' ? '4H' : iv}
               </button>
             ))}
+            {!hasActiveQuickStripChips && pane.indicators.some((ind) => !ind.isMain) && (
+              <button
+                type="button"
+                data-testid="pane-window-maximize-candle_pane"
+                aria-pressed={isCandleMaximized}
+                aria-label={
+                  isCandleMaximized
+                    ? 'Khôi phục các khung chỉ báo phụ'
+                    : 'Phóng to khung nến chính 100%'
+                }
+                title={
+                  isCandleMaximized
+                    ? 'Khôi phục các khung chỉ báo phụ (⤡)'
+                    : 'Phóng to khung nến chính 100% (⤢)'
+                }
+                onClick={(e) => {
+                  e.stopPropagation()
+                  toggleChartSubPaneMaximized(pane.slotId, 'candle_pane')
+                }}
+                className="ml-0.5 inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] rounded border cursor-pointer p-0"
+                style={{
+                  backgroundColor: isCandleMaximized ? 'var(--tv-accent-soft)' : 'transparent',
+                  borderColor: isCandleMaximized ? 'var(--tv-accent)' : 'transparent',
+                  color: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                }}
+              >
+                {isCandleMaximized ? (
+                  <Minimize2 aria-hidden="true" className="w-3 h-3" />
+                ) : (
+                  <Maximize2 aria-hidden="true" className="w-3 h-3" />
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation()
                 toggleMaximizeSlot(pane.slotId)
               }}
-              className="ml-1 p-0.5 rounded border-0 cursor-pointer bg-transparent text-[var(--tv-text-secondary)] hover:text-[var(--tv-accent)]"
+              className="ml-0.5 inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] rounded border-0 cursor-pointer bg-transparent text-[var(--tv-text-secondary)] hover:text-[var(--tv-accent)]"
               title={maximizedSlotId === pane.slotId ? 'Thu gọn về lưới (Alt+Enter)' : 'Phóng to ô này (Alt+Enter)'}
               aria-label={maximizedSlotId === pane.slotId ? 'Thu gọn ô biểu đồ' : 'Phóng to ô biểu đồ'}
             >
@@ -3912,75 +4157,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
         </div>
       )}
 
-      {/* Dedicated Normal-Flow `ChartQuickStrip` Above `<canvas>` (`0.0%` DOM-over-Canvas Overlap!) */}
-      {(() => {
-        const isBlindUnrevealedNow = Boolean(
-          (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) ||
-            pane.ticker.startsWith('MÃ ẨN'),
-        )
-        const rawShort = (pane.ticker.split(':').pop() ?? pane.ticker).trim().toUpperCase()
-        const canShowPlanNote =
-          !isBlindUnrevealedNow &&
-          !isSyntheticFormulaTicker(pane.ticker) &&
-          rawShort !== 'VNINDEX' &&
-          rawShort !== 'VN30'
-        const rawSavedNote = canShowPlanNote
-          ? resolveSymbolPlanNote(symbolPlanNotes, pane.ticker)
-          : null
-        const replayQuickAsOf = replay?.active ? workspaceEffectiveCausalAsOf : null
-        const savedNoteYmd = rawSavedNote ? timestampMsToIctYmd(rawSavedNote.updatedAtMs) : null
-        const suppressFuturePlanNoteInReplay = Boolean(
-          replay?.active &&
-            replayQuickAsOf &&
-            rawSavedNote &&
-            savedNoteYmd &&
-            savedNoteYmd > replayQuickAsOf,
-        )
-        const savedNote = suppressFuturePlanNoteInReplay ? null : rawSavedNote
-        const fmtNoteVnd = (v: number | null) =>
-          v && v > 0 ? formatPlanPriceLabel(v, pane.ticker) : null
-        const openEditor = (ev: React.MouseEvent) => {
-          ev.stopPropagation()
-          if (!planNotePopoverOpen) {
-            setPlanDraftStance(savedNote?.stance ?? 'BUY_WATCH')
-            setPlanDraftTrigger(
-              savedNote?.triggerPriceVnd ? String(savedNote.triggerPriceVnd) : '',
-            )
-            setPlanDraftSl(savedNote?.stopLossVnd ? String(savedNote.stopLossVnd) : '')
-            setPlanDraftTp(savedNote?.targetPriceVnd ? String(savedNote.targetPriceVnd) : '')
-            setPlanDraftText(savedNote?.noteVi ?? '')
-          }
-          setPlanNotePopoverOpen((v) => !v)
-        }
-        const parseOptVnd = (s: string): number | null => {
-          const c = s.replace(/[,_\sđĐ]/g, '').trim()
-          if (!c) return null
-          const n = Number(c)
-          return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null
-        }
-
-        const activeRealCamp =
-          !isBlindUnrevealedNow &&
-          inspectedRealCampaign &&
-          inspectedRealCampaign.symbol.toUpperCase() === rawShort
-            ? inspectedRealCampaign
-            : null
-
-        const activeAutoCamp =
-          !isBlindUnrevealedNow &&
-          inspectedAutonomousCampaign &&
-          inspectedAutonomousCampaign.campaign.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
-          pane.interval === '1D'
-            ? inspectedAutonomousCampaign
-            : null
-
-        const isCandleMaximized = pane.maximizedPaneId === 'candle_pane'
-        const showZenRestoreHere =
-          proZenMode && (!isMultiPane || pane.slotId === effectiveActiveSlotId)
-
-        return (
+      {/* `ChartQuickStrip` (`[P1-01]`):
+          - Multi-pane without active chips: collapses completely to `0px` (returns up to 98px height on 4-pane grid!).
+          - Single-pane without active chips: zero-height (`0px` row cost) compact top-right HUD pill (`0%` overlap with top-left OHLC legend!).
+          - Any pane with active chips (`@MÃ` plan note, compareTickers, pinned campaign, Dojo/Replay badge, Zen pill, or open popover): dedicated `25px` normal-flow strip above `<canvas>`. */}
+      {(!isMultiPane || hasActiveQuickStripChips) &&
+        (hasActiveQuickStripChips ? (
           <div
             data-testid="chart-quick-strip"
+            data-quick-strip-mode="expanded"
             className="relative z-25 flex items-center justify-between gap-1.5 px-2 shrink-0 select-none text-[11px]"
             style={{
               height: 25,
@@ -4263,7 +4448,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 {(compareTickers ?? []).map((tk, idx) => (
                   <span
                     key={tk}
-                    className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded text-[11px] font-semibold shrink-0"
+                    className="inline-flex items-center gap-0.5 h-[22px] pl-1.5 pr-0.5 rounded text-[11px] font-semibold shrink-0"
                     style={{
                       backgroundColor: 'var(--tv-bg-elevated)',
                       border: `1px solid ${COMPARE_COLORS[idx % COMPARE_COLORS.length]}`,
@@ -4277,7 +4462,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                         e.stopPropagation()
                         removeCompareTicker(tk, pane.slotId)
                       }}
-                      className="border-0 bg-transparent p-0 cursor-pointer text-current leading-none"
+                      className="min-w-[22px] min-h-[22px] inline-flex items-center justify-center rounded border-0 bg-transparent p-0 cursor-pointer text-current leading-none hover:bg-[var(--tv-hover)]"
                       aria-label={`Gỡ so sánh ${tk}`}
                       title={`Gỡ mã so sánh ${tk}`}
                     >
@@ -4526,7 +4711,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   e.stopPropagation()
                   toggleChartSubPaneMaximized(pane.slotId, 'candle_pane')
                 }}
-                className="inline-flex items-center justify-center w-5 h-5 rounded border cursor-pointer p-0"
+                className="inline-flex items-center justify-center w-[24px] h-[24px] min-w-[24px] min-h-[24px] rounded border cursor-pointer p-0"
                 style={{
                   backgroundColor: isCandleMaximized ? 'var(--tv-accent-soft)' : 'var(--tv-bg-elevated)',
                   borderColor: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-border)',
@@ -4534,15 +4719,96 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 }}
               >
                 {isCandleMaximized ? (
-                  <Minimize2 aria-hidden="true" className="w-3 h-3" />
+                  <Minimize2 aria-hidden="true" className="w-3.5 h-3.5" />
                 ) : (
-                  <Maximize2 aria-hidden="true" className="w-3 h-3" />
+                  <Maximize2 aria-hidden="true" className="w-3.5 h-3.5" />
                 )}
               </button>
             </div>
           </div>
-        )
-      })()}
+        ) : (
+          <div
+            data-testid="chart-quick-strip"
+            data-quick-strip-mode="floating-pill"
+            className="relative z-25 h-0 shrink-0 overflow-visible pointer-events-none select-none"
+          >
+            <div
+              className="pointer-events-auto absolute top-[4px] inline-flex items-center gap-1 px-1 py-0.5 rounded text-[11px]"
+              style={{
+                right: `${candlePaneAnchor.yAxisWidthPx + 6}px`,
+                backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 88%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--tv-border) 82%, transparent)',
+              }}
+            >
+              {canShowPlanNote && !suppressFuturePlanNoteInReplay && (
+                <div
+                  ref={planPopoverWrapRef}
+                  data-testid="chart-sticky-plan-note"
+                  className="relative inline-flex items-center"
+                >
+                  <button
+                    type="button"
+                    data-testid="chart-sticky-plan-note-add-btn"
+                    onClick={openEditor}
+                    className="inline-flex items-center gap-1 h-[22px] px-1.5 rounded text-[11px] font-semibold border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer shrink-0"
+                    style={{ color: 'var(--tv-text-secondary)' }}
+                    title={`Ghim ghi chú kế hoạch chiến thuật & đường mốc giá cho @${rawShort}`}
+                    aria-label={`Thêm ghi chú kế hoạch cho ${rawShort}`}
+                  >
+                    <Pin className="w-3 h-3 text-[#2962FF]" />
+                    <span>+ Kế hoạch @{rawShort}</span>
+                  </button>
+                </div>
+              )}
+              {dataSourceBadge && (
+                <span
+                  className="px-1.5 py-0 rounded text-[10.5px] font-medium"
+                  style={{
+                    backgroundColor:
+                      dataSourceBadge === 'REPLAY'
+                        ? 'var(--tv-accent)'
+                        : 'var(--tv-bg-elevated)',
+                    color: dataSourceBadge === 'REPLAY' ? '#FFFFFF' : 'var(--tv-text-secondary)',
+                    border: '1px solid var(--tv-border)',
+                  }}
+                >
+                  {dataSourceBadge}
+                </span>
+              )}
+              <button
+                type="button"
+                data-testid="pane-window-maximize-candle_pane"
+                aria-pressed={isCandleMaximized}
+                aria-label={
+                  isCandleMaximized
+                    ? 'Khôi phục các khung chỉ báo phụ'
+                    : 'Phóng to khung nến chính 100%'
+                }
+                title={
+                  isCandleMaximized
+                    ? 'Khôi phục các khung chỉ báo phụ (⤡)'
+                    : 'Phóng to khung nến chính 100% (⤢)'
+                }
+                onClick={(e) => {
+                  e.stopPropagation()
+                  toggleChartSubPaneMaximized(pane.slotId, 'candle_pane')
+                }}
+                className="inline-flex items-center justify-center w-[24px] h-[24px] min-w-[24px] min-h-[24px] rounded border cursor-pointer p-0"
+                style={{
+                  backgroundColor: isCandleMaximized ? 'var(--tv-accent-soft)' : 'var(--tv-bg-elevated)',
+                  borderColor: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-border)',
+                  color: isCandleMaximized ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
+                }}
+              >
+                {isCandleMaximized ? (
+                  <Minimize2 aria-hidden="true" className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 aria-hidden="true" className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
+        ))}
 
       {/* Main Chart Body Container */}
       {/* unslop-anything-ignore clickable-div */}
@@ -4592,7 +4858,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           </div>
         )}
 
-        {/* TradingView Sub-Pane Window Controls Overlay (`[↑] [↓] [⌄/⌃] [⤢/⤡] [✕]`) */}
+        {/* TradingView Sub-Pane Window Controls Overlay (`[↑] [↓] [⌄/⌃] [⤢/⤡] [✕]`, explicit `24×22px` tap targets `[P1-02]`) */}
         {subPaneBars.map((sub) => (
           /* unslop-anything-ignore clickable-div */
           <div
@@ -4603,9 +4869,9 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
-            className="absolute z-15 inline-flex items-center gap-0.5 px-0.5 py-0.5 rounded select-none"
+            className={`absolute z-15 inline-flex items-center gap-0.5 px-0.5 ${sub.collapsed ? 'py-0' : 'py-0.5'} rounded select-none`}
             style={{
-              top: `${Math.max(1, sub.topPx + 2)}px`,
+              top: `${sub.collapsed ? Math.max(0, sub.topPx) : Math.max(1, sub.topPx + 1)}px`,
               right: `${sub.rightPx}px`,
               backgroundColor: 'color-mix(in srgb, var(--tv-bg-panel) 86%, transparent)',
               border: '1px solid color-mix(in srgb, var(--tv-border) 80%, transparent)',
@@ -4618,7 +4884,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               aria-label={`Chuyển khung ${sub.name} lên trên`}
               title={`Chuyển khung ${sub.name} lên trên`}
               onClick={() => moveSubPaneIndicator(pane.slotId, sub.specId, 'up')}
-              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
               style={{ color: 'var(--tv-text-secondary)' }}
             >
               <ArrowUp aria-hidden="true" className="w-3 h-3" />
@@ -4630,7 +4896,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               aria-label={`Chuyển khung ${sub.name} xuống dưới`}
               title={`Chuyển khung ${sub.name} xuống dưới`}
               onClick={() => moveSubPaneIndicator(pane.slotId, sub.specId, 'down')}
-              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0 disabled:opacity-30 disabled:cursor-not-allowed"
               style={{ color: 'var(--tv-text-secondary)' }}
             >
               <ArrowDown aria-hidden="true" className="w-3 h-3" />
@@ -4665,7 +4931,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 }
                 toggleSubPaneCollapsed(pane.slotId, sub.specId)
               }}
-              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
               style={{
                 color: sub.collapsed ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
               }}
@@ -4691,15 +4957,15 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                   : `Phóng to khung ${sub.name} 100% (⤢)`
               }
               onClick={() => toggleChartSubPaneMaximized(pane.slotId, sub.paneId)}
-              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] cursor-pointer p-0"
               style={{
                 color: sub.isMaximized ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
               }}
             >
               {sub.isMaximized ? (
-                <Minimize2 aria-hidden="true" className="w-2.5 h-2.5" />
+                <Minimize2 aria-hidden="true" className="w-3 h-3" />
               ) : (
-                <Maximize2 aria-hidden="true" className="w-2.5 h-2.5" />
+                <Maximize2 aria-hidden="true" className="w-3 h-3" />
               )}
             </button>
             <button
@@ -4708,7 +4974,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               aria-label={`Đóng khung chỉ báo ${sub.name}`}
               title={`Đóng khung chỉ báo ${sub.name} (✕)`}
               onClick={() => removeIndicatorFromActivePane(sub.specId, pane.slotId)}
-              className="inline-flex items-center justify-center w-[18px] h-[16px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] hover:text-[#F23645] cursor-pointer p-0"
+              className="inline-flex items-center justify-center min-w-[24px] w-[24px] h-[22px] min-h-[22px] rounded border-0 bg-transparent hover:bg-[var(--tv-hover)] hover:text-[#F23645] cursor-pointer p-0"
               style={{ color: 'var(--tv-text-secondary)' }}
             >
               <X aria-hidden="true" className="w-3 h-3" />
@@ -4757,7 +5023,10 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
                 className="absolute px-2 py-1 rounded shadow-xl text-[10.5px] font-semibold tabular-nums whitespace-nowrap"
                 style={{
                   left: Math.max(8, left + width / 2 - 70),
-                  top: Math.max(8, top + height + 6),
+                  top: Math.min(
+                    Math.max(36, containerHeightPx - 62),
+                    Math.max(8, top + height + 6),
+                  ),
                   backgroundColor: accent,
                   color: '#FFFFFF',
                 }}
@@ -4771,6 +5040,13 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           )
         })()}
 
+        {/* Keep-out bounding box (`bottom >= 34px` above `25px` X-axis) for FloatingDrawingToolbar (`[P2-02]`) */}
+        <div
+          ref={drawingToolbarBoundsRef}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 bottom-[34px]"
+        />
+
         {/* Floating Drawing Toolbar (appears when a user drawing is selected, hidden when a sub-pane is maximized!) */}
         {isActive &&
           selectedDrawing &&
@@ -4778,7 +5054,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
           (!pane.maximizedPaneId || pane.maximizedPaneId === 'candle_pane') && (
           <FloatingDrawingToolbar
             selected={selectedDrawing}
-            boundsRef={containerRef}
+            boundsRef={drawingToolbarBoundsRef}
             onChangeColor={(color) => updateSelectedStyle({ color })}
             onChangeSize={(size) => updateSelectedStyle({ size })}
             onChangeLineStyle={(lineStyle) => updateSelectedStyle({ lineStyle })}
@@ -4874,7 +5150,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
               </div>
               <div
                 ref={curtainBadgeRef}
-                className="absolute bottom-6 -translate-x-1/2 whitespace-nowrap px-2 py-0.5 rounded text-[10.5px] font-semibold tabular-nums bg-[#2962FF] text-white shadow-lg"
+                className="absolute bottom-[36px] -translate-x-1/2 whitespace-nowrap px-2 py-0.5 rounded text-[10.5px] font-semibold tabular-nums bg-[#2962FF] text-white shadow-lg"
               >
                 ✂ Di chuyển chuột để chọn điểm cắt
               </div>
@@ -4884,7 +5160,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
         {loading && (
           <div
-            className="pointer-events-none absolute bottom-8 left-3 z-10 px-2 py-1 rounded text-[11px]"
+            className="pointer-events-none absolute bottom-[36px] left-3 z-10 px-2 py-1 rounded text-[11px]"
             style={{
               backgroundColor: 'var(--tv-bg-panel)',
               color: 'var(--tv-text-secondary)',
@@ -4969,7 +5245,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
             ref={adjBarRef}
             data-testid="candle-pane-adj-bar"
             className={`absolute z-10 flex items-center gap-1.5 text-[11px] ${
-              candlePaneAnchor.mainBottomPx > 40 ? '' : 'bottom-7 right-16'
+              candlePaneAnchor.mainBottomPx > 40 ? '' : 'bottom-[34px] right-16'
             }`}
             style={
               candlePaneAnchor.mainBottomPx > 40

@@ -6,8 +6,8 @@
 - **Biến động 2 chiều & Chuẩn 2 cấp `12.5% / 20.0% NAV`:** Mỗi mã đang cầm hiển thị song song **`Trong phiên`** (`Thị giá · ±% phiên · RVol`, an toàn trước ngày GDKHQ chia cổ tức/tách cổ phiếu) và **`Tổng vị thế`** (`±% vốn · ±triệu · Cách SL`), chấm trên `NAV` thực (`1 Full Slot = 12.5%`, trần cứng đơn lẻ `20.0%`).
 - **Nhãn nhắc kỷ luật gắn trực tiếp trên dòng mã:** Nếu mã đang âm hoặc từng có tiền sử vi phạm trên chính cổ phiếu đó, Sumi gắn chip nhắc nhở gọn ngay cạnh mã (ví dụ `[Khóa M03 — Cấm bình quân giá xuống]`, `[Tránh M02]`) kèm nút **`🎯 Lập lệnh`** 1 chạm.
 - **Chặn lỗ `-6.0%` / `Stop-Loss Keylevel` & Hai bậc khóa lãi chống "đi tàu lượn":**
-  - Lùi tới `-6.0%` hoặc gãy `Keylevel Medio` trên phần hàng khả dụng (`sellableQty > 0`) -> báo đỏ `T1 · Gãy SL` (cắt cứu hộ tối thiểu `1/2`; phần hàng chờ `T+2.5` gợi ý phòng vệ `Short VN30F1M`).
-  - Lãi đạt **`+12.0%`** -> dời điểm chặn lên Hòa vốn **`BE +0.6%`** (`avgCost * 1.006`, bù đủ phí + thuế).
+  - Lùi tới `-6.0%` hoặc gãy `Keylevel Medio` trên phần hàng khả dụng đã về tài khoản -> báo đỏ `T1 · Gãy SL` (cắt cứu hộ tối thiểu `1/2`; phần hàng chờ `T+2.5` gợi ý phòng vệ `Short VN30F1M`).
+  - Lãi đạt **`+12.0%`** -> dời điểm chặn lên Hòa vốn **`BE +0.6%`** (`Giá vốn × 1.006`, bù đủ phí + thuế).
   - Lãi đạt **`+24.0%`** -> chốt `50%` bỏ túi, giữ `50%` Core trượt theo `SMA50`.
 
 ## 2. Mở Bảng Giải Phẫu Đầy Đủ Tại `📈 Phân Tích & Lọc Mã → 🛡️ Danh Mục & 141 Chiến Dịch`

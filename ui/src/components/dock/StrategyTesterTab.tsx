@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
-  BarChart3,
   Briefcase,
   Calendar,
   Dice5,
@@ -13,7 +12,6 @@ import {
   Scissors,
   ShieldCheck,
   SlidersHorizontal,
-  Swords,
   Trash2,
   TrendingUp,
 } from 'lucide-react'
@@ -975,98 +973,6 @@ export const StrategyTesterTab: React.FC = () => {
           <SlidersHorizontal className="w-3 h-3 shrink-0" />
           <span>
             Cấu hình<span className="hidden 2xl:inline"> &amp; Playbook</span>
-          </span>
-        </button>
-
-        <button
-          type="button"
-          disabled={running !== null}
-          onClick={() => void handleRunPortfolio()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
-          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="Chạy Backtest phân nhóm trên Rổ QMV30 / QMV60 / DT1-3 / Ngành"
-        >
-          <Briefcase className="w-3 h-3 shrink-0" />
-          <span>
-            {running === 'pf' ? (
-              'Nhóm...'
-            ) : (
-              <>
-                <span className="2xl:hidden">Nhóm QMV</span>
-                <span className="hidden 2xl:inline">Phân nhóm QMV</span>
-              </>
-            )}
-          </span>
-        </button>
-        <button
-          type="button"
-          disabled={running !== null}
-          onClick={() => void handleRunWfo()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
-          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="Walk-Forward 5-Fold Out-of-Sample chống Overfitting"
-        >
-          <BarChart3 className="w-3 h-3 shrink-0" />
-          <span>
-            {running === 'wfo' ? (
-              'WFO...'
-            ) : (
-              <>
-                <span className="2xl:hidden">WFO</span>
-                <span className="hidden 2xl:inline">WFO 5-Fold</span>
-              </>
-            )}
-          </span>
-        </button>
-        <button
-          type="button"
-          disabled={running !== null}
-          onClick={() => void handleRunMc()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
-          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="Monte Carlo 2,000 kịch bản đánh giá VaR95 / CVaR95"
-        >
-          <Dice5 className="w-3 h-3 shrink-0" />
-          <span>
-            {running === 'mc' ? (
-              'MC...'
-            ) : (
-              <>
-                <span className="2xl:hidden">MC</span>
-                <span className="hidden 2xl:inline">Monte Carlo</span>
-              </>
-            )}
-          </span>
-        </button>
-        <button
-          type="button"
-          disabled={running !== null}
-          onClick={() => void handleRunSweep()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
-          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="Quét lưới tham số tối ưu cho chiến lược đang chọn"
-        >
-          <SlidersHorizontal className="w-3 h-3 shrink-0" />
-          <span>{running === 'sweep' ? 'Quét...' : 'Tối ưu'}</span>
-        </button>
-        <button
-          type="button"
-          disabled={running !== null}
-          onClick={() => void handleRunBattle()}
-          className="h-[24px] flex items-center gap-1 px-1.5 rounded text-[11px] font-medium border cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
-          style={{ backgroundColor: 'var(--tv-bg-panel)', borderColor: 'var(--tv-border)', color: 'var(--tv-text-primary)' }}
-          title="Đấu trường xếp hạng toàn bộ chiến lược QMV & Tham chiếu"
-        >
-          <Swords className="w-3 h-3 shrink-0" />
-          <span>
-            {running === 'battle' ? (
-              'Đấu...'
-            ) : (
-              <>
-                <span className="2xl:hidden">Đấu</span>
-                <span className="hidden 2xl:inline">Đấu trường</span>
-              </>
-            )}
           </span>
         </button>
 
@@ -3113,9 +3019,26 @@ export const StrategyTesterTab: React.FC = () => {
 
         {view === 'mc' && (
           <div className="space-y-2">
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 p-2 rounded text-[11px]"
+              style={{ backgroundColor: 'var(--tv-bg-elevated)', border: '1px solid var(--tv-border)' }}
+            >
+              <span style={{ color: 'var(--tv-text-secondary)' }}>
+                Mô phỏng <strong>2.000 kịch bản Bootstrap SplitMix64</strong> xáo trộn thứ tự lệnh đánh giá rủi ro đuôi (<code>VaR95 / CVaR95</code>) &amp; Nón phân vị.
+              </span>
+              <button
+                type="button"
+                disabled={running !== null}
+                onClick={() => void handleRunMc()}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer disabled:opacity-50"
+              >
+                <Dice5 className="w-3 h-3 shrink-0" />
+                <span>{running === 'mc' ? 'Đang chạy Monte Carlo...' : 'Chạy Monte Carlo (2.000 kịch bản)'}</span>
+              </button>
+            </div>
             {!mcResult ? (
               <div className="text-center py-6 text-[11.5px]" style={{ color: 'var(--tv-text-secondary)' }}>
-                Nhấn "Monte Carlo" để chạy 2,000 kịch bản Bootstrap SplitMix64 đánh giá rủi ro đuôi (VaR95 / CVaR95) & vẽ Nón phân vị.
+                Nhấn &ldquo;Chạy Monte Carlo (2.000 kịch bản)&rdquo; để đánh giá xác suất sụt giảm &amp; vẽ biểu đồ quạt phân vị P5–P95.
               </div>
             ) : !mcResult.metrics ? (
               <div className="text-center py-6 text-[11.5px]" style={{ color: 'var(--tv-vn-ref)' }}>

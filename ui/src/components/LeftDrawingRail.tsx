@@ -72,7 +72,7 @@ export const LeftDrawingRail: React.FC = () => {
         aria-label="Mở thanh công cụ vẽ biểu đồ"
         title={`Mở lại thanh công cụ vẽ biểu đồ (${ALL_DRAWING_TOOLS_COUNT} công cụ)`}
         onClick={() => setLeftRailCollapsed(false)}
-        className="absolute bottom-2 left-1.5 z-25 inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer select-none"
+        className="absolute bottom-2 left-1.5 z-25 inline-flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer select-none"
         style={{
           backgroundColor: 'var(--tv-bg-elevated)',
           border: '1px solid var(--tv-border)',
@@ -101,7 +101,7 @@ export const LeftDrawingRail: React.FC = () => {
       <button
         type="button"
         aria-label="Con trỏ chữ thập (Esc)"
-        className="tv-icon-btn w-8 h-8"
+        className="tv-icon-btn w-[32px] h-[32px] min-w-[32px] min-h-[32px]"
         data-active={activeDrawingTool === null}
         onClick={() => {
           setActiveDrawingTool(null)
@@ -120,15 +120,28 @@ export const LeftDrawingRail: React.FC = () => {
         const isGroupActive = group.items.some((it) => it.key === activeDrawingTool)
         const activeToolLabel = group.items.find((i) => i.key === currentTool)?.labelVi ?? currentTool
         return (
-          <div key={group.id} className="relative flex items-center justify-center w-full group">
+          <div
+            key={group.id}
+            className={`relative flex items-start justify-center w-full group ${
+              group.items.length > 1 ? 'h-[36px]' : 'h-[32px]'
+            }`}
+          >
             <button
               type="button"
               aria-label={`${group.labelVi} — ${activeToolLabel}`}
-              className="tv-icon-btn w-8 h-8"
+              className="tv-icon-btn w-[32px] h-[32px] min-w-[32px] min-h-[32px]"
               data-active={isGroupActive}
-              onClick={() => {
+              onClick={(e) => {
                 setActiveDrawingTool(currentTool)
-                setOpenGroupId(null)
+                if (isGroupActive && group.items.length > 1) {
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  const winH = typeof window !== 'undefined' ? window.innerHeight : 800
+                  const estFlyoutH = Math.min(376, 40 + group.items.length * 32)
+                  setPopoverTop(Math.max(42, Math.min(rect.top, winH - estFlyoutH - 8)))
+                  setOpenGroupId(openGroupId === group.id ? null : group.id)
+                } else {
+                  setOpenGroupId(null)
+                }
               }}
               onContextMenu={(e) => {
                 if (group.items.length <= 1) return
@@ -139,7 +152,7 @@ export const LeftDrawingRail: React.FC = () => {
                 setPopoverTop(Math.max(42, Math.min(rect.top, winH - estFlyoutH - 8)))
                 setOpenGroupId(openGroupId === group.id ? null : group.id)
               }}
-              title={`${group.labelVi} — ${activeToolLabel}${group.items.length > 1 ? ' (Chuột phải mở nhóm)' : ''}`}
+              title={`${group.labelVi} — ${activeToolLabel}${group.items.length > 1 ? ' (Nhấp lần 2 hoặc chuột phải mở nhóm)' : ''}`}
             >
               <DrawingToolIcon name={currentTool} />
             </button>
@@ -147,7 +160,7 @@ export const LeftDrawingRail: React.FC = () => {
               <button
                 type="button"
                 aria-label={`Mở nhóm ${group.labelVi}`}
-                className="absolute right-0 bottom-0 w-4 h-5 flex items-end justify-end pr-0.5 pb-0.5 border-0 bg-transparent p-0 cursor-pointer opacity-60 hover:opacity-100"
+                className="absolute right-0 bottom-0 w-[24px] h-[24px] min-w-[24px] min-h-[24px] flex items-end justify-end pr-0.5 pb-0.5 border-0 bg-transparent p-0 cursor-pointer opacity-65 hover:opacity-100"
                 style={{ color: 'var(--tv-text-secondary)' }}
                 onClick={(e) => {
                   const rect = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect()
@@ -157,7 +170,7 @@ export const LeftDrawingRail: React.FC = () => {
                   setOpenGroupId(openGroupId === group.id ? null : group.id)
                 }}
               >
-                <ChevronRight className="w-2.5 h-2.5" />
+                <ChevronRight className="w-3 h-3" />
               </button>
             )}
           </div>
@@ -176,7 +189,7 @@ export const LeftDrawingRail: React.FC = () => {
               ? 'Chế độ Hút nến (Magnet): Hút yếu'
               : 'Chế độ Hút nến (Magnet): Hút mạnh'
         }
-        className="tv-icon-btn w-8 h-8 relative"
+        className="tv-icon-btn w-[32px] h-[32px] min-w-[32px] min-h-[32px] relative"
         data-active={magnetMode !== 'normal'}
         onClick={cycleMagnet}
         title={
@@ -202,7 +215,7 @@ export const LeftDrawingRail: React.FC = () => {
       <button
         type="button"
         aria-label={drawingsLocked ? 'Mở khóa toàn bộ hình vẽ' : 'Khóa toàn bộ hình vẽ'}
-        className="tv-icon-btn w-8 h-8"
+        className="tv-icon-btn w-[32px] h-[32px] min-w-[32px] min-h-[32px]"
         data-active={drawingsLocked}
         onClick={toggleDrawingsLocked}
         title={drawingsLocked ? 'Mở khóa toàn bộ hình vẽ' : 'Khóa toàn bộ hình vẽ'}
@@ -214,7 +227,7 @@ export const LeftDrawingRail: React.FC = () => {
       <button
         type="button"
         aria-label={drawingsHidden ? 'Hiện toàn bộ hình vẽ' : 'Ẩn toàn bộ hình vẽ'}
-        className="tv-icon-btn w-8 h-8"
+        className="tv-icon-btn w-[32px] h-[32px] min-w-[32px] min-h-[32px]"
         data-active={drawingsHidden}
         onClick={toggleDrawingsHidden}
         title={drawingsHidden ? 'Hiện toàn bộ hình vẽ' : 'Ẩn toàn bộ hình vẽ'}
@@ -226,7 +239,7 @@ export const LeftDrawingRail: React.FC = () => {
       <button
         type="button"
         aria-label="Xóa toàn bộ hình vẽ trên mã đang xem"
-        className="tv-icon-btn w-8 h-8 hover:text-[#F23645] shrink-0"
+        className="tv-icon-btn w-[32px] h-[32px] min-w-[32px] min-h-[32px] hover:text-[#F23645] shrink-0"
         onClick={triggerClearDrawings}
         title="Xóa toàn bộ hình vẽ trên mã đang xem"
       >
@@ -244,7 +257,7 @@ export const LeftDrawingRail: React.FC = () => {
           data-testid="left-drawing-rail-collapse"
           aria-label="Thu gọn thanh công cụ vẽ"
           title="Thu gọn thanh công cụ vẽ (+42px cho biểu đồ)"
-          className="tv-icon-btn w-8 h-6"
+          className="tv-icon-btn w-[32px] h-[24px] min-w-[32px] min-h-[24px]"
           onClick={() => {
             setOpenGroupId(null)
             setLeftRailCollapsed(true)

@@ -1011,6 +1011,13 @@ export const CompanionHomePanel: React.FC = () => {
   }
 
   const handlePullWeeklyPlanNow = async () => {
+    if (dataStatus?.offlineMode) {
+      pushToast(
+        'info',
+        'Đang ở chế độ Ngoại tuyến — hãy tắt Ngoại tuyến trên thanh trên cùng để làm mới dữ liệu',
+      )
+      return
+    }
     setPullingWeeklyPlan(true)
     try {
       let didBootstrap = false
@@ -1772,7 +1779,7 @@ export const CompanionHomePanel: React.FC = () => {
                       <button
                         type="submit"
                         data-testid="plan-note-save-btn"
-                        className="px-2.5 py-1 rounded text-[11px] font-bold bg-[#089981] hover:bg-[#067f6b] text-white border-0 cursor-pointer shrink-0"
+                        className="min-h-[28px] px-2.5 py-1 rounded text-[11px] font-bold bg-[#047857] hover:bg-[#065F46] text-white border-0 cursor-pointer shrink-0"
                       >
                         Ghim Chart
                       </button>
@@ -2658,14 +2665,20 @@ export const CompanionHomePanel: React.FC = () => {
                       </select>
                       <button
                         type="button"
+                        data-testid="companion-watchlist-refresh-btn"
                         onClick={() => void refreshWatchlistQuotes(true)}
-                        className="px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center gap-1 shrink-0"
+                        className="min-w-[28px] min-h-[28px] px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer inline-flex items-center justify-center gap-1 shrink-0"
                         style={{
                           backgroundColor: 'var(--tv-bg-panel)',
                           borderColor: 'var(--tv-border)',
                           color: 'var(--tv-text-primary)',
                         }}
-                        title="Làm mới báo giá Watchlist & Danh mục"
+                        title={
+                          dataStatus?.offlineMode
+                            ? 'Đang ở chế độ Ngoại tuyến — hãy tắt Ngoại tuyến trên thanh trên cùng để làm mới dữ liệu'
+                            : 'Làm mới báo giá Watchlist & Danh mục'
+                        }
+                        aria-label="Làm mới báo giá Watchlist và Danh mục"
                       >
                         <RefreshCw className="w-3 h-3" />
                       </button>
@@ -3045,83 +3058,85 @@ export const CompanionHomePanel: React.FC = () => {
             )
           })()}
 
-        {/* 5. Anchored 40px Quick Ask Bar -> Unified Full-Height Slide-Over Sumi AI Chat Box (`⌘J` / `Esc`) */}
-        <form
-          data-testid="companion-quick-ask-bar"
-          onSubmit={handleQuickAskSubmit}
-          className="flex items-center gap-1.5 px-2.5 shrink-0"
-          style={{
-            height: 40,
-            backgroundColor: 'var(--tv-bg-elevated)',
-            borderTop: '1px solid var(--tv-border)',
-          }}
-        >
-          <Bot className="w-4 h-4 text-[#2962FF] shrink-0" />
-          <input
-            type="text"
-            data-testid="companion-quick-ask-input"
-            aria-label="Hỏi nhanh Sumi AI"
-            value={quickAskInput}
-            onChange={(e) => setQuickAskInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (
-                e.key === 'Enter' &&
-                (e.nativeEvent.isComposing || (e as unknown as { keyCode?: number }).keyCode === 229)
-              ) {
-                e.preventDefault()
-              }
-            }}
-            placeholder={
-              isBlindMasked
-                ? `💬 Hỏi nhanh Sumi AI về ${mainPaneShortSym} (0% lộ đề)...`
-                : `💬 Hỏi nhanh Sumi AI về @${mainPaneShortSym} hoặc Danh mục...`
-            }
-            className="flex-1 min-w-0 h-[28px] px-2.5 rounded text-[11.5px]"
+        {/* 5. Anchored 40px Quick Ask Bar -> Auto-hidden when `sumiAgentOpen === true` so 2 AI chat boxes never appear at once */}
+        {!sumiAgentOpen && (
+          <form
+            data-testid="companion-quick-ask-bar"
+            onSubmit={handleQuickAskSubmit}
+            className="flex items-center gap-1.5 px-2.5 shrink-0"
             style={{
-              backgroundColor: 'var(--tv-bg-input)',
-              color: 'var(--tv-text-primary)',
-              border: '1px solid var(--tv-border)',
+              height: 40,
+              backgroundColor: 'var(--tv-bg-elevated)',
+              borderTop: '1px solid var(--tv-border)',
             }}
-          />
-          {quickAskInput.trim().length > 0 ? (
-            <button
-              type="submit"
-              data-testid="companion-quick-ask-submit"
-              className="h-[28px] px-2.5 rounded text-[11px] font-bold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1 shrink-0"
-              title="Gửi câu hỏi và mở Hộp Chat Sumi AI"
-            >
-              <Send className="w-3 h-3" />
-              <span>Gửi</span>
-            </button>
-          ) : (
-            <div className="flex items-center gap-1 shrink-0">
+          >
+            <Bot className="w-4 h-4 shrink-0" style={{ color: 'var(--tv-accent-text)' }} />
+            <input
+              type="text"
+              data-testid="companion-quick-ask-input"
+              aria-label="Hỏi nhanh Sumi AI"
+              value={quickAskInput}
+              onChange={(e) => setQuickAskInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === 'Enter' &&
+                  (e.nativeEvent.isComposing || (e as unknown as { keyCode?: number }).keyCode === 229)
+                ) {
+                  e.preventDefault()
+                }
+              }}
+              placeholder={
+                isBlindMasked
+                  ? `💬 Hỏi nhanh Sumi AI về ${mainPaneShortSym} (0% lộ đề)...`
+                  : `💬 Hỏi nhanh Sumi AI về @${mainPaneShortSym} hoặc Danh mục...`
+              }
+              className="flex-1 min-w-0 h-[28px] px-2.5 rounded text-[11.5px]"
+              style={{
+                backgroundColor: 'var(--tv-bg-input)',
+                color: 'var(--tv-text-primary)',
+                border: '1px solid var(--tv-border)',
+              }}
+            />
+            {quickAskInput.trim().length > 0 ? (
               <button
-                type="button"
-                data-testid="companion-quick-ask-open-chat"
-                onClick={toggleSumiAgentDrawer}
-                className="h-[28px] px-2 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
-                style={{
-                  backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
-                  borderColor: 'rgba(41, 98, 255, 0.45)',
-                  color: sumiAgentOpen ? '#FFFFFF' : 'var(--tv-accent-text)',
-                }}
-                title={`Mở / Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Esc thu gọn)`}
+                type="submit"
+                data-testid="companion-quick-ask-submit"
+                className="h-[28px] px-2.5 rounded text-[11px] font-bold bg-[#2962FF] text-white border-0 cursor-pointer inline-flex items-center gap-1 shrink-0"
+                title="Gửi câu hỏi và mở Hộp Chat Sumi AI"
               >
-                {sumiAgentOpen ? 'Thu gọn' : `Chat ${formatShortcut('J', { mod: true })}`}
+                <Send className="w-3 h-3" />
+                <span>Gửi</span>
               </button>
-              <button
-                type="button"
-                data-testid="companion-quick-ask-fullscreen-btn"
-                aria-label="Mở Sumi AI Toàn màn hình"
-                onClick={toggleSumiAgentFullscreen}
-                className="tv-icon-btn w-[28px] h-[28px] shrink-0"
-                title={`Mở không gian Chat Sumi AI Toàn màn hình 100% (${formatShortcut('J', { mod: true, shift: true })} / ${formatShortcut('C', { alt: true })})`}
-              >
-                <Maximize2 className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-        </form>
+            ) : (
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  data-testid="companion-quick-ask-open-chat"
+                  onClick={toggleSumiAgentDrawer}
+                  className="h-[28px] px-2 rounded text-[11px] font-semibold border cursor-pointer shrink-0 whitespace-nowrap"
+                  style={{
+                    backgroundColor: sumiAgentOpen ? '#2962FF' : 'rgba(41, 98, 255, 0.14)',
+                    borderColor: 'rgba(41, 98, 255, 0.45)',
+                    color: sumiAgentOpen ? '#FFFFFF' : 'var(--tv-accent-text)',
+                  }}
+                  title={`Mở / Thu gọn Hộp Chat Sumi AI (${formatShortcut('J', { mod: true })} · Esc thu gọn)`}
+                >
+                  {sumiAgentOpen ? 'Thu gọn' : `Chat ${formatShortcut('J', { mod: true })}`}
+                </button>
+                <button
+                  type="button"
+                  data-testid="companion-quick-ask-fullscreen-btn"
+                  aria-label="Mở Sumi AI Toàn màn hình"
+                  onClick={toggleSumiAgentFullscreen}
+                  className="tv-icon-btn w-[28px] h-[28px] shrink-0"
+                  title={`Mở không gian Chat Sumi AI Toàn màn hình 100% (${formatShortcut('J', { mod: true, shift: true })} / ${formatShortcut('C', { alt: true })})`}
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </form>
+        )}
       </div>
 
       {/* Vertical Splitter between Left Companion Column & Right KLineChart */}
@@ -3189,22 +3204,21 @@ export const CompanionHomePanel: React.FC = () => {
 
       {/* RIGHT COLUMN: Clean Single KLineChart Auto-Drawing Sticky Plan Note, Real Avg Cost, Stop-Loss Keylevel & MUA/BÁN Pins */}
       <div className="flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden">
-        {(replay?.active || replaySelectingCut) && <ReplayControlBar />}
         <div className="flex-1 min-h-0 relative overflow-hidden">
           {isZenChart && (
             <button
               type="button"
               data-testid="companion-zen-restore-pill"
               onClick={toggleZenChartMode}
-              className="absolute top-1.5 left-1/2 -translate-x-1/2 z-30 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold shadow-lg cursor-pointer whitespace-nowrap"
+              className="absolute top-7 left-2 z-30 min-h-[26px] inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[11px] font-semibold shadow-lg cursor-pointer whitespace-nowrap opacity-60 hover:opacity-100 focus-visible:opacity-100 transition-opacity"
               style={{
                 backgroundColor: 'var(--tv-bg-elevated)',
-                border: '1px solid #089981',
+                border: '1px solid #047857',
                 color: 'var(--tv-text-primary)',
               }}
-              title={`Thoát Zen Chart và mở lại cột Hôm Nay (${formatShortcut('Z', { alt: true })})`}
+              title={`Thoát Zen Chart và mở lại cột Hôm Nay (Esc / ${formatShortcut('Z', { alt: true })} / Shift+F)`}
             >
-              <span>📈 Thoát Zen Chart ({formatShortcut('Z', { alt: true })})</span>
+              <span>📈 Thoát Zen Chart · Esc</span>
             </button>
           )}
           <KLineViewport
@@ -3214,6 +3228,9 @@ export const CompanionHomePanel: React.FC = () => {
             gridLayout="1"
             onActivate={() => {}}
           />
+          {(replay?.active || replaySelectingCut) && (
+            <ReplayControlBar dockPosition="bottom-overlay" />
+          )}
         </div>
       </div>
     </div>
