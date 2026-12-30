@@ -273,6 +273,25 @@ pub async fn companion_get_real_portfolio_shield_cmd(
     .map_err(|e| DesktopError::Internal(e.to_string()))?
 }
 
+/// Async Single-Flight lock coalescing concurrent `companion_get_forensics_report_cmd` IPC calls
+/// during cold boot so multiple Tokio blocking workers never allocate duplicate BCTC/OHLCV data (`[P0-08]`).
+fn companion_forensics_cmd_single_flight() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+type ForensicsCmdCacheKey = (String, String, bool, String, usize, String, String, u64);
+type ForensicsCmdCacheEntry = (
+    ForensicsCmdCacheKey,
+    std::sync::Arc<PersonalForensicsFullReport>,
+);
+
+fn companion_forensics_cmd_cache() -> &'static std::sync::Mutex<Vec<ForensicsCmdCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<ForensicsCmdCacheEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(2)))
+}
+
 #[tauri::command]
 pub async fn companion_get_forensics_report_cmd(
     state: State<'_, AppState>,
@@ -300,21 +319,56 @@ pub async fn companion_get_forensics_report_cmd(
     let data_dir = state.data_dir.clone();
     let market_store = state.market_store.clone();
 
+    let _single_flight = companion_forensics_cmd_single_flight().lock().await;
+
     tokio::task::spawn_blocking(move || {
         let mem = SumiAgentMemoryStore::open_fast_if_initialized(&default_agent_brain_dir(Some(
             &data_dir,
         )))
         .map_err(|e| DesktopError::Internal(e.to_string()))?;
         let bridge = YumekoReadOnlyBridge::discover_default();
-        let mut rep = mem
-            .compute_personal_forensics(
-                Some(&market_store),
-                Some(&bridge),
-                &eff_as_of,
-                allow_cache_write,
-            )
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let (rev_opt, _, tx_cnt) = mem.last_synced_personal_meta().unwrap_or((None, None, 0));
+        let d1_wm = market_store
+            .d1_candles_watermark_as_of(None)
+            .unwrap_or_default();
+        let pit_wm = market_store
+            .pit_bctc_watermark_as_of(None)
+            .unwrap_or_default();
+        let yumeko_wm = sumi_data::sqlite_family_mtime_ms(bridge.sqlite_path());
+        let cmd_key: ForensicsCmdCacheKey = (
+            data_dir.display().to_string(),
+            eff_as_of.clone(),
+            allow_cache_write,
+            rev_opt.unwrap_or_default(),
+            tx_cnt,
+            d1_wm,
+            pit_wm,
+            yumeko_wm,
+        );
 
+        let base_arc = if let Ok(cache_guard) = companion_forensics_cmd_cache().lock()
+            && let Some((_, hit)) = cache_guard.iter().find(|(k, _)| k == &cmd_key)
+        {
+            std::sync::Arc::clone(hit)
+        } else {
+            let computed = mem
+                .compute_personal_forensics_arc(
+                    Some(&market_store),
+                    Some(&bridge),
+                    &eff_as_of,
+                    allow_cache_write,
+                )
+                .map_err(|e| DesktopError::Internal(e.to_string()))?;
+            if let Ok(mut cache_guard) = companion_forensics_cmd_cache().lock() {
+                if cache_guard.len() >= 2 {
+                    cache_guard.remove(0);
+                }
+                cache_guard.push((cmd_key, std::sync::Arc::clone(&computed)));
+            }
+            computed
+        };
+
+        let mut rep = (*base_arc).clone();
         if year_filter.is_some() || mistake_code_filter.is_some() {
             let mf_up = mistake_code_filter
                 .as_deref()

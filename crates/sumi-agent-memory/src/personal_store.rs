@@ -234,6 +234,8 @@ fn build_forensics_cache_key(
     }
 }
 
+const MAX_FORENSICS_RAM_CACHE_ENTRIES: usize = 4;
+
 type ForensicsRamCacheKey = (String, String, String, usize);
 type ForensicsRamCacheMap =
     std::collections::HashMap<ForensicsRamCacheKey, std::sync::Arc<PersonalForensicsFullReport>>;
@@ -242,6 +244,23 @@ fn forensics_report_ram_cache() -> &'static std::sync::Mutex<ForensicsRamCacheMa
     static CACHE: std::sync::OnceLock<std::sync::Mutex<ForensicsRamCacheMap>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn forensics_single_flight_lock_for_db(db_path_str: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    type LockMap = std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>;
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<LockMap>> = std::sync::OnceLock::new();
+    let map_mutex = LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 16 && !guard.contains_key(db_path_str) {
+        guard.retain(|_, arc| std::sync::Arc::strong_count(arc) > 1);
+    }
+    std::sync::Arc::clone(
+        guard
+            .entry(db_path_str.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(()))),
+    )
 }
 
 fn invalidate_forensics_ram_cache_for_db(db_path: &std::path::Path) {
@@ -1396,119 +1415,6 @@ impl SumiAgentMemoryStore {
             > 0;
         let has_any_safety_source = local_pit_bctc_ready
             || yumeko_bridge.is_some_and(yumeko_bridge_has_corporate_safety_rows);
-        // 1. Always prefer an already-cached `has_yumeko_corp_safety=1` report first (so even unbridged callers keep `M08` consistency).
-        //    When `market_store.is_none()`, accept prefix match on `workspace_revision` so offline/unbridged callers reuse fresh cache.
-        // 2. Accept a `has_yumeko_corp_safety=0` cache row ONLY when Yumeko corporate safety BCTC rows are genuinely unavailable.
-        {
-            let conn = self.connect()?;
-            if sqlite_table_exists(&conn, "personal_forensics_cache")? {
-                let matched_rev_yumeko: Option<String> = if candles_wm_opt.is_some() {
-                    conn.query_row(
-                        "SELECT workspace_revision FROM personal_forensics_cache
-                         WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
-                        params![key_with_yumeko, as_of, tx_cnt as i64],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                } else {
-                    let like_pat = format!("{prefix_with_yumeko}%");
-                    conn.query_row(
-                        "SELECT workspace_revision FROM personal_forensics_cache
-                         WHERE id = 1 AND workspace_revision LIKE ?1 AND as_of = ?2 AND tx_count = ?3",
-                        params![like_pat, as_of, tx_cnt as i64],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                };
-                if let Some(m_rev) = matched_rev_yumeko {
-                    let ram_k = (db_path_str.clone(), m_rev.clone(), as_of.to_owned(), tx_cnt);
-                    if can_ram_cache
-                        && let Ok(guard) = forensics_report_ram_cache().lock()
-                        && let Some(hit) = guard.get(&ram_k)
-                    {
-                        return Ok(std::sync::Arc::clone(hit));
-                    }
-                    let cached_json: Option<String> = conn
-                        .query_row(
-                            "SELECT report_json FROM personal_forensics_cache
-                             WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
-                            params![m_rev, as_of, tx_cnt as i64],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()?;
-                    if let Some(js) = cached_json
-                        && let Ok(parsed) = serde_json::from_str::<PersonalForensicsFullReport>(&js)
-                    {
-                        let arc = std::sync::Arc::new(parsed);
-                        if can_ram_cache && let Ok(mut guard) = forensics_report_ram_cache().lock()
-                        {
-                            if guard.len() >= 128 {
-                                guard.clear();
-                            }
-                            guard.insert(ram_k, std::sync::Arc::clone(&arc));
-                        }
-                        return Ok(arc);
-                    }
-                }
-
-                if !has_any_safety_source {
-                    let prefix_without_yumeko = build_forensics_cache_key_prefix(&cur_rev, false);
-                    let key_without_yumeko =
-                        build_forensics_cache_key(&cur_rev, false, candles_wm_opt.as_deref());
-                    let matched_rev_no_yumeko: Option<String> = if candles_wm_opt.is_some() {
-                        conn.query_row(
-                            "SELECT workspace_revision FROM personal_forensics_cache
-                             WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
-                            params![key_without_yumeko, as_of, tx_cnt as i64],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()?
-                    } else {
-                        let like_pat = format!("{prefix_without_yumeko}%");
-                        conn.query_row(
-                            "SELECT workspace_revision FROM personal_forensics_cache
-                             WHERE id = 1 AND workspace_revision LIKE ?1 AND as_of = ?2 AND tx_count = ?3",
-                            params![like_pat, as_of, tx_cnt as i64],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()?
-                    };
-                    if let Some(m_rev) = matched_rev_no_yumeko {
-                        let ram_k = (db_path_str.clone(), m_rev.clone(), as_of.to_owned(), tx_cnt);
-                        if can_ram_cache
-                            && let Ok(guard) = forensics_report_ram_cache().lock()
-                            && let Some(hit) = guard.get(&ram_k)
-                        {
-                            return Ok(std::sync::Arc::clone(hit));
-                        }
-                        let cached_json: Option<String> = conn
-                            .query_row(
-                                "SELECT report_json FROM personal_forensics_cache
-                                 WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
-                                params![m_rev, as_of, tx_cnt as i64],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .optional()?;
-                        if let Some(js) = cached_json
-                            && let Ok(parsed) =
-                                serde_json::from_str::<PersonalForensicsFullReport>(&js)
-                        {
-                            let arc = std::sync::Arc::new(parsed);
-                            if can_ram_cache
-                                && let Ok(mut guard) = forensics_report_ram_cache().lock()
-                            {
-                                if guard.len() >= 128 {
-                                    guard.clear();
-                                }
-                                guard.insert(ram_k, std::sync::Arc::clone(&arc));
-                            }
-                            return Ok(arc);
-                        }
-                    }
-                }
-            }
-        }
-
         let transient_ram_key = (!allow_cache_write && can_ram_cache).then(|| {
             (
                 db_path_str.clone(),
@@ -1522,11 +1428,141 @@ impl SumiAgentMemoryStore {
                 tx_cnt,
             )
         });
-        if let Some(ref tk) = transient_ram_key
-            && let Ok(guard) = forensics_report_ram_cache().lock()
-            && let Some(hit) = guard.get(tk)
-        {
-            return Ok(std::sync::Arc::clone(hit));
+
+        let check_cached =
+            || -> MemoryResult<Option<std::sync::Arc<PersonalForensicsFullReport>>> {
+                let conn = self.connect()?;
+                if sqlite_table_exists(&conn, "personal_forensics_cache")? {
+                    let matched_rev_yumeko: Option<String> = if candles_wm_opt.is_some() {
+                        conn.query_row(
+                            "SELECT workspace_revision FROM personal_forensics_cache
+                         WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
+                            params![key_with_yumeko, as_of, tx_cnt as i64],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    } else {
+                        let like_pat = format!("{prefix_with_yumeko}%");
+                        conn.query_row(
+                        "SELECT workspace_revision FROM personal_forensics_cache
+                         WHERE id = 1 AND workspace_revision LIKE ?1 AND as_of = ?2 AND tx_count = ?3",
+                        params![like_pat, as_of, tx_cnt as i64],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    };
+                    if let Some(m_rev) = matched_rev_yumeko {
+                        let ram_k = (db_path_str.clone(), m_rev.clone(), as_of.to_owned(), tx_cnt);
+                        if can_ram_cache
+                            && let Ok(guard) = forensics_report_ram_cache().lock()
+                            && let Some(hit) = guard.get(&ram_k)
+                        {
+                            return Ok(Some(std::sync::Arc::clone(hit)));
+                        }
+                        let cached_json: Option<String> = conn
+                        .query_row(
+                            "SELECT report_json FROM personal_forensics_cache
+                             WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
+                            params![m_rev, as_of, tx_cnt as i64],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?;
+                        if let Some(js) = cached_json
+                            && let Ok(parsed) =
+                                serde_json::from_str::<PersonalForensicsFullReport>(&js)
+                        {
+                            let arc = std::sync::Arc::new(parsed);
+                            if can_ram_cache
+                                && let Ok(mut guard) = forensics_report_ram_cache().lock()
+                            {
+                                if guard.len() >= MAX_FORENSICS_RAM_CACHE_ENTRIES {
+                                    guard.clear();
+                                }
+                                guard.insert(ram_k, std::sync::Arc::clone(&arc));
+                            }
+                            return Ok(Some(arc));
+                        }
+                    }
+
+                    if !has_any_safety_source {
+                        let prefix_without_yumeko =
+                            build_forensics_cache_key_prefix(&cur_rev, false);
+                        let key_without_yumeko =
+                            build_forensics_cache_key(&cur_rev, false, candles_wm_opt.as_deref());
+                        let matched_rev_no_yumeko: Option<String> = if candles_wm_opt.is_some() {
+                            conn.query_row(
+                            "SELECT workspace_revision FROM personal_forensics_cache
+                             WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
+                            params![key_without_yumeko, as_of, tx_cnt as i64],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        } else {
+                            let like_pat = format!("{prefix_without_yumeko}%");
+                            conn.query_row(
+                            "SELECT workspace_revision FROM personal_forensics_cache
+                             WHERE id = 1 AND workspace_revision LIKE ?1 AND as_of = ?2 AND tx_count = ?3",
+                            params![like_pat, as_of, tx_cnt as i64],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        };
+                        if let Some(m_rev) = matched_rev_no_yumeko {
+                            let ram_k =
+                                (db_path_str.clone(), m_rev.clone(), as_of.to_owned(), tx_cnt);
+                            if can_ram_cache
+                                && let Ok(guard) = forensics_report_ram_cache().lock()
+                                && let Some(hit) = guard.get(&ram_k)
+                            {
+                                return Ok(Some(std::sync::Arc::clone(hit)));
+                            }
+                            let cached_json: Option<String> = conn
+                            .query_row(
+                                "SELECT report_json FROM personal_forensics_cache
+                                 WHERE id = 1 AND workspace_revision = ?1 AND as_of = ?2 AND tx_count = ?3",
+                                params![m_rev, as_of, tx_cnt as i64],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?;
+                            if let Some(js) = cached_json
+                                && let Ok(parsed) =
+                                    serde_json::from_str::<PersonalForensicsFullReport>(&js)
+                            {
+                                let arc = std::sync::Arc::new(parsed);
+                                if can_ram_cache
+                                    && let Ok(mut guard) = forensics_report_ram_cache().lock()
+                                {
+                                    if guard.len() >= MAX_FORENSICS_RAM_CACHE_ENTRIES {
+                                        guard.clear();
+                                    }
+                                    guard.insert(ram_k, std::sync::Arc::clone(&arc));
+                                }
+                                return Ok(Some(arc));
+                            }
+                        }
+                    }
+                }
+                if let Some(ref tk) = transient_ram_key
+                    && let Ok(guard) = forensics_report_ram_cache().lock()
+                    && let Some(hit) = guard.get(tk)
+                {
+                    return Ok(Some(std::sync::Arc::clone(hit)));
+                }
+                Ok(None)
+            };
+
+        if let Some(hit) = check_cached()? {
+            return Ok(hit);
+        }
+
+        // Per-DB single-flight mutex: prevents concurrent cold-boot threads (`forensics_report` +
+        // `pretrade_guard ×2`) from computing and allocating multiple BCTC/series sets in parallel (`[P0-08]`).
+        let sf_lock = forensics_single_flight_lock_for_db(&db_path_str);
+        let _sf_guard = sf_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = check_cached()? {
+            return Ok(hit);
         }
 
         let ws_opt = self.load_cached_personal_portfolio()?;
@@ -1637,7 +1673,9 @@ impl SumiAgentMemoryStore {
             })
             .collect();
 
-        // Collect unique Equity/ETF symbols traded or held (`<= as_of`)
+        // Collect unique Equity/ETF symbols actually traded or held (`<= as_of`) so Corporate Safety
+        // loads strictly `WHERE symbol IN (...)` (~30-50 symbols, `< 10 MB`) instead of the entire
+        // `1,500`-symbol 59-column BCTC universe (`+436.7 MB` — `[P0-08]`).
         let mut unique_syms: BTreeMap<String, String> = BTreeMap::new();
         for op in &openings {
             unique_syms
@@ -1651,20 +1689,36 @@ impl SumiAgentMemoryStore {
                     .or_insert_with(|| tx.canonical_ticker.clone());
             }
         }
+        let mut target_safety_syms: BTreeSet<String> = unique_syms.keys().cloned().collect();
+        for held_sym in policy.current_holding_quantities.keys() {
+            target_safety_syms.insert(held_sym.clone());
+        }
 
         let (has_yumeko_corp_safety, corp_safety_map) = if local_pit_bctc_ready
             && let Some(st) = market_store
         {
-            match sumi_yumeko_bridge::evaluate_market_store_corporate_safety_map(st, Some(as_of)) {
-                Ok(map) => (!map.is_empty(), map),
+            match sumi_yumeko_bridge::evaluate_market_store_corporate_safety_for_symbols(
+                st,
+                &target_safety_syms,
+                Some(as_of),
+            ) {
+                Ok(map) => (target_safety_syms.is_empty() || !map.is_empty(), map),
                 Err(_) => (false, Default::default()),
             }
         } else {
             match yumeko_bridge.filter(|b| b.is_available()) {
-                Some(b) => match b.read_corporate_safety_map(Some(as_of)) {
-                    Ok(map) => (!map.is_empty(), map),
-                    Err(_) => (false, Default::default()),
-                },
+                Some(b) => {
+                    let has_rows = yumeko_bridge_has_corporate_safety_rows(b);
+                    if target_safety_syms.is_empty() {
+                        (has_rows, Default::default())
+                    } else {
+                        match b.read_corporate_safety_for_symbols(&target_safety_syms, Some(as_of))
+                        {
+                            Ok(map) => (has_rows && !map.is_empty(), map),
+                            Err(_) => (false, Default::default()),
+                        }
+                    }
+                }
                 None => (false, Default::default()),
             }
         };
@@ -1774,7 +1828,7 @@ impl SumiAgentMemoryStore {
 
         let macro_by_date = build_causal_vnindex_macro_map(market_store, as_of);
 
-        let report = run_personal_trade_forensics(
+        let mut report = run_personal_trade_forensics(
             as_of,
             &openings,
             &forensic_txs,
@@ -1784,6 +1838,11 @@ impl SumiAgentMemoryStore {
             &macro_by_date,
             &policy,
         );
+        // Immediately drop intermediate OHLCV & BCTC maps before wrapping report in `Arc` (`[P0-08]`)!
+        drop(market_series);
+        drop(corp_safety_map);
+        drop(macro_by_date);
+        report.campaigns.shrink_to_fit();
 
         // `[N3]` Never persist a cache entry when caller omitted `yumeko_bridge` (`yumeko_bridge.is_none()`),
         // never overwrite live `personal_forensics_cache (id=1)` or `agent_lessons` during historical/Replay
@@ -1835,7 +1894,7 @@ impl SumiAgentMemoryStore {
                 && can_ram_cache
                 && let Ok(mut guard) = forensics_report_ram_cache().lock()
             {
-                if guard.len() >= 128 {
+                if guard.len() >= MAX_FORENSICS_RAM_CACHE_ENTRIES {
                     guard.clear();
                 }
                 guard.insert(
@@ -1846,7 +1905,7 @@ impl SumiAgentMemoryStore {
         } else if let Some(tk) = transient_ram_key
             && let Ok(mut guard) = forensics_report_ram_cache().lock()
         {
-            if guard.len() >= 128 {
+            if guard.len() >= MAX_FORENSICS_RAM_CACHE_ENTRIES {
                 guard.clear();
             }
             guard.insert(tk, std::sync::Arc::clone(&report_arc));

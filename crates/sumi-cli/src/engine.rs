@@ -1049,7 +1049,16 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
     } else {
         std::collections::HashSet::new()
     };
-    let pit_funda_by_sym = store
+    let qmv_target_set: std::collections::BTreeSet<String> =
+        qmv_real_syms.iter().cloned().collect();
+    let mut preloaded_qmv = if bridge_ok && !qmv_target_set.is_empty() {
+        bridge
+            .preload_qmv_technical_metrics_series(&qmv_target_set, None)
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut pit_funda_by_sym = store
         .load_all_pit_quarterly_fundamentals()
         .unwrap_or_default();
 
@@ -1081,6 +1090,14 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
         if adj_res.bars.len() < 40 {
             continue;
         };
+        let mut adj_candles: Vec<Candle> = adj_res
+            .bars
+            .iter()
+            .map(|b| b.to_core_candle(Interval::D1))
+            .collect();
+        drop(adj_res);
+        adj_candles.shrink_to_fit();
+
         let raw_bars = store
             .query_bars(
                 &SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted),
@@ -1089,16 +1106,12 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
             )
             .map(|r| r.bars)
             .unwrap_or_default();
-
-        let adj_candles: Vec<Candle> = adj_res
-            .bars
+        let mut raw_candles: Vec<Candle> = raw_bars
             .iter()
             .map(|b| b.to_core_candle(Interval::D1))
             .collect();
-        let raw_candles: Vec<Candle> = raw_bars
-            .iter()
-            .map(|b| b.to_core_candle(Interval::D1))
-            .collect();
+        drop(raw_bars);
+        raw_candles.shrink_to_fit();
 
         let venue_limit_pct = match h.exchange.as_str() {
             "UPCOM" => 0.15,
@@ -1106,13 +1119,11 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
             _ => 0.07,
         };
 
+        let sym_upper = sym_key.symbol.to_ascii_uppercase();
         let mut qmv_real_by_ts = std::collections::HashMap::new();
-        if bridge_ok
-            && qmv_real_syms.contains(&sym_key.symbol.to_ascii_uppercase())
-            && let Ok(q_ser) = bridge.load_qmv_stock_series(&sym_key.symbol, None)
-            && q_ser.source_provenance == "qmv_real"
-        {
-            for pt in q_ser.stock_bb {
+        if let Some(pts) = preloaded_qmv.remove(&sym_upper) {
+            qmv_real_by_ts.reserve(pts.len());
+            for pt in pts {
                 let ts_sec = pt.timestamp_ms.div_euclid(1_000);
                 let stars_est = match (pt.tmc, pt.tma20, pt.tma50, pt.dspi) {
                     (Some(tmc), Some(t20), Some(t50), dspi_opt) => {
@@ -1148,12 +1159,13 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
                     },
                 );
             }
+            qmv_real_by_ts.shrink_to_fit();
         }
 
-        let pit_fundamentals: Vec<sumi_core::backtest::PitFundamentalObs> = pit_funda_by_sym
-            .get(&sym_key.symbol)
+        let mut pit_fundamentals: Vec<sumi_core::backtest::PitFundamentalObs> = pit_funda_by_sym
+            .remove(&sym_key.symbol)
             .map(|rows| {
-                rows.iter()
+                rows.into_iter()
                     .map(|r| sumi_core::backtest::PitFundamentalObs {
                         fiscal_year: r.fiscal_year,
                         fiscal_quarter: r.fiscal_quarter,
@@ -1167,6 +1179,7 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
                     .collect()
             })
             .unwrap_or_default();
+        pit_fundamentals.shrink_to_fit();
 
         inputs.push(sumi_core::backtest::AutonomousSymbolInput {
             ticker: h.ticker,
@@ -1179,10 +1192,13 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
             pit_fundamentals,
         });
     }
+    drop(store);
+    drop(pit_funda_by_sym);
+    drop(preloaded_qmv);
+    inputs.shrink_to_fit();
 
-    Ok(sumi_core::backtest::AutonomousTraderSim::new(
-        &vni_candles,
-        &inputs,
-        pit_cfg,
-    ))
+    let sim = sumi_core::backtest::AutonomousTraderSim::new(&vni_candles, &inputs, pit_cfg);
+    drop(inputs);
+    drop(vni_candles);
+    Ok(sim)
 }

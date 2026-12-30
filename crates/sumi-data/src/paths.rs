@@ -334,9 +334,13 @@ pub fn sqlite_backup_atomic(source_db: &Path, target_db: &Path) -> Result<Sqlite
 
     {
         let mut dst_conn = Connection::open(&tmp_target)?;
+        // `tmp_target` is an isolated temporary file invisible until the atomic `fs::rename`
+        // below; keeping `synchronous = NORMAL` during page copy + header reset avoids 4x
+        // intermediate `F_FULLFSYNC` roundtrips, and we flush `tmp_target` once before rename.
+        let _ = dst_conn.execute_batch("PRAGMA synchronous = NORMAL;");
         {
             let backup = Backup::new(&src_conn, &mut dst_conn)?;
-            backup.run_to_completion(256, Duration::from_millis(5), None)?;
+            backup.run_to_completion(4096, Duration::ZERO, None)?;
         }
         // Reset backup header from inherited WAL flags (0x02/0x02) to self-contained DELETE mode
         // (0x01/0x01) so external read-only inspectors (`sqlite3 -readonly`, DB Browser) can open
@@ -351,6 +355,9 @@ pub fn sqlite_backup_atomic(source_db: &Path, target_db: &Path) -> Result<Sqlite
                 source_db.display()
             )));
         }
+    }
+    if let Ok(f) = fs::File::open(&tmp_target) {
+        let _ = f.sync_data();
     }
 
     let target_sha256 = sha256_file_hex(&tmp_target)?;

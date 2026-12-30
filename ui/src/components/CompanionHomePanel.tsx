@@ -490,22 +490,28 @@ export const CompanionHomePanel: React.FC = () => {
       effAsOf,
     )
     let cancelled = false
-    void api
-      .companionEvaluatePretradeGuard({
-        symbol: tk,
-        side: 'BUY',
-        nineBallCeiling: macroOverrides.nineBallCeiling,
-        guardChangeAlert: macroOverrides.guardChangeAlert,
-        asOf: effAsOf,
-      })
-      .then((res) => {
-        if (!cancelled) setPretradeGuard(res)
-      })
-      .catch(() => {
-        if (!cancelled) setPretradeGuard(null)
-      })
+    // Yield main thread & IPC lane so `KLineViewport` `get_bars` renders new candles first,
+    // and rapid watchlist browsing cancels stale pre-trade guard checks (`[P0-09]` / `Wave B F2`).
+    const timer = setTimeout(() => {
+      if (cancelled) return
+      void api
+        .companionEvaluatePretradeGuard({
+          symbol: tk,
+          side: 'BUY',
+          nineBallCeiling: macroOverrides.nineBallCeiling,
+          guardChangeAlert: macroOverrides.guardChangeAlert,
+          asOf: effAsOf,
+        })
+        .then((res) => {
+          if (!cancelled) setPretradeGuard(res)
+        })
+        .catch(() => {
+          if (!cancelled) setPretradeGuard(null)
+        })
+    }, 24)
     return () => {
       cancelled = true
+      clearTimeout(timer)
     }
   }, [
     mainPane?.ticker,

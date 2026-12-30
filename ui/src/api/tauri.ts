@@ -129,6 +129,39 @@ export function isTauriRuntime(): boolean {
   return false
 }
 
+// ─── Single-Flight In-Flight Read IPC Coalescer (`[P0-09]` & `[P1-15]` / `Wave B F2`) ───
+
+const inFlightReadCalls = new Map<string, Promise<unknown>>()
+
+function normalizeReadTickerKey(ticker: string): string {
+  return ticker.trim().toUpperCase()
+}
+
+function normalizeReadAsOfKey(asOf?: string | null): string {
+  const trimmed = typeof asOf === 'string' ? asOf.trim() : ''
+  return trimmed || 'LIVE'
+}
+
+function coalesceInFlightRead<T>(key: string, runner: () => Promise<T>): Promise<T> {
+  const existing = inFlightReadCalls.get(key)
+  if (existing !== undefined) {
+    return existing as Promise<T>
+  }
+  let rawPromise: Promise<T>
+  try {
+    rawPromise = Promise.resolve(runner())
+  } catch (err) {
+    return Promise.reject(err)
+  }
+  const tracked = rawPromise.finally(() => {
+    if (inFlightReadCalls.get(key) === tracked) {
+      inFlightReadCalls.delete(key)
+    }
+  })
+  inFlightReadCalls.set(key, tracked)
+  return tracked
+}
+
 // ─── Market Data & Real-Time Channels ────────────────────────────────────────
 
 export async function searchSymbols(
@@ -136,8 +169,11 @@ export async function searchSymbols(
   category?: string,
   limit = 40,
 ): Promise<SymbolSearchResult[]> {
-  if (!isTauriRuntime()) return webFallbackApi.searchSymbols(query, category)
-  return invoke<SymbolSearchResult[]>('search_symbols', { query, category: category ?? null, limit })
+  const key = `search_symbols:${query.trim().toUpperCase()}:${(category ?? '').trim().toUpperCase()}:${limit}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.searchSymbols(query, category)
+    return invoke<SymbolSearchResult[]>('search_symbols', { query, category: category ?? null, limit })
+  })
 }
 
 export async function resolveSymbol(ticker: string): Promise<ResolvedSymbolResponse> {
@@ -269,13 +305,18 @@ export async function unsubscribeQuotes(): Promise<void> {
 }
 
 export async function getWatchlistSnapshots(tickers: string[]): Promise<WatchlistQuoteSnapshot[]> {
-  if (!isTauriRuntime()) return webFallbackApi.getWatchlistSnapshots(tickers)
-  return invoke<WatchlistQuoteSnapshot[]>('get_watchlist_snapshots', { tickers })
+  const key = `get_watchlist_snapshots:${tickers.map(normalizeReadTickerKey).join(',')}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.getWatchlistSnapshots(tickers)
+    return invoke<WatchlistQuoteSnapshot[]>('get_watchlist_snapshots', { tickers })
+  })
 }
 
 export async function getDataStatus(): Promise<DataStatusResponse> {
-  if (!isTauriRuntime()) return webFallbackApi.getDataStatus()
-  return invoke<DataStatusResponse>('get_data_status')
+  return coalesceInFlightRead('get_data_status', async () => {
+    if (!isTauriRuntime()) return webFallbackApi.getDataStatus()
+    return invoke<DataStatusResponse>('get_data_status')
+  })
 }
 
 export async function setOfflineMode(offline: boolean): Promise<DataStatusResponse> {
@@ -364,8 +405,11 @@ export async function refreshPrioritySymbolsEod(
 }
 
 export async function getCorporateEvents(ticker: string): Promise<CorporateEventMarker[]> {
-  if (!isTauriRuntime()) return webFallbackApi.getCorporateEvents(ticker)
-  return invoke<CorporateEventMarker[]>('get_corporate_events', { ticker })
+  const key = `get_corporate_events:${normalizeReadTickerKey(ticker)}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.getCorporateEvents(ticker)
+    return invoke<CorporateEventMarker[]>('get_corporate_events', { ticker })
+  })
 }
 
 // ─── Cross-Device Workspace Sync v1 ──────────────────────────────────────────
@@ -520,8 +564,11 @@ export async function clearDrawings(ticker: string): Promise<void> {
 }
 
 export async function getPaneIndicators(slotId: string): Promise<SavedIndicatorSpec[]> {
-  if (!isTauriRuntime()) return webFallbackApi.getPaneIndicators(slotId)
-  return invoke<SavedIndicatorSpec[]>('get_pane_indicators', { slotId })
+  const key = `get_pane_indicators:${slotId.trim()}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.getPaneIndicators(slotId)
+    return invoke<SavedIndicatorSpec[]>('get_pane_indicators', { slotId })
+  })
 }
 
 export async function savePaneIndicators(slotId: string, indicators: SavedIndicatorSpec[]): Promise<void> {
@@ -1065,8 +1112,10 @@ export async function runStrategyMonteCarlo(
 // ─── Stock Screener (101 Signals) ────────────────────────────────────────────
 
 export async function getSignalCatalog(): Promise<SignalCatalogItemDto[]> {
-  if (!isTauriRuntime()) return webFallbackApi.getSignalCatalog()
-  return invoke<SignalCatalogItemDto[]>('get_signal_catalog')
+  return coalesceInFlightRead('get_signal_catalog', async () => {
+    if (!isTauriRuntime()) return webFallbackApi.getSignalCatalog()
+    return invoke<SignalCatalogItemDto[]>('get_signal_catalog')
+  })
 }
 
 export async function runStockScreener(input: StockScreenerInput): Promise<StockScreenerResponse> {
@@ -1093,18 +1142,24 @@ export async function computeAnalogCone(
 // ─── Yumeko v3.0 Read-Only Top-Down Bridge & KT01 Evidence (Wave 2) ──────────
 
 export async function yumekoGetBridgeStatus(): Promise<YumekoBridgeStatus> {
-  if (!isTauriRuntime()) return webFallbackApi.yumekoGetBridgeStatus()
-  return invoke<YumekoBridgeStatus>('yumeko_get_bridge_status')
+  return coalesceInFlightRead('yumeko_get_bridge_status', async () => {
+    if (!isTauriRuntime()) return webFallbackApi.yumekoGetBridgeStatus()
+    return invoke<YumekoBridgeStatus>('yumeko_get_bridge_status')
+  })
 }
 
 export async function yumekoGetTopdownContext(
   ticker: string,
   asOf?: string | null,
 ): Promise<TopDownSymbolContextDto> {
-  if (!isTauriRuntime()) return webFallbackApi.yumekoGetTopdownContext(ticker, asOf ?? null)
-  return invoke<TopDownSymbolContextDto>('yumeko_get_topdown_context', {
-    ticker,
-    asOf: asOf ?? null,
+  const normAsOf = asOf?.trim() || null
+  const key = `yumeko_get_topdown_context:${normalizeReadTickerKey(ticker)}:${normalizeReadAsOfKey(normAsOf)}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.yumekoGetTopdownContext(ticker, normAsOf)
+    return invoke<TopDownSymbolContextDto>('yumeko_get_topdown_context', {
+      ticker,
+      asOf: normAsOf,
+    })
   })
 }
 
@@ -1112,10 +1167,14 @@ export async function yumekoGetQmvSeries(
   ticker: string,
   asOf?: string | null,
 ): Promise<QmvRealChartSeriesDto> {
-  if (!isTauriRuntime()) return webFallbackApi.yumekoGetQmvSeries(ticker, asOf ?? null)
-  return invoke<QmvRealChartSeriesDto>('yumeko_get_qmv_series', {
-    ticker,
-    asOf: asOf ?? null,
+  const normAsOf = asOf?.trim() || null
+  const key = `yumeko_get_qmv_series:${normalizeReadTickerKey(ticker)}:${normalizeReadAsOfKey(normAsOf)}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.yumekoGetQmvSeries(ticker, normAsOf)
+    return invoke<QmvRealChartSeriesDto>('yumeko_get_qmv_series', {
+      ticker,
+      asOf: normAsOf,
+    })
   })
 }
 
@@ -1222,10 +1281,14 @@ export async function getSymbolFundamentals(
   ticker: string,
   asOf?: string | null,
 ): Promise<SymbolFundamentalsResponse> {
-  if (!isTauriRuntime()) return webFallbackApi.getSymbolFundamentals(ticker)
-  return invoke<SymbolFundamentalsResponse>('get_symbol_fundamentals', {
-    ticker,
-    asOf: asOf ?? null,
+  const normAsOf = asOf?.trim() || null
+  const key = `get_symbol_fundamentals:${normalizeReadTickerKey(ticker)}:${normalizeReadAsOfKey(normAsOf)}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.getSymbolFundamentals(ticker)
+    return invoke<SymbolFundamentalsResponse>('get_symbol_fundamentals', {
+      ticker,
+      asOf: normAsOf,
+    })
   })
 }
 
@@ -1690,9 +1753,13 @@ export async function companionSyncRealPortfolio(params?: {
 export async function companionGetRealPortfolioShield(
   asOf?: string | null,
 ): Promise<CompanionPortfolioOverviewDto> {
-  if (!isTauriRuntime()) return webFallbackApi.companionGetRealPortfolioShield()
-  return invoke<CompanionPortfolioOverviewDto>('companion_get_real_portfolio_shield_cmd', {
-    asOf: asOf ?? null,
+  const normAsOf = asOf?.trim() || null
+  const key = `companion_get_real_portfolio_shield:${normalizeReadAsOfKey(normAsOf)}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.companionGetRealPortfolioShield()
+    return invoke<CompanionPortfolioOverviewDto>('companion_get_real_portfolio_shield_cmd', {
+      asOf: normAsOf,
+    })
   })
 }
 
@@ -1701,11 +1768,17 @@ export async function companionGetForensicsReport(params?: {
   yearFilter?: number | null
   mistakeCodeFilter?: string | null
 }): Promise<PersonalForensicsFullReportDto> {
-  if (!isTauriRuntime()) return webFallbackApi.companionGetForensicsReport()
-  return invoke<PersonalForensicsFullReportDto>('companion_get_forensics_report_cmd', {
-    asOf: params?.asOf ?? null,
-    yearFilter: params?.yearFilter ?? null,
-    mistakeCodeFilter: params?.mistakeCodeFilter ?? null,
+  const normAsOf = params?.asOf?.trim() || null
+  const yearFilter = params?.yearFilter ?? null
+  const mistakeCodeFilter = params?.mistakeCodeFilter?.trim() || null
+  const key = `companion_get_forensics_report:${normalizeReadAsOfKey(normAsOf)}:${yearFilter ?? 'ALL'}:${mistakeCodeFilter ?? 'ALL'}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.companionGetForensicsReport()
+    return invoke<PersonalForensicsFullReportDto>('companion_get_forensics_report_cmd', {
+      asOf: normAsOf,
+      yearFilter,
+      mistakeCodeFilter,
+    })
   })
 }
 
@@ -1762,8 +1835,25 @@ export function resolvePretradeRoutineMacroOverrides(
 export async function companionEvaluatePretradeGuard(
   query: PreTradeGuardQueryDto,
 ): Promise<PreTradeDejaVuGuardVerdictDto> {
-  if (!isTauriRuntime()) return webFallbackApi.companionEvaluatePretradeGuard(query)
-  return invoke<PreTradeDejaVuGuardVerdictDto>('companion_evaluate_pretrade_guard_cmd', { query })
+  const key = [
+    'companion_evaluate_pretrade_guard',
+    normalizeReadTickerKey(query.symbol),
+    (query.side ?? 'BUY').trim().toUpperCase(),
+    query.entryPrice ?? '',
+    query.stopLoss ?? '',
+    query.targetPrice ?? '',
+    query.quantity ?? '',
+    query.accountEquityVnd ?? '',
+    query.maxPositionPct ?? '',
+    query.pricePlane ?? '',
+    query.nineBallCeiling ?? '',
+    String(query.guardChangeAlert ?? ''),
+    normalizeReadAsOfKey(query.asOf),
+  ].join(':')
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.companionEvaluatePretradeGuard(query)
+    return invoke<PreTradeDejaVuGuardVerdictDto>('companion_evaluate_pretrade_guard_cmd', { query })
+  })
 }
 
 export async function companionGetRoutineStatus(params?: {
@@ -1771,12 +1861,20 @@ export async function companionGetRoutineStatus(params?: {
   guardChangeAlert?: boolean
   dispatchDueNotifications?: boolean
 }): Promise<CompanionRoutineStatusDto> {
-  if (!isTauriRuntime()) return webFallbackApi.companionGetRoutineStatus()
-  return invoke<CompanionRoutineStatusDto>('companion_get_routine_status_cmd', {
-    nineBallCeiling: params?.nineBallCeiling ?? null,
-    guardChangeAlert: params?.guardChangeAlert ?? null,
-    dispatchDueNotifications: params?.dispatchDueNotifications ?? false,
-  })
+  const dispatchDue = params?.dispatchDueNotifications ?? false
+  const run = async (): Promise<CompanionRoutineStatusDto> => {
+    if (!isTauriRuntime()) return webFallbackApi.companionGetRoutineStatus()
+    return invoke<CompanionRoutineStatusDto>('companion_get_routine_status_cmd', {
+      nineBallCeiling: params?.nineBallCeiling ?? null,
+      guardChangeAlert: params?.guardChangeAlert ?? null,
+      dispatchDueNotifications: dispatchDue,
+    })
+  }
+  if (dispatchDue) {
+    return run()
+  }
+  const key = `companion_get_routine_status:${params?.nineBallCeiling ?? ''}:${String(params?.guardChangeAlert ?? '')}`
+  return coalesceInFlightRead(key, run)
 }
 
 export async function companionRecordChecklistAction(params: {
@@ -1835,8 +1933,12 @@ export async function companionListGuides(): Promise<CompanionGuideChapterDto[]>
 export async function companionGetWeeklyScenarioPlan(
   asOf?: string | null,
 ): Promise<WeeklyScenarioPlanV1 | null> {
-  if (!isTauriRuntime()) return webFallbackApi.companionGetWeeklyScenarioPlan(asOf)
-  return invoke<WeeklyScenarioPlanV1 | null>('companion_get_weekly_scenario_plan_cmd', {
-    asOf: asOf ?? null,
+  const normAsOf = asOf?.trim() || null
+  const key = `companion_get_weekly_scenario_plan:${normalizeReadAsOfKey(normAsOf)}`
+  return coalesceInFlightRead(key, async () => {
+    if (!isTauriRuntime()) return webFallbackApi.companionGetWeeklyScenarioPlan(normAsOf)
+    return invoke<WeeklyScenarioPlanV1 | null>('companion_get_weekly_scenario_plan_cmd', {
+      asOf: normAsOf,
+    })
   })
 }

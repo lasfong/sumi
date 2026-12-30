@@ -28,10 +28,10 @@ use crate::types::{Adjustment, BarQueryMode, Interval, ResolvedSymbol, SeriesKey
 
 const MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING: usize = 50;
 const QUARTER_WINDOW_BARS: usize = 280;
-const MAX_CACHED_DB_STATES: usize = 16;
+const MAX_CACHED_DB_STATES: usize = 2;
 const DB_STATE_TTL_NS: u64 = 250_000_000;
-const MAX_CACHED_QUARTER_BUCKETS: usize = 24;
-const MAX_CACHED_DAY_MAPS_PER_BUCKET: usize = 64;
+const MAX_CACHED_QUARTER_BUCKETS: usize = 2;
+const MAX_CACHED_DAY_MAPS_PER_BUCKET: usize = 2;
 
 /// Computes the composite modification timestamp (in Unix milliseconds) across a SQLite file
 /// and its `-wal` sidecar so any write immediately invalidates stale in-RAM caches.
@@ -92,7 +92,6 @@ type QuarterBucketMap = HashMap<Option<(i32, u8)>, Arc<QuarterBucketEntry>>;
 
 struct QuarterBucketEntry {
     equity_count: usize,
-    series: Vec<CachedEquitySeries>,
     pit_table: Arc<PitQuarterlyUniverseTable>,
     live_tiers_by_day: RwLock<DayLiveTierCacheMap>,
 }
@@ -234,6 +233,7 @@ impl PitUniverseTierCache {
             }
         }
 
+        persisted_taxonomy.shrink_to_fit();
         let fresh = Arc::new(DbMtimeState {
             stamp: fresh_stamp,
             mem_changes,
@@ -262,17 +262,10 @@ impl PitUniverseTierCache {
         fresh
     }
 
-    fn get_or_build_quarter_bucket(
-        state: &DbMtimeState,
+    fn load_quarter_equity_series(
         store: &SqliteMarketStore,
         q_key: Option<(i32, u8)>,
-    ) -> Arc<QuarterBucketEntry> {
-        if let Ok(guard) = state.quarter_buckets.read()
-            && let Some(hit) = guard.get(&q_key)
-        {
-            return Arc::clone(hit);
-        }
-
+    ) -> Vec<CachedEquitySeries> {
         let qmode = match q_key {
             Some((yr, q)) => BarQueryMode::Forward {
                 before_ms: Self::quarter_end_before_ms(yr, q),
@@ -303,22 +296,12 @@ impl PitUniverseTierCache {
         } else {
             0
         };
-        let mut splits_batch = store
-            .load_vn_d1_recent_bars_batch(min_batch_ts_ms, cutoff_ms_opt)
-            .unwrap_or_default();
-        let mut unadj_batch = store
-            .load_vn_d1_recent_bars_batch_for_adjustment(
-                min_batch_ts_ms,
-                cutoff_ms_opt,
-                Adjustment::Unadjusted,
-            )
-            .unwrap_or_default();
 
         let all_syms = store
             .search_local_symbols("", None, 3_000)
             .unwrap_or_default();
-        let mut series = Vec::with_capacity(all_syms.len().min(1_800));
-
+        let mut eligible_keys: Vec<(SymbolKey, String, String)> =
+            Vec::with_capacity(all_syms.len().min(1_800));
         for s in all_syms {
             if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
                 || s.market_type == "index"
@@ -331,9 +314,19 @@ impl PitUniverseTierCache {
             {
                 continue;
             }
-            let Ok(key) = SymbolKey::parse(&s.ticker) else {
-                continue;
-            };
+            if let Ok(key) = SymbolKey::parse(&s.ticker) {
+                eligible_keys.push((key, s.ticker, s.symbol));
+            }
+        }
+
+        // Load & drop `splits_batch` BEFORE loading `unadj_batch` so both full-universe OHLCV maps
+        // never overlap on the heap (`[P0-08]`).
+        let mut splits_batch = store
+            .load_vn_d1_recent_bars_batch(min_batch_ts_ms, cutoff_ms_opt)
+            .unwrap_or_default();
+        let mut staged_splits: Vec<(SymbolKey, String, String, Vec<Candle>)> =
+            Vec::with_capacity(eligible_keys.len());
+        for (key, ticker, symbol) in eligible_keys {
             let tk_key = key.ticker();
             let splits_bars = match splits_batch.remove(&tk_key) {
                 Some(b) if b.len() >= QUARTER_WINDOW_BARS || min_batch_ts_ms == 0 => b,
@@ -367,7 +360,20 @@ impl PitUniverseTierCache {
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
                 .collect();
+            staged_splits.push((key, ticker, symbol, candles));
+        }
+        drop(splits_batch);
 
+        let mut unadj_batch = store
+            .load_vn_d1_recent_bars_batch_for_adjustment(
+                min_batch_ts_ms,
+                cutoff_ms_opt,
+                Adjustment::Unadjusted,
+            )
+            .unwrap_or_default();
+        let mut series = Vec::with_capacity(staged_splits.len());
+        for (key, ticker, symbol, candles) in staged_splits {
+            let tk_key = key.ticker();
             let unadj_bars = match unadj_batch.remove(&tk_key) {
                 Some(b) if b.len() >= QUARTER_WINDOW_BARS || min_batch_ts_ms == 0 => b,
                 Some(b)
@@ -397,31 +403,47 @@ impl PitUniverseTierCache {
                 .iter()
                 .map(|b| b.to_core_candle(Interval::D1))
                 .collect();
-            if raw_candles.is_empty() {
-                let sym_up = s.symbol.to_ascii_uppercase();
-                if let (Some(&rpx), Some(last_c)) = (
+            let sym_up = symbol.to_ascii_uppercase();
+            if raw_candles.is_empty()
+                && let (Some(&rpx), Some(last_c)) = (
                     unadj_close_map
-                        .get(&s.ticker)
+                        .get(&ticker)
                         .or_else(|| unadj_close_map.get(&*sym_up)),
                     candles.last(),
-                ) && rpx > 0.0
-                {
-                    raw_candles.push(Candle {
-                        open: rpx,
-                        high: rpx,
-                        low: rpx,
-                        close: rpx,
-                        ..last_c.clone()
-                    });
-                }
+                )
+                && rpx > 0.0
+            {
+                raw_candles.push(Candle {
+                    open: rpx,
+                    high: rpx,
+                    low: rpx,
+                    close: rpx,
+                    ..last_c.clone()
+                });
             }
             series.push(CachedEquitySeries {
-                symbol: s.symbol.to_ascii_uppercase(),
+                symbol: sym_up,
                 candles,
                 raw_candles,
             });
         }
+        drop(unadj_batch);
+        drop(unadj_close_map);
+        series
+    }
 
+    fn get_or_build_quarter_bucket(
+        state: &DbMtimeState,
+        store: &SqliteMarketStore,
+        q_key: Option<(i32, u8)>,
+    ) -> Arc<QuarterBucketEntry> {
+        if let Ok(guard) = state.quarter_buckets.read()
+            && let Some(hit) = guard.get(&q_key)
+        {
+            return Arc::clone(hit);
+        }
+
+        let series = Self::load_quarter_equity_series(store, q_key);
         let equity_count = series.len();
         let pit_table = if equity_count >= MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING {
             let feeds: Vec<PitUniverseFeedInput<'_>> = series
@@ -453,6 +475,7 @@ impl PitUniverseTierCache {
                 })
                 .collect();
             let mut live_map = resolve_live_pit_dt1_dt2_tiers(&feeds, None);
+            drop(feeds);
             // Enforce live mid-quarter `< 10,000 VND` / `bo_cung` demotion AND preserve curated
             // institutional `DT1/DT2` pillars (e.g. low-float `GAS`, `REE`) on `None` live queries
             // ONLY when both quarter-rebalance AND current live tail bars remain physically healthy.
@@ -506,12 +529,15 @@ impl PitUniverseTierCache {
                     );
                 }
             }
+            live_map.shrink_to_fit();
             initial_day_map.insert(None, Arc::new(live_map));
         }
+        // Explicitly release all `1,500 × 280 × 2` intermediate Candle vectors BEFORE caching DTOs (`[P0-08]`)!
+        drop(series);
+        initial_day_map.shrink_to_fit();
 
         let built = Arc::new(QuarterBucketEntry {
             equity_count,
-            series,
             pit_table,
             live_tiers_by_day: RwLock::new(initial_day_map),
         });
@@ -522,6 +548,9 @@ impl PitUniverseTierCache {
             }
             if guard.len() >= MAX_CACHED_QUARTER_BUCKETS && !guard.contains_key(&q_key) {
                 guard.retain(|k, _| k.is_none());
+                if guard.len() >= MAX_CACHED_QUARTER_BUCKETS {
+                    guard.clear();
+                }
             }
             guard.insert(q_key, Arc::clone(&built));
         }
@@ -553,24 +582,32 @@ impl PitUniverseTierCache {
         }
 
         let cutoff_end_of_day = day_key.map(|d| d * 86_400 + 86_399);
-        let feeds: Vec<PitUniverseFeedInput<'_>> = bucket
-            .series
-            .iter()
-            .map(|item| PitUniverseFeedInput {
-                symbol: item.symbol.as_str(),
-                adjusted_candles: item.candles.as_slice(),
-                raw_unadjusted_candles: (!item.raw_candles.is_empty())
-                    .then_some(item.raw_candles.as_slice()),
-            })
-            .collect();
-        let computed = Arc::new(resolve_live_pit_dt1_dt2_tiers(&feeds, cutoff_end_of_day));
+        let series = Self::load_quarter_equity_series(store, q_key);
+        let mut computed_map = {
+            let feeds: Vec<PitUniverseFeedInput<'_>> = series
+                .iter()
+                .map(|item| PitUniverseFeedInput {
+                    symbol: item.symbol.as_str(),
+                    adjusted_candles: item.candles.as_slice(),
+                    raw_unadjusted_candles: (!item.raw_candles.is_empty())
+                        .then_some(item.raw_candles.as_slice()),
+                })
+                .collect();
+            resolve_live_pit_dt1_dt2_tiers(&feeds, cutoff_end_of_day)
+        };
+        drop(series);
+        computed_map.shrink_to_fit();
+        let computed = Arc::new(computed_map);
 
         if let Ok(mut guard) = bucket.live_tiers_by_day.write() {
             if let Some(existing) = guard.get(&day_key) {
                 return Some(Arc::clone(existing));
             }
             if guard.len() >= MAX_CACHED_DAY_MAPS_PER_BUCKET && !guard.contains_key(&day_key) {
-                guard.clear();
+                guard.retain(|k, _| k.is_none());
+                if guard.len() >= MAX_CACHED_DAY_MAPS_PER_BUCKET {
+                    guard.clear();
+                }
             }
             guard.insert(day_key, Arc::clone(&computed));
         }

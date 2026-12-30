@@ -418,6 +418,7 @@ fn classify_hourly_timing(h1_candles: &[Candle]) -> Option<String> {
 
 const SCREENER_CACHE_TTL: Duration = Duration::from_secs(1800);
 const PRESERVED_BREADTH_TTL: Duration = Duration::from_secs(1800);
+const MAX_CACHED_UNIVERSE_SNAPSHOTS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScreenerDataSignature {
@@ -428,10 +429,32 @@ pub(crate) struct ScreenerDataSignature {
 
 #[derive(Clone, Copy)]
 struct CompactCatalogPoint {
+    float_value: f64,
     valid: bool,
     bool_value: Option<bool>,
-    float_value: Option<f64>,
-    dir_short: Option<&'static str>,
+    direction: Option<SignalDirection>,
+}
+
+impl CompactCatalogPoint {
+    #[inline]
+    const fn invalid() -> Self {
+        Self {
+            float_value: f64::NAN,
+            valid: false,
+            bool_value: None,
+            direction: None,
+        }
+    }
+
+    #[inline]
+    fn finite_float(self) -> Option<f64> {
+        self.float_value.is_finite().then_some(self.float_value)
+    }
+
+    #[inline]
+    fn dir_short(self) -> Option<&'static str> {
+        self.direction.map(SignalDirection::short_label)
+    }
 }
 
 #[derive(Clone)]
@@ -448,6 +471,7 @@ struct CachedSymbolScanEntry {
     catalog_points: Box<[CompactCatalogPoint]>,
     v4_flipzone_dryup_ready: bool,
     v4_exit_warning_ready: bool,
+    qmv_real_reversal_t_plus: bool,
     base_row: ScreenerRowDto,
 }
 
@@ -701,13 +725,13 @@ fn load_or_build_aux_maps(
         yumeko_baskets,
     ) = std::thread::scope(|s| {
         let h_store = s.spawn(|| {
-            let funda = store.list_fundamentals_map().unwrap_or_default();
-            let unadj = store
+            let mut funda = store.list_fundamentals_map().unwrap_or_default();
+            let mut unadj = store
                 .load_vn_unadjusted_close_map(replay_cutoff_ms)
                 .unwrap_or_default();
-            let sym_tax = store.load_vn_symbol_taxonomy_map().unwrap_or_default();
+            let mut sym_tax = store.load_vn_symbol_taxonomy_map().unwrap_or_default();
             let pit_full = store
-                .load_all_full_pit_quarterly_fundamentals()
+                .load_all_full_pit_quarterly_fundamentals_without_notes()
                 .unwrap_or_default();
             let mut pit_enriched: HashMap<String, Vec<EnrichedPitQuarterRow>> =
                 HashMap::with_capacity(pit_full.len());
@@ -726,7 +750,7 @@ fn load_or_build_aux_maps(
                         &sym_k, as_of_str, &full_rows, icb_code, icb_name,
                     ),
                 );
-                let obs = full_rows
+                let mut obs: Vec<PitFundamentalObs> = full_rows
                     .iter()
                     .map(|r| PitFundamentalObs {
                         fiscal_year: r.base.fiscal_year,
@@ -739,10 +763,19 @@ fn load_or_build_aux_maps(
                         dilution_pct: r.base.dilution_pct,
                     })
                     .collect();
-                let bases = full_rows.into_iter().map(|r| r.base).collect();
+                obs.shrink_to_fit();
+                let mut bases: Vec<EnrichedPitQuarterRow> =
+                    full_rows.into_iter().map(|r| r.base).collect();
+                bases.shrink_to_fit();
                 pit_map.insert(sym_k.clone(), obs);
                 pit_enriched.insert(sym_k, bases);
             }
+            funda.shrink_to_fit();
+            unadj.shrink_to_fit();
+            sym_tax.shrink_to_fit();
+            pit_map.shrink_to_fit();
+            pit_enriched.shrink_to_fit();
+            safety_map.shrink_to_fit();
             for (sym_k, (icb_code, icb_name, _, _)) in &sym_tax {
                 if !safety_map.contains_key(sym_k) {
                     safety_map.insert(
@@ -904,34 +937,32 @@ fn load_vn_universe_series_items_batch(
     let any_vn_candidate = candidates
         .iter()
         .any(|(k, _)| matches!(k.exchange.as_str(), "HOSE" | "HNX" | "UPCOM"));
-    let (mut splits_batch, mut unadj_batch, mut splits_sourced_batch) = if any_vn_candidate {
-        let sb = store
+
+    // Stage 1: Load & consume `splits_batch`, then drop it BEFORE loading `unadj_batch` / `splits_sourced_batch`
+    // so all 3 full-universe OHLCV HashMaps never overlap on the heap (`[P0-08]`).
+    let mut splits_batch = if any_vn_candidate {
+        store
             .load_vn_d1_recent_bars_batch_for_adjustment(
                 min_batch_ts_ms,
                 replay_cutoff_ms,
                 Adjustment::Splits,
             )
-            .unwrap_or_default();
-        let ub = store
-            .load_vn_d1_recent_bars_batch_for_adjustment(
-                min_batch_ts_ms,
-                replay_cutoff_ms,
-                Adjustment::Unadjusted,
-            )
-            .unwrap_or_default();
-        let ssb = store
-            .load_vn_d1_recent_sourced_bars_batch_for_adjustment(
-                min_batch_ts_ms,
-                replay_cutoff_ms,
-                Adjustment::Splits,
-            )
-            .unwrap_or_default();
-        (sb, ub, ssb)
+            .unwrap_or_default()
     } else {
-        (HashMap::new(), HashMap::new(), HashMap::new())
+        HashMap::new()
     };
 
-    let mut universe_series = Vec::with_capacity(candidates.len().min(2_500));
+    struct StagedSplitsCand {
+        sym_key: SymbolKey,
+        description: String,
+        is_vn_ex: bool,
+        raw_splits_len: usize,
+        candles: Vec<Candle>,
+        eff_sg: QmvSectorGroup,
+        eff_sector: QmvSector,
+        eff_mt: QmvMoneyTier,
+    }
+    let mut staged = Vec::with_capacity(candidates.len().min(2_500));
     for (sym_key, description) in candidates.into_iter().take(2_500) {
         let tk_key = sym_key.ticker();
         let is_vn_ex = matches!(sym_key.exchange.as_str(), "HOSE" | "HNX" | "UPCOM");
@@ -960,18 +991,21 @@ fn load_vn_universe_series_items_batch(
                 Err(_) => continue,
             }
         };
+        let raw_splits_len = raw_splits_bars.len();
 
         let mut candles: Vec<Candle> = raw_splits_bars
             .iter()
             .filter(|b| replay_cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
             .map(|b| b.to_core_candle(Interval::D1))
             .collect();
+        drop(raw_splits_bars);
         if candles.len() > 260 {
             candles.drain(..candles.len() - 260);
         }
         if candles.len() < 55 {
             continue;
         }
+        candles.shrink_to_fit();
 
         let sym_up = sym_key.symbol.to_ascii_uppercase();
         let prof_opt = lookup_qmv_profile(&sym_up);
@@ -996,12 +1030,40 @@ fn load_vn_universe_series_items_batch(
         {
             eff_mt = QmvMoneyTier::Dt3;
         }
+        staged.push(StagedSplitsCand {
+            sym_key,
+            description,
+            is_vn_ex,
+            raw_splits_len,
+            candles,
+            eff_sg,
+            eff_sector,
+            eff_mt,
+        });
+    }
+    drop(splits_batch);
 
-        let unadj_series = SeriesKey::new(&sym_key, Interval::D1, Adjustment::Unadjusted);
-        let raw_unadj_bars = if is_vn_ex {
+    let mut unadj_batch = if any_vn_candidate && !staged.is_empty() {
+        store
+            .load_vn_d1_recent_bars_batch_for_adjustment(
+                min_batch_ts_ms,
+                replay_cutoff_ms,
+                Adjustment::Unadjusted,
+            )
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut staged_with_unadj: Vec<(StagedSplitsCand, Vec<Candle>, Vec<SourcedDailyBar>)> =
+        Vec::with_capacity(staged.len());
+    for item in staged {
+        let tk_key = item.sym_key.ticker();
+        let unadj_series = SeriesKey::new(&item.sym_key, Interval::D1, Adjustment::Unadjusted);
+        let raw_unadj_bars = if item.is_vn_ex {
             match unadj_batch.remove(&tk_key) {
                 Some(b) if b.len() >= 260 || min_batch_ts_ms == 0 => b,
-                Some(b) if !b.is_empty() && raw_splits_bars.len() <= b.len() + 5 => b,
+                Some(b) if !b.is_empty() && item.raw_splits_len <= b.len() + 5 => b,
                 Some(b)
                     if store
                         .series_meta(&unadj_series)
@@ -1038,10 +1100,30 @@ fn load_vn_universe_series_items_batch(
                 });
             }
         }
+        drop(raw_unadj_bars);
+        staged_with_unadj.push((item, unadj_candles, unadj_sourced));
+    }
+    drop(unadj_batch);
 
-        let splits_sourced = if is_vn_ex {
+    let mut splits_sourced_batch = if any_vn_candidate && !staged_with_unadj.is_empty() {
+        store
+            .load_vn_d1_recent_sourced_bars_batch_for_adjustment(
+                min_batch_ts_ms,
+                replay_cutoff_ms,
+                Adjustment::Splits,
+            )
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut universe_series = Vec::with_capacity(staged_with_unadj.len());
+    for (item, unadj_candles, unadj_sourced) in staged_with_unadj {
+        let tk_key = item.sym_key.ticker();
+        let series = SeriesKey::new(&item.sym_key, Interval::D1, Adjustment::Splits);
+        let splits_sourced = if item.is_vn_ex {
             match splits_sourced_batch.remove(&tk_key) {
-                Some(mut sb) if sb.len() >= candles.len().min(260) || min_batch_ts_ms == 0 => {
+                Some(mut sb) if sb.len() >= item.candles.len().min(260) || min_batch_ts_ms == 0 => {
                     if let Some(cut) = replay_cutoff_ms {
                         sb.retain(|x| x.timestamp_ms <= cut);
                     }
@@ -1061,17 +1143,18 @@ fn load_vn_universe_series_items_batch(
         };
 
         universe_series.push(UniverseSymbolSeriesItem {
-            sym_key,
-            description,
-            candles,
+            sym_key: item.sym_key,
+            description: item.description,
+            candles: item.candles,
             unadj_candles,
             splits_sourced,
             unadj_sourced,
-            eff_sg,
-            eff_sector,
-            eff_mt,
+            eff_sg: item.eff_sg,
+            eff_sector: item.eff_sector,
+            eff_mt: item.eff_mt,
         });
     }
+    drop(splits_sourced_batch);
     universe_series
 }
 
@@ -1359,18 +1442,13 @@ fn build_universe_snapshot(
                             if let Some(p) = matrix.point_at_with_profile(c_idx, last_idx, profile)
                             {
                                 CompactCatalogPoint {
+                                    float_value: p.float_value.unwrap_or(f64::NAN),
                                     valid: p.quality.is_valid(),
                                     bool_value: p.bool_value,
-                                    float_value: p.float_value,
-                                    dir_short: p.direction.map(SignalDirection::short_label),
+                                    direction: p.direction,
                                 }
                             } else {
-                                CompactCatalogPoint {
-                                    valid: false,
-                                    bool_value: None,
-                                    float_value: None,
-                                    dir_short: None,
-                                }
+                                CompactCatalogPoint::invalid()
                             }
                         })
                         .collect();
@@ -1643,12 +1721,7 @@ fn build_universe_snapshot(
                                 continue;
                             }
                             if candles.len() < entry.warmup_bars {
-                                catalog_points[c_idx] = CompactCatalogPoint {
-                                    valid: false,
-                                    bool_value: None,
-                                    float_value: None,
-                                    dir_short: None,
-                                };
+                                catalog_points[c_idx] = CompactCatalogPoint::invalid();
                                 continue;
                             }
                             let (fired, fv, dir) = match entry.id {
@@ -1700,10 +1773,10 @@ fn build_universe_snapshot(
                                 ),
                             };
                             catalog_points[c_idx] = CompactCatalogPoint {
+                                float_value: fv,
                                 valid: true,
                                 bool_value: Some(fired),
-                                float_value: Some(fv),
-                                dir_short: fired.then(|| dir.short_label()),
+                                direction: fired.then_some(dir),
                             };
                         }
                     }
@@ -1830,7 +1903,7 @@ fn build_universe_snapshot(
                             && y_qmv.is_some_and(|q| q.fresh_within_5_sessions),
                     };
 
-                    let search_haystack_norm = sumi_data::normalize_vi_search_ascii(&format!(
+                    let mut search_haystack_norm = sumi_data::normalize_vi_search_ascii(&format!(
                         "{} {} {} {} {}",
                         sym_key.symbol,
                         base_row.ticker,
@@ -1838,6 +1911,7 @@ fn build_universe_snapshot(
                         eff_sector.code(),
                         base_row.qmv_sector_label,
                     ));
+                    search_haystack_norm.shrink_to_fit();
 
                     local.push(CachedSymbolScanEntry {
                         sym_key: sym_key.clone(),
@@ -1852,6 +1926,8 @@ fn build_universe_snapshot(
                         catalog_points,
                         v4_flipzone_dryup_ready,
                         v4_exit_warning_ready,
+                        qmv_real_reversal_t_plus: !blind_masked
+                            && y_qmv.is_some_and(|q| q.reversal_up_t_plus),
                         base_row,
                     });
                 }
@@ -1864,8 +1940,11 @@ fn build_universe_snapshot(
                 all.extend(part);
             }
         }
+        all.shrink_to_fit();
         all
     });
+    // Explicitly release all `1,500 × 260 × 4` OHLCV bar vectors before caching DTOs (`[P0-08]`)!
+    drop(universe_series);
 
     CachedUniverseSnapshot {
         created_at: Instant::now(),
@@ -2275,13 +2354,32 @@ pub async fn run_stock_screener(
                     analog_epoch,
                     replay_cutoff_ms,
                 ));
+                drop(aux);
                 if let Ok(mut g) = screener_cache_arc.write() {
+                    // Release heavy BCTC/safety intermediate aux_maps once the compact `< 4 MB`
+                    // `CachedUniverseSnapshot` DTO is built, and cap retained watermarks to `<= 2` (`[P0-08]`).
+                    g.aux_maps = None;
                     if let Some(b) = built.pit_breadth_above_sma50_pct {
+                        if g.preserved_pit_breadth.len() >= MAX_CACHED_UNIVERSE_SNAPSHOTS
+                            && !g.preserved_pit_breadth.contains_key(&replay_cutoff_ms)
+                        {
+                            g.preserved_pit_breadth.clear();
+                        }
                         g.preserved_pit_breadth
                             .insert(replay_cutoff_ms, (built.created_at, b));
                     }
-                    if g.universes.len() >= 6 {
-                        g.universes.clear();
+                    if g.universes.len() >= MAX_CACHED_UNIVERSE_SNAPSHOTS
+                        && !g.universes.contains_key(&scope_key)
+                    {
+                        if let Some(oldest_k) = g
+                            .universes
+                            .iter()
+                            .min_by_key(|(_, v)| v.created_at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            g.universes.remove(&oldest_k);
+                        }
+                        g.universes.shrink_to_fit();
                     }
                     g.universes.insert(scope_key, Arc::clone(&built));
                 }
@@ -2508,14 +2606,6 @@ pub async fn run_stock_screener(
         // Stage-2B: Sub-millisecond signal + fundamental + safety filter pass
         let mut bo_cung_hidden_count = 0usize;
         let mut rows: Vec<ScreenerRowDto> = Vec::with_capacity(pre_filtered.len());
-        let aux_for_qmv_rev = if !blind_masked && only_qmv_rev_t_plus {
-            screener_cache_arc
-                .read()
-                .ok()
-                .and_then(|g| g.aux_maps.clone())
-        } else {
-            None
-        };
 
         for entry in pre_filtered {
             let r = &entry.base_row;
@@ -2585,15 +2675,8 @@ pub async fn run_stock_screener(
             if only_money_in_today && !r.qmv_real_money_in_today {
                 continue;
             }
-            if only_qmv_rev_t_plus {
-                let sym_up = entry.sym_key.symbol.to_ascii_uppercase();
-                let rev_ok = aux_for_qmv_rev
-                    .as_ref()
-                    .and_then(|a| a.yumeko_qmv_map.get(&sym_up))
-                    .is_some_and(|q| q.reversal_up_t_plus);
-                if !rev_ok {
-                    continue;
-                }
+            if only_qmv_rev_t_plus && !entry.qmv_real_reversal_t_plus {
+                continue;
             }
             if let Some(lo) = min_qmv_tmc
                 && r.qmv_real_tmc.is_none_or(|v| v < lo)
@@ -2675,7 +2758,7 @@ pub async fn run_stock_screener(
                             if p.bool_value == Some(true) {
                                 if pos == 0 {
                                     selected_signal_value =
-                                        Some(p.dir_short.unwrap_or("ACTIVE").to_owned());
+                                        Some(p.dir_short().unwrap_or("ACTIVE").to_owned());
                                 }
                                 true
                             } else {
@@ -2683,7 +2766,7 @@ pub async fn run_stock_screener(
                             }
                         }
                         SignalOutputType::Float => {
-                            if let Some(fv) = p.float_value.filter(|v| v.is_finite()) {
+                            if let Some(fv) = p.finite_float() {
                                 if pos == 0 {
                                     selected_signal_value = Some(format!("{fv:.1}"));
                                 }
@@ -2981,9 +3064,29 @@ pub async fn prewarm_screener_cache_readonly(app_handle: tauri::AppHandle) {
             analog_epoch,
             None,
         ));
+        drop(aux);
         if let Ok(mut g) = screener_cache_arc.write() {
+            g.aux_maps = None;
             if let Some(b) = built.pit_breadth_above_sma50_pct {
+                if g.preserved_pit_breadth.len() >= MAX_CACHED_UNIVERSE_SNAPSHOTS
+                    && !g.preserved_pit_breadth.contains_key(&None)
+                {
+                    g.preserved_pit_breadth.clear();
+                }
                 g.preserved_pit_breadth.insert(None, (built.created_at, b));
+            }
+            if g.universes.len() >= MAX_CACHED_UNIVERSE_SNAPSHOTS
+                && !g.universes.contains_key(&scope_key)
+            {
+                if let Some(oldest_k) = g
+                    .universes
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    g.universes.remove(&oldest_k);
+                }
+                g.universes.shrink_to_fit();
             }
             g.universes.insert(scope_key, built);
         }

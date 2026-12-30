@@ -13,8 +13,13 @@ import {
   Star,
 } from 'lucide-react'
 import * as api from '../api/tauri'
-import { useWorkspaceStore } from '../store/workspaceStore'
+import {
+  hasPendingActiveTickerEnrich,
+  resolveEffectiveActiveSlotId,
+  useWorkspaceStore,
+} from '../store/workspaceStore'
 import type { Kt01GateVerdict, ResearchExportVerificationDto } from '../types/market'
+import { resolveEffectiveCausalAsOf } from '../utils/indicatorSeriesCache'
 import { isSyntheticFormulaTicker } from '../utils/vnMarket'
 
 function fmtVnd(v: number | null | undefined): string {
@@ -64,18 +69,53 @@ export const YumekoQmvPanel: React.FC = () => {
   const [askingYumeko, setAskingYumeko] = useState(false)
   const requestSeqRef = useRef(0)
 
-  const activePane = panes.find((p) => p.slotId === activeSlotId) ?? panes[0]
+  const uiMode = useWorkspaceStore((s) => s.uiMode)
   const replay = useWorkspaceStore((s) => s.replay)
+  const effSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
+  const activePane = panes.find((p) => p.slotId === effSlotId) ?? panes[0]
+  const effAsOf = resolveEffectiveCausalAsOf(yumekoAsOf, replay)
 
   useEffect(() => {
     const tk = activePane?.ticker
-    if (!tk) return
+    if (!tk || isSyntheticFormulaTicker(tk)) return
     if (tk.startsWith('MÃ ẨN') && !replay?.active) return
+    if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) return
+    const bareSym = (tk.split(':').pop() ?? tk).trim().toUpperCase()
+    const targetKey = `${bareSym}|${effAsOf ?? 'LIVE'}`
+    const loadedAsOf = yumekoContext?.requestedAsOf?.trim() || null
+    const matchesLoaded =
+      Boolean(yumekoContext?.symbol && yumekoContext.symbol.trim().toUpperCase() === bareSym) &&
+      (loadedAsOf ?? 'LIVE') === (effAsOf ?? 'LIVE')
+    if (matchesLoaded || yumekoLoading || hasPendingActiveTickerEnrich(targetKey)) {
+      return
+    }
     const seq = ++requestSeqRef.current
-    void loadYumekoForActiveTicker().finally(() => {
+    const timer = setTimeout(() => {
       if (seq !== requestSeqRef.current) return
-    })
-  }, [activePane?.ticker, yumekoAsOf, replay?.active, loadYumekoForActiveTicker])
+      const cur = useWorkspaceStore.getState()
+      const curLoadedAsOf = cur.yumekoContext?.requestedAsOf?.trim() || null
+      const curMatches =
+        Boolean(cur.yumekoContext?.symbol && cur.yumekoContext.symbol.trim().toUpperCase() === bareSym) &&
+        (curLoadedAsOf ?? 'LIVE') === (effAsOf ?? 'LIVE')
+      if (curMatches || cur.yumekoLoading || hasPendingActiveTickerEnrich()) {
+        return
+      }
+      void loadYumekoForActiveTicker()
+    }, 24)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [
+    activePane?.ticker,
+    effAsOf,
+    yumekoContext?.symbol,
+    yumekoContext?.requestedAsOf,
+    yumekoLoading,
+    replay?.active,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
+    loadYumekoForActiveTicker,
+  ])
 
   const handleAskYumekoAi = async () => {
     if (askingYumeko || !activePane || isSyntheticFormulaTicker(activePane.ticker)) return

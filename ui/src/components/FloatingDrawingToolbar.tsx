@@ -1,17 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { BellPlus, Calculator, Copy, GripVertical, Lock, Trash2, Type, Unlock } from 'lucide-react'
+import type { DrawingLineStyleKind, SelectedDrawingState } from '../types/market'
 
-export type DrawingLineStyleKind = 'solid' | 'dashed' | 'dotted'
-
-export interface SelectedDrawingState {
-  id: string
-  name: string
-  color: string
-  size: number
-  lineStyle: DrawingLineStyleKind
-  lock: boolean
-  text?: string
-}
+export type { DrawingLineStyleKind, SelectedDrawingState }
 
 interface FloatingDrawingToolbarProps {
   selected: SelectedDrawingState

@@ -106,7 +106,8 @@ pub use storage::{
     StoreStats, VnFreshnessSummary, canonical_vn_fye_month, compute_pit_public_visible_ts_ms,
     compute_pit_public_visible_ts_ms_with_fye, compute_pit_public_visible_ts_ms_with_fye_and_auth,
     compute_tt96_public_visible_date, encode_sqlite_file_uri_immutable,
-    is_vndirect_db_migration_ts_ms, local_market_write_epoch, open_sqlite_readonly_zero_mutation,
+    is_vndirect_db_migration_ts_ms, load_full_pit_quarterly_fundamentals_for_symbols,
+    local_market_write_epoch, open_sqlite_readonly_zero_mutation,
 };
 pub use tradingview_feed::{TradingViewConfig, TradingViewFeed};
 pub use types::{
@@ -124,6 +125,7 @@ pub use types::{
 /// Required because `reqwest` (`0.12`) activates `rustls/ring` while `tradingview-rs` activates
 /// `rustls/aws-lc-rs`; without an explicit default provider, `rustls 0.23` panics at runtime
 /// whenever an HTTPS/WSS client initializes TLS.
+#[allow(deprecated)]
 pub fn ensure_rustls_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {

@@ -4,13 +4,30 @@ import {
   type Indicator,
   type IndicatorTemplate,
   type IndicatorTooltipData,
+  type KLineData,
   type TooltipLegend,
 } from 'klinecharts'
-import { SUMI_BUILTIN_OVERRIDES, SUMI_CUSTOM_INDICATORS } from './customIndicators'
+import {
+  getActiveCausalAsOf,
+  getFundamentalsCache,
+  getQmvRealSeriesCache,
+} from '../../utils/indicatorSeriesCache'
+import {
+  SUMI_BUILTIN_OVERRIDES,
+  SUMI_CUSTOM_INDICATORS,
+  getVnindexBenchmarkRevision,
+} from './customIndicators'
 import { WAVE4_FUNDAMENTAL_INDICATORS } from './fundamentalIndicators'
 import { M2_UNIFIED_QMV_PA_INDICATORS } from './qmvPaUnifiedIndicators'
 import { YUMEKO_REAL_INDICATORS } from './qmvRealIndicators'
-import { SUMI_V4_SIGNATURE_INDICATORS } from './sumiV4SignatureIndicators'
+import {
+  SUMI_V4_SIGNATURE_INDICATORS,
+  computeSumiV4SignatureTs,
+  isActionableSumiV4BuySignal,
+  type SumiV4ExtendData,
+  type SumiV4FlowChartPt,
+  type SumiV4PaChartPt,
+} from './sumiV4SignatureIndicators'
 import { WAVE3_INDICATORS } from './wave3Indicators'
 import {
   beginIndicatorPaneDraw,
@@ -264,26 +281,182 @@ function extractIndicatorTooltipFeatures(indicator: Indicator<unknown>): never[]
   )
 }
 
+// ─── Gate-7-Safe Indicator `calc()` Input-Signature Memoizer (`0-byte` diff on `sumiV4SignatureIndicators.ts`!) ───
+
+const MAX_SHARED_V4_SIG_CACHE_ENTRIES = 12
+const MAX_INSTANCE_CALC_CACHE_ENTRIES = 24
+
+const externalCacheRefIds = new WeakMap<object, number>()
+let nextExternalCacheRefId = 1
+const sharedSumiV4SigCache = new Map<string, SumiV4PaChartPt[]>()
+const allInstanceCalcCaches: Array<Map<string, unknown>> = []
+
+function getExternalObjectStamp(obj: object | null | undefined): number {
+  if (!obj) return 0
+  let id = externalCacheRefIds.get(obj)
+  if (id === undefined) {
+    id = nextExternalCacheRefId++
+    externalCacheRefIds.set(obj, id)
+  }
+  return id
+}
+
+export function clearIndicatorCalcMemoCaches(): void {
+  sharedSumiV4SigCache.clear()
+  for (const m of allInstanceCalcCaches) {
+    m.clear()
+  }
+}
+
+interface IndicatorExtendSignatureFields {
+  calcRev?: unknown
+  ticker?: unknown
+  interval?: unknown
+  isBlindDrill?: unknown
+  replayCursorMs?: unknown
+  asOf?: unknown
+  nonce?: unknown
+  slotId?: unknown
+}
+
+function buildIndicatorCalcKeys<D, C, E>(
+  dataList: KLineData[],
+  indicator: Indicator<D, C, E>,
+): { v4SharedKey: string; fullCalcKey: string; ext: IndicatorExtendSignatureFields } {
+  const n = dataList.length
+  const first = n > 0 ? dataList[0] : undefined
+  const mid = n > 0 ? dataList[n >> 1] : undefined
+  const last = n > 0 ? dataList[n - 1] : undefined
+  const ext = ((indicator.extendData as IndicatorExtendSignatureFields | null | undefined) ??
+    {}) as IndicatorExtendSignatureFields
+  const rawTicker = typeof ext.ticker === 'string' ? ext.ticker.trim() : ''
+  const activeAsOf = getActiveCausalAsOf()
+  const effAsOf = typeof ext.asOf === 'string' ? ext.asOf : activeAsOf
+  const qmvStamp = rawTicker
+    ? getExternalObjectStamp(getQmvRealSeriesCache(rawTicker, effAsOf))
+    : 0
+  const fundaStamp = rawTicker
+    ? getExternalObjectStamp(getFundamentalsCache(rawTicker, effAsOf))
+    : 0
+  const benchRev = getVnindexBenchmarkRevision()
+
+  const v4SharedKey = `${n}|${first?.timestamp ?? 0}|${first?.close ?? 0}|${mid?.close ?? 0}|${last?.timestamp ?? 0}|${last?.open ?? 0}|${last?.high ?? 0}|${last?.low ?? 0}|${last?.close ?? 0}|${last?.volume ?? 0}|${String(ext.calcRev ?? '')}|${rawTicker}|${String(ext.interval ?? '')}|${ext.isBlindDrill ? 1 : 0}|${String(ext.replayCursorMs ?? '')}|${String(ext.asOf ?? '')}|${activeAsOf ?? 'LIVE'}|${qmvStamp}`
+  const fullCalcKey = `${v4SharedKey}|${JSON.stringify(indicator.calcParams ?? [])}|${String(ext.nonce ?? '')}|${String(ext.slotId ?? '')}|${fundaStamp}|${benchRev}`
+  return { v4SharedKey, fullCalcKey, ext }
+}
+
+function getOrComputeSharedSumiV4Signature(
+  v4SharedKey: string,
+  dataList: KLineData[],
+  ext: SumiV4ExtendData,
+  directCompute?: () => SumiV4PaChartPt[],
+): SumiV4PaChartPt[] {
+  const hit = sharedSumiV4SigCache.get(v4SharedKey)
+  if (hit !== undefined) {
+    return hit
+  }
+  const computed = directCompute ? directCompute() : computeSumiV4SignatureTs(dataList, ext)
+  if (sharedSumiV4SigCache.size >= MAX_SHARED_V4_SIG_CACHE_ENTRIES) {
+    const oldest = sharedSumiV4SigCache.keys().next().value
+    if (oldest !== undefined) {
+      sharedSumiV4SigCache.delete(oldest)
+    }
+  }
+  sharedSumiV4SigCache.set(v4SharedKey, computed)
+  return computed
+}
+
+function projectSumiV4SignatureToFlowPoints(sig: readonly SumiV4PaChartPt[]): SumiV4FlowChartPt[] {
+  const out = new Array<SumiV4FlowChartPt>(sig.length)
+  for (let i = 0; i < sig.length; i++) {
+    const pt = sig[i]!
+    out[i] = {
+      tmc: pt.tmc,
+      tma20: pt.tma20,
+      tma50: pt.tma50,
+      em03: pt.em03,
+      em05: pt.em05,
+      mpicpV4: pt.mpicpV4,
+      rs20VsVnindexPct: pt.rs20VsVnindexPct,
+      priorityScore: pt.priorityScore,
+      bbProvenance: pt.bbProvenance,
+      bbStatus: pt.bbStatus,
+      supplyDryupBull: pt.supplyDryupBull,
+      stealthAccumulation: pt.stealthAccumulation,
+      retailFomoVeto: pt.retailFomoVeto,
+      demandConfirmPulse:
+        isActionableSumiV4BuySignal(pt.buySignal) || (pt.em03 > 0 && pt.rvol5 >= 1.25),
+      climaxWarn: pt.exitSignal === 'christmas_tree_climax' || pt.retailFomoVeto,
+    }
+  }
+  return out
+}
+
 /**
  * Gate-7-Safe Indicator Presentation Adapter (`0-byte` diff on `sumiV4SignatureIndicators.ts`!):
- * 1. Attaches `shouldUpdate` checking `extendData.calcRev` / `ticker` / `nonce` + `styles.tooltip.features`.
- * 2. Forwards `indicator.styles.tooltip.features` (`[👁][⚙][✕]` & slashed-eye state) across all registered indicators.
- * 3. Suppresses sub-pane custom `draw()` clutter when collapsed to a `22px` title strip (`bounding.height <= 26`).
- * 4. Adapts `SUMI_V4_FLOW_PULSE` provenance text (`"BB Gốc"`) and HUD pill geometry so row-1 legends and
+ * 1. Memoizes `calc(dataList, indicator)` per indicator instance by full bar/param/`extendData`/cache signature
+ *    AND shares single-compute `computeSumiV4SignatureTs` between `SUMI_V4_PA_STRUCTURE` & `SUMI_V4_FLOW_PULSE`.
+ * 2. Attaches `shouldUpdate` checking `extendData.calcRev` / `ticker` / `nonce` + `styles.tooltip.features`.
+ * 3. Forwards `indicator.styles.tooltip.features` (`[👁][⚙][✕]` & slashed-eye state) across all registered indicators.
+ * 4. Suppresses sub-pane custom `draw()` clutter when collapsed to a `22px` title strip (`bounding.height <= 26`).
+ * 5. Adapts `SUMI_V4_FLOW_PULSE` provenance text (`"BB Gốc"`) and HUD pill geometry so row-1 legends and
  *    top-right `[↑][↓][⌄][⤢][✕]` window controls have `0.0%` collision across `320px..2560px` viewports.
  */
-export function wrapIndicatorPresentationAdapter<D = unknown>(
-  tpl: IndicatorTemplate<D>,
-): IndicatorTemplate<D> {
+export function wrapIndicatorPresentationAdapter<D = unknown, C = unknown, E = unknown>(
+  tpl: IndicatorTemplate<D, C, E>,
+): IndicatorTemplate<D, C, E> {
+  const origCalc = tpl.calc
   const origShouldUpdate = tpl.shouldUpdate
   const origCreateTooltip = tpl.createTooltipDataSource
   const origDraw = tpl.draw
   const isSubPaneSeries = tpl.series !== 'price'
   const isSumiV4Flow = tpl.name === 'SUMI_V4_FLOW_PULSE'
   const isSumiV4PaStructure = tpl.name === 'SUMI_V4_PA_STRUCTURE'
+  const instanceCalcCache = new Map<string, { key: string; result: D[] }>()
+  allInstanceCalcCaches.push(instanceCalcCache)
+
+  const memoizedCalc: IndicatorTemplate<D, C, E>['calc'] = (dataList, indicator) => {
+    const instanceId = `${indicator.paneId ?? ''}:${(indicator as { id?: string }).id ?? tpl.name}`
+    const { v4SharedKey, fullCalcKey, ext } = buildIndicatorCalcKeys(dataList, indicator)
+    const cached = instanceCalcCache.get(instanceId)
+    if (cached !== undefined && cached.key === fullCalcKey) {
+      return cached.result
+    }
+
+    let computed: D[] | Promise<D[]>
+    if (isSumiV4PaStructure) {
+      computed = getOrComputeSharedSumiV4Signature(
+        v4SharedKey,
+        dataList,
+        ext as SumiV4ExtendData,
+        () => origCalc(dataList, indicator) as unknown as SumiV4PaChartPt[],
+      ) as unknown as D[]
+    } else if (isSumiV4Flow) {
+      const sig = getOrComputeSharedSumiV4Signature(
+        v4SharedKey,
+        dataList,
+        ext as SumiV4ExtendData,
+      )
+      computed = projectSumiV4SignatureToFlowPoints(sig) as unknown as D[]
+    } else {
+      computed = origCalc(dataList, indicator)
+    }
+
+    if (Array.isArray(computed)) {
+      if (instanceCalcCache.size >= MAX_INSTANCE_CALC_CACHE_ENTRIES && !instanceCalcCache.has(instanceId)) {
+        const oldestKey = instanceCalcCache.keys().next().value
+        if (oldestKey !== undefined) {
+          instanceCalcCache.delete(oldestKey)
+        }
+      }
+      instanceCalcCache.set(instanceId, { key: fullCalcKey, result: computed })
+    }
+    return computed
+  }
 
   return {
     ...tpl,
+    calc: memoizedCalc,
     shouldUpdate: (prev, current) => {
       const prevExt = prev.extendData as
         | { calcRev?: unknown; ticker?: unknown; nonce?: unknown }

@@ -231,6 +231,7 @@ function extractTooltipFeatures<D>(indicator: Indicator<D>): TooltipFeatureStyle
 // Module-level VNINDEX benchmark daily close cache (keyed by ICT trading day index `floor((ts + 7h)/86400s)`)
 const vnindexCloseByIctDay = new Map<number, number>()
 const vnindexSortedDays: Array<{ dayKey: number; close: number }> = []
+let vnindexBenchmarkRevision = 0
 
 function ictDayKey(timestampMs: number): number {
   return Math.floor((timestampMs + 7 * 3_600_000) / 86_400_000)
@@ -250,6 +251,11 @@ export function setVnindexBenchmarkBars(bars: KLineData[]): void {
   for (const dk of keys) {
     vnindexSortedDays.push({ dayKey: dk, close: vnindexCloseByIctDay.get(dk)! })
   }
+  vnindexBenchmarkRevision += 1
+}
+
+export function getVnindexBenchmarkRevision(): number {
+  return vnindexBenchmarkRevision
 }
 
 export function hasVnindexBenchmarkBars(): boolean {
@@ -790,6 +796,154 @@ export const rsVnindexIndicator: IndicatorTemplate<RsVnindexPoint, number> = {
   },
 }
 
+export const MAX_VRVP_PROFILE_BARS = 1500
+const EMPTY_VRVP_POINT: VrvpPoint = Object.freeze({})
+const MAX_VRVP_CACHE_ENTRIES = 16
+
+export interface VrvpProfileResult {
+  from: number
+  to: number
+  bins: number
+  lo: number
+  hi: number
+  step: number
+  upVol: Float64Array
+  dnVol: Float64Array
+  totBins: Float64Array
+  maxBinVol: number
+  pocBin: number
+  loVa: number
+  hiVa: number
+  pocPrice: number
+  vahPrice: number
+  valPrice: number
+}
+
+const vrvpProfileCache = new Map<string, VrvpProfileResult>()
+
+export function computeVrvpProfile(
+  dataList: readonly KLineData[],
+  rawFrom: number,
+  rawTo: number,
+  rawBins = 24,
+): VrvpProfileResult | null {
+  const n = dataList.length
+  if (n === 0) return null
+  const to = Math.min(n - 1, Math.floor(rawTo))
+  const clampedRawFrom = Math.max(0, Math.floor(rawFrom))
+  const from = Math.max(clampedRawFrom, to - MAX_VRVP_PROFILE_BARS + 1)
+  if (to < from) return null
+
+  const bins = Math.max(8, Math.min(64, Math.round(rawBins || 24)))
+  const bFrom = dataList[from]!
+  const bTo = dataList[to]!
+  const cacheKey = `${n}|${from}|${to}|${bins}|${bFrom.timestamp}|${bFrom.close}|${bTo.timestamp}|${bTo.high}|${bTo.low}|${bTo.close}|${bTo.volume ?? 0}`
+  const cached = vrvpProfileCache.get(cacheKey)
+  if (cached) {
+    return cached
+  }
+
+  let lo = Infinity
+  let hi = -Infinity
+  for (let i = from; i <= to; i++) {
+    const b = dataList[i]!
+    if (b.low < lo) lo = b.low
+    if (b.high > hi) hi = b.high
+  }
+  const span = hi - lo
+  if (!Number.isFinite(span) || span <= 0) return null
+
+  const step = span / bins
+  const invStep = 1 / step
+  const upVol = new Float64Array(bins)
+  const dnVol = new Float64Array(bins)
+
+  for (let i = from; i <= to; i++) {
+    const b = dataList[i]!
+    const rawV = b.volume
+    const vol = typeof rawV === 'number' && Number.isFinite(rawV) && rawV > 0 ? rawV : 0
+    if (vol <= 0) continue
+    const isUp = b.close >= b.open
+    let startBin = Math.floor((b.low - lo) * invStep)
+    if (startBin < 0) startBin = 0
+    else if (startBin >= bins) startBin = bins - 1
+    let endBin = Math.floor((b.high - lo) * invStep)
+    if (endBin < startBin) endBin = startBin
+    else if (endBin >= bins) endBin = bins - 1
+    const share = vol / (endBin - startBin + 1)
+    if (isUp) {
+      for (let k = startBin; k <= endBin; k++) {
+        upVol[k] += share
+      }
+    } else {
+      for (let k = startBin; k <= endBin; k++) {
+        dnVol[k] += share
+      }
+    }
+  }
+
+  let maxBinVol = 0
+  let pocBin = 0
+  let totalVolAll = 0
+  const totBins = new Float64Array(bins)
+  for (let k = 0; k < bins; k++) {
+    const tot = upVol[k] + dnVol[k]
+    totBins[k] = tot
+    totalVolAll += tot
+    if (tot > maxBinVol) {
+      maxBinVol = tot
+      pocBin = k
+    }
+  }
+  if (maxBinVol <= 0) return null
+
+  // Compute 70% Value Area (`VAH` / `VAL`) via symmetrical outward expansion from POC (matches `sumi-core`)
+  const vaTarget = totalVolAll * 0.7
+  let vaSum = totBins[pocBin]
+  let loVa = pocBin
+  let hiVa = pocBin
+  while (vaSum < vaTarget && (loVa > 0 || hiVa < bins - 1)) {
+    const upNext = hiVa + 1 < bins ? totBins[hiVa + 1] : -1
+    const dnNext = loVa > 0 ? totBins[loVa - 1] : -1
+    if (upNext >= dnNext && hiVa + 1 < bins) {
+      hiVa++
+      vaSum += totBins[hiVa]
+    } else if (loVa > 0) {
+      loVa--
+      vaSum += totBins[loVa]
+    } else {
+      break
+    }
+  }
+
+  const profile: VrvpProfileResult = {
+    from,
+    to,
+    bins,
+    lo,
+    hi,
+    step,
+    upVol,
+    dnVol,
+    totBins,
+    maxBinVol,
+    pocBin,
+    loVa,
+    hiVa,
+    pocPrice: lo + (pocBin + 0.5) * step,
+    vahPrice: lo + (hiVa + 1) * step,
+    valPrice: lo + loVa * step,
+  }
+  if (vrvpProfileCache.size >= MAX_VRVP_CACHE_ENTRIES) {
+    const oldestKey = vrvpProfileCache.keys().next().value
+    if (oldestKey !== undefined) {
+      vrvpProfileCache.delete(oldestKey)
+    }
+  }
+  vrvpProfileCache.set(cacheKey, profile)
+  return profile
+}
+
 /**
  * Visible-Range Volume Profile (`VRVP`) + Point of Control (`POC`) overlaid on the main price pane.
  * Helps QMV traders immediately identify hard support/resistance congestion zones (`KT01`).
@@ -800,81 +954,33 @@ export const vrvpIndicator: IndicatorTemplate<VrvpPoint, number> = {
   series: 'price',
   calcParams: [24],
   figures: [],
-  calc: (dataList) => dataList.map(() => ({})),
+  calc: (dataList) => new Array<VrvpPoint>(dataList.length).fill(EMPTY_VRVP_POINT),
   draw: ({ ctx, chart, indicator, bounding, yAxis }) => {
     const dataList = chart.getDataList()
-    const n = dataList.length
-    if (n === 0) return false
+    if (dataList.length === 0) return false
     const range = chart.getVisibleRange()
-    const from = Math.max(0, range.from)
-    const to = Math.min(n - 1, range.to)
-    if (to < from) return false
+    const profile = computeVrvpProfile(
+      dataList,
+      range.from,
+      range.to,
+      indicator.calcParams[0] ?? 24,
+    )
+    if (!profile) return false
 
-    const bins = Math.max(8, Math.min(64, Math.round(indicator.calcParams[0] ?? 24)))
-    let lo = Infinity
-    let hi = -Infinity
-    for (let i = from; i <= to; i++) {
-      const b = dataList[i]
-      if (b.low < lo) lo = b.low
-      if (b.high > hi) hi = b.high
-    }
-    const span = hi - lo
-    if (!Number.isFinite(span) || span <= 0) return false
-
-    const step = span / bins
-    const upVol = new Float64Array(bins)
-    const dnVol = new Float64Array(bins)
-
-    for (let i = from; i <= to; i++) {
-      const b = dataList[i]
-      const vol = Number.isFinite(b.volume) && (b.volume ?? 0) > 0 ? b.volume! : 0
-      if (vol <= 0) continue
-      const isUp = b.close >= b.open
-      const startBin = Math.max(0, Math.min(bins - 1, Math.floor((b.low - lo) / step)))
-      const endBin = Math.max(startBin, Math.min(bins - 1, Math.floor((b.high - lo) / step)))
-      const share = vol / (endBin - startBin + 1)
-      for (let k = startBin; k <= endBin; k++) {
-        if (isUp) upVol[k] += share
-        else dnVol[k] += share
-      }
-    }
-
-    let maxBinVol = 0
-    let pocBin = 0
-    let totalVolAll = 0
-    const totBins = new Float64Array(bins)
-    for (let k = 0; k < bins; k++) {
-      const tot = upVol[k] + dnVol[k]
-      totBins[k] = tot
-      totalVolAll += tot
-      if (tot > maxBinVol) {
-        maxBinVol = tot
-        pocBin = k
-      }
-    }
-    if (maxBinVol <= 0) return false
-
-    // Compute 70% Value Area (`VAH` / `VAL`) via symmetrical outward expansion from POC (matches `sumi-core`)
-    const vaTarget = totalVolAll * 0.7
-    let vaSum = totBins[pocBin]
-    let loVa = pocBin
-    let hiVa = pocBin
-    while (vaSum < vaTarget && (loVa > 0 || hiVa < bins - 1)) {
-      const upNext = hiVa + 1 < bins ? totBins[hiVa + 1] : -1
-      const dnNext = loVa > 0 ? totBins[loVa - 1] : -1
-      if (upNext >= dnNext && hiVa + 1 < bins) {
-        hiVa++
-        vaSum += totBins[hiVa]
-      } else if (loVa > 0) {
-        loVa--
-        vaSum += totBins[loVa]
-      } else {
-        break
-      }
-    }
-
-    const vahPrice = lo + (hiVa + 1) * step
-    const valPrice = lo + loVa * step
+    const {
+      bins,
+      lo,
+      step,
+      upVol,
+      totBins,
+      maxBinVol,
+      pocBin,
+      loVa,
+      hiVa,
+      pocPrice,
+      vahPrice,
+      valPrice,
+    } = profile
     const yVah = yAxis.convertToPixel(vahPrice)
     const yVal = yAxis.convertToPixel(valPrice)
 
@@ -928,7 +1034,6 @@ export const vrvpIndicator: IndicatorTemplate<VrvpPoint, number> = {
     ctx.stroke()
 
     // Point of Control (POC) horizontal reference line
-    const pocPrice = lo + (pocBin + 0.5) * step
     const yPoc = yAxis.convertToPixel(pocPrice)
     ctx.beginPath()
     ctx.setLineDash([5, 4])

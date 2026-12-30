@@ -13,17 +13,12 @@ import {
   TrendingUp,
 } from 'lucide-react'
 
+import type { ChartContextMenuState } from '../types/market'
+
+export type { ChartContextMenuState }
+
 const useIsomorphicLayoutEffect =
   typeof window !== 'undefined' ? useLayoutEffect : useEffect
-
-export interface ChartContextMenuState {
-  x: number
-  y: number
-  price: number | null
-  timestamp: number | null
-  priceLabel: string
-  hasSelectedDrawing: boolean
-}
 
 interface ChartContextMenuProps {
   menu: ChartContextMenuState

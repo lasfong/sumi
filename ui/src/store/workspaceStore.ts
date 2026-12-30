@@ -694,11 +694,27 @@ const inFlightFundamentalsByKey = new Map<string, Promise<SymbolFundamentalsResp
 let yumekoRequestSeq = 0
 let brokerRequestSeq = 0
 let pendingBarsRefreshedTimer: ReturnType<typeof setTimeout> | null = null
+let pendingActiveTickerEnrichTimer: ReturnType<typeof setTimeout> | null = null
+let pendingActiveTickerEnrichTargetKey: string | null = null
 let startupMiniSyncTimer: number | null = null
 let startupScreenerPrewarmTimer: number | null = null
 let autonomousPostAtcSettleInFlight = false
 const pendingBarsRefreshedTickers = new Set<string>()
 const pendingBarsRefreshedResolvers: Array<() => void> = []
+
+export function cancelPendingActiveTickerEnrichment(): void {
+  if (pendingActiveTickerEnrichTimer !== null) {
+    clearTimeout(pendingActiveTickerEnrichTimer)
+    pendingActiveTickerEnrichTimer = null
+  }
+  pendingActiveTickerEnrichTargetKey = null
+}
+
+export function hasPendingActiveTickerEnrich(targetKey?: string | null): boolean {
+  if (pendingActiveTickerEnrichTimer === null) return false
+  if (!targetKey) return true
+  return pendingActiveTickerEnrichTargetKey === targetKey
+}
 
 /**
  * Resolves the effective active chart slot across all 3 workspaces (`🧭 Hôm Nay`, `📈 Phân Tích`, `🧪 Luyện Tập`)
@@ -1084,8 +1100,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (activeRep?.active && nextPane && nextPane.ticker.toUpperCase() === activeRep.ticker.toUpperCase()) {
       return
     }
-    void get().refreshBroker()
-    void get().loadYumekoForActiveTicker()
+    if (nextPane) {
+      cancelPendingActiveTickerEnrichment()
+      const cleanExpected = nextPane.ticker.trim().toUpperCase()
+      const bareExpected = (cleanExpected.split(':').pop() ?? cleanExpected).trim()
+      const effAsOf = resolveEffectiveCausalAsOf(get().yumekoAsOf, get().replay)
+      pendingActiveTickerEnrichTargetKey = `${bareExpected}|${effAsOf ?? 'LIVE'}`
+      ++yumekoRequestSeq
+      ++brokerRequestSeq
+      pendingActiveTickerEnrichTimer = setTimeout(() => {
+        pendingActiveTickerEnrichTimer = null
+        pendingActiveTickerEnrichTargetKey = null
+        const live = get()
+        const effSlot = resolveEffectiveActiveSlotId(live)
+        const curPane = live.panes.find((p) => p.slotId === effSlot) ?? live.panes[0]
+        if (!curPane || curPane.ticker.trim().toUpperCase() !== cleanExpected) return
+        void live.refreshBroker()
+        void live.loadYumekoForActiveTicker()
+      }, 16)
+    }
   },
 
   setActiveTicker: (ticker, slotId) => {
@@ -1118,8 +1151,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (syncSymbol) {
       void api.broadcastSyncEvent('sumi:sync_symbol', { ticker })
     }
-    void get().refreshBroker()
-    void get().loadYumekoForActiveTicker()
+    const effActiveSlotAfter = resolveEffectiveActiveSlotId(get())
+    if (syncSymbol || targetSlot === effActiveSlotAfter) {
+      cancelPendingActiveTickerEnrichment()
+      const cleanExpected = ticker.trim().toUpperCase()
+      const bareExpected = (cleanExpected.split(':').pop() ?? cleanExpected).trim()
+      const effAsOf = resolveEffectiveCausalAsOf(get().yumekoAsOf, get().replay)
+      pendingActiveTickerEnrichTargetKey = `${bareExpected}|${effAsOf ?? 'LIVE'}`
+      ++yumekoRequestSeq
+      ++brokerRequestSeq
+      pendingActiveTickerEnrichTimer = setTimeout(() => {
+        pendingActiveTickerEnrichTimer = null
+        pendingActiveTickerEnrichTargetKey = null
+        const live = get()
+        const effSlot = resolveEffectiveActiveSlotId(live)
+        const curPane = live.panes.find((p) => p.slotId === effSlot) ?? live.panes[0]
+        if (!curPane || curPane.ticker.trim().toUpperCase() !== cleanExpected) return
+        void live.refreshBroker()
+        void live.loadYumekoForActiveTicker()
+      }, 16)
+    }
   },
 
   setActiveInterval: (interval, slotId) => {
@@ -1804,6 +1855,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   loadYumekoForActiveTicker: async () => {
+    cancelPendingActiveTickerEnrichment()
     const state = get()
     const effSlot = resolveEffectiveActiveSlotId(state)
     const activePane = state.panes.find((p) => p.slotId === effSlot) ?? state.panes[0]

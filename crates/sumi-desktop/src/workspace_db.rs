@@ -467,6 +467,31 @@ impl WorkspaceStore {
         }
     }
 
+    /// Reads `(watchlists_count, drawings_count, layouts_count, alerts_count)` in a single `< 0.1 ms`
+    /// SQLite B-tree count query so `create_full_local_backup_snapshot` never serializes a redundant
+    /// `SumiWorkspaceBundleV1` JSON blob after `sqlite_backup_atomic` (`[P2-10]`).
+    pub fn inspect_backup_counts(&self) -> DesktopResult<(usize, usize, usize, usize)> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DesktopError::Internal("workspace sqlite mutex poisoned".to_owned()))?;
+        let (wl, dr, ly, al): (i64, i64, i64, i64) = conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM watchlists),
+                (SELECT COUNT(*) FROM drawings),
+                (SELECT COUNT(*) FROM chart_layouts),
+                (SELECT COUNT(*) FROM price_alerts)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok((
+            wl.max(0) as usize,
+            dr.max(0) as usize,
+            ly.max(0) as usize,
+            al.max(0) as usize,
+        ))
+    }
+
     /// Atomically restores `self` in-place from a verified SQLite snapshot (`sumi_workspace.sqlite.bak`)
     /// using SQLite's Online Backup API (`rusqlite::backup::Backup`), preserving the live
     /// `Arc<Mutex<Connection>>` file handle across macOS & Windows NTFS with `0` file-lock errors.

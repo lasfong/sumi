@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import * as api from '../../api/tauri'
 import { useWorkspaceStore } from '../../store/workspaceStore'
-import { matchesViQuery } from '../../utils/vnMarket'
+import { normalizeViSearch } from '../../utils/vnMarket'
 import type {
   MarketTacticalPhaseSnapshotDto,
   ScreenerExchangeFilter,
@@ -51,6 +51,92 @@ export type SumiV4QuickPresetMode =
   | 'exit_warning'
 
 export const SCREENER_LAST_FILTER_STORAGE_KEY = 'sumi_screener_last_filter_v45'
+
+export const SCREENER_ROW_HEIGHT_PX = 32
+export const SCREENER_OVERSCAN_ROWS = 10
+export const SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX = 384
+
+export type IndexedScreenerRow = ScreenerRowDto & {
+  readonly _searchKey: string
+}
+
+export interface ScreenerVirtualWindow {
+  startIdx: number
+  endIdx: number
+  topPadPx: number
+  bottomPadPx: number
+}
+
+export function buildScreenerRowSearchKey(
+  row: Pick<
+    ScreenerRowDto,
+    'ticker' | 'symbol' | 'description' | 'qmvSectorLabel' | 'moneyTier'
+  >,
+): string {
+  return normalizeViSearch(
+    [row.ticker, row.symbol, row.description, row.qmvSectorLabel, row.moneyTier]
+      .filter(Boolean)
+      .join(' '),
+  )
+}
+
+export function tokenizeScreenerSearchQuery(rawQuery: string | null | undefined): string[] {
+  const qNorm = normalizeViSearch(rawQuery)
+  return qNorm ? qNorm.split(/\s+/).filter(Boolean) : []
+}
+
+export function matchesPrecomputedScreenerSearchKey(
+  searchKey: string,
+  queryTokens: readonly string[],
+): boolean {
+  if (queryTokens.length === 0) return true
+  return queryTokens.every((tok) => searchKey.includes(tok))
+}
+
+export function computeScreenerVirtualWindow(params: {
+  totalRows: number
+  scrollTop: number
+  viewportHeight: number
+  rowHeightPx?: number
+  overscanRows?: number
+}): ScreenerVirtualWindow {
+  const totalRows = Math.max(0, Math.floor(params.totalRows))
+  if (totalRows === 0) {
+    return { startIdx: 0, endIdx: 0, topPadPx: 0, bottomPadPx: 0 }
+  }
+  const rowH =
+    typeof params.rowHeightPx === 'number' && params.rowHeightPx > 0
+      ? params.rowHeightPx
+      : SCREENER_ROW_HEIGHT_PX
+  const overscan =
+    typeof params.overscanRows === 'number' && params.overscanRows >= 0
+      ? Math.floor(params.overscanRows)
+      : SCREENER_OVERSCAN_ROWS
+  const effViewportH =
+    typeof params.viewportHeight === 'number' &&
+    Number.isFinite(params.viewportHeight) &&
+    params.viewportHeight > 0
+      ? params.viewportHeight
+      : SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX
+  const maxScrollTop = Math.max(0, totalRows * rowH - effViewportH)
+  const clampedScrollTop = Math.max(
+    0,
+    Math.min(Number.isFinite(params.scrollTop) ? params.scrollTop : 0, maxScrollTop),
+  )
+  const visibleCount = Math.max(1, Math.ceil(effViewportH / rowH))
+  const rawFirst = Math.max(0, Math.floor(clampedScrollTop / rowH))
+  const startIdx = Math.max(0, rawFirst - overscan)
+  const endIdx = Math.min(
+    totalRows,
+    Math.max(
+      startIdx + visibleCount + overscan * 2,
+      Math.ceil((clampedScrollTop + effViewportH) / rowH) + overscan,
+    ),
+  )
+  const topPadPx = startIdx * rowH
+  const bottomPadPx = Math.max(0, (totalRows - endIdx) * rowH)
+  return { startIdx, endIdx, topPadPx, bottomPadPx }
+}
 
 export interface PersistedScreenerFilterV45 {
   exchangeFilter: ScreenerExchangeFilter
@@ -483,7 +569,13 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
   const [sortCol, setSortCol] = useState<SortKey>('nativeBbPriorityScore')
   const [sortDir, setSortDir] = useState<'ascending' | 'descending'>('descending')
   const [liveStatus, setLiveStatus] = useState('')
-  const [renderLimit, setRenderLimit] = useState(80)
+  const [viewportHeight, setViewportHeight] = useState<number>(SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX)
+  const [scrollView, setScrollView] = useState<{ key: string; top: number }>({
+    key: '',
+    top: 0,
+  })
+  const pendingScrollRafRef = useRef<number | null>(null)
+  const pendingScrollSampleRef = useRef<{ top: number; height: number } | null>(null)
   const [phase4WeakRs20Override, setPhase4WeakRs20Override] = useState<boolean | null>(null)
   useEffect(() => {
     if (
@@ -918,7 +1010,10 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
         setPhase4WeakRs20Override(null)
       }
       setResult(res)
-      setRenderLimit(80)
+      setScrollView((prev) => (prev.top === 0 ? prev : { key: prev.key, top: 0 }))
+      if (tableScrollRef.current) {
+        tableScrollRef.current.scrollTop = 0
+      }
       setLiveStatus(`Đã quét ${res.scannedSymbols} mã VN, khớp ${res.matchedSymbols} mã theo chuẩn QMV`)
     } catch (err) {
       if (seq !== requestSeqRef.current) return
@@ -980,39 +1075,151 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoRefreshSec])
 
+  const scrollResetKey = useMemo(
+    () =>
+      JSON.stringify([
+        nonPhase4DepsKey,
+        effectivePhase4Override,
+        searchQuery.trim(),
+        sortCol,
+        sortDir,
+        minRsi,
+        maxRsi,
+        minRvol,
+        minChangePct,
+        minHealthScore,
+        maxPe,
+        maxPb,
+        minRoe,
+        minQmvTmc,
+      ]),
+    [
+      nonPhase4DepsKey,
+      effectivePhase4Override,
+      searchQuery,
+      sortCol,
+      sortDir,
+      minRsi,
+      maxRsi,
+      minRvol,
+      minChangePct,
+      minHealthScore,
+      maxPe,
+      maxPb,
+      minRoe,
+      minQmvTmc,
+    ],
+  )
+  const scrollResetKeyRef = useRef(scrollResetKey)
+  scrollResetKeyRef.current = scrollResetKey
+  const effectiveScrollTop = scrollView.key === scrollResetKey ? scrollView.top : 0
+
   const handleSort = (col: SortKey) => {
     const nextDir = sortCol === col && sortDir === 'ascending' ? 'descending' : 'ascending'
     setSortCol(col)
     setSortDir(nextDir)
+    setScrollView({ key: scrollResetKeyRef.current, top: 0 })
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollTop = 0
+    }
   }
 
-  const sortedRows = useMemo(() => {
-    const q = searchQuery.trim()
+  // Precompute NFD-stripped lowercase search key ONCE per `result?.rows` reference (`[P0-09]` / `F1`)
+  const indexedRows = useMemo<IndexedScreenerRow[]>(() => {
     const base = result?.rows ?? []
-    const rows = q
-      ? base.filter((r) =>
-          matchesViQuery(q, r.ticker, r.symbol, r.description, r.qmvSectorLabel, r.moneyTier),
-        )
-      : [...base]
+    return base.map((r) => ({
+      ...r,
+      _searchKey: buildScreenerRowSearchKey(r),
+    }))
+  }, [result?.rows])
+
+  const sortedRows = useMemo(() => {
+    const queryTokens = tokenizeScreenerSearchQuery(searchQuery)
+    const rows: IndexedScreenerRow[] =
+      queryTokens.length > 0
+        ? indexedRows.filter((r) => matchesPrecomputedScreenerSearchKey(r._searchKey, queryTokens))
+        : [...indexedRows]
     const factor = sortDir === 'ascending' ? 1 : -1
-    rows.sort((a: ScreenerRowDto, b: ScreenerRowDto) => {
+    rows.sort((a, b) => {
       if (sortCol === 'symbol') return factor * collator.compare(a.symbol, b.symbol)
       const va = (a[sortCol] ?? -Infinity) as number
       const vb = (b[sortCol] ?? -Infinity) as number
       return factor * (va - vb)
     })
     return rows
-  }, [result, searchQuery, sortCol, sortDir])
+  }, [indexedRows, searchQuery, sortCol, sortDir])
 
   const tableScrollRef = useRef<HTMLDivElement | null>(null)
   const [hasScrollLeft, setHasScrollLeft] = useState<boolean>(false)
   const [hasScrollRight, setHasScrollRight] = useState<boolean>(false)
+
+  useEffect(() => {
+    if (pendingScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(pendingScrollRafRef.current)
+      pendingScrollRafRef.current = null
+    }
+    pendingScrollSampleRef.current = null
+    const el = tableScrollRef.current
+    if (el && el.scrollTop !== 0) {
+      el.scrollTop = 0
+    }
+  }, [scrollResetKey])
+
+  useEffect(() => {
+    return () => {
+      if (pendingScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingScrollRafRef.current)
+        pendingScrollRafRef.current = null
+      }
+    }
+  }, [])
+
+  const commitVirtualScrollSample = useCallback((nextTop: number, nextHeight: number) => {
+    if (nextHeight > 0) {
+      setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight))
+    }
+    const activeKey = scrollResetKeyRef.current
+    setScrollView((prev) => {
+      if (
+        prev.key === activeKey &&
+        Math.floor(prev.top / SCREENER_ROW_HEIGHT_PX) ===
+          Math.floor(nextTop / SCREENER_ROW_HEIGHT_PX) &&
+        (nextTop !== 0 || prev.top === 0)
+      ) {
+        return prev
+      }
+      return { key: activeKey, top: nextTop }
+    })
+  }, [])
+
+  const handleVirtualTableScroll = useCallback(
+    (nextTop: number, nextHeight: number) => {
+      pendingScrollSampleRef.current = { top: nextTop, height: nextHeight }
+      if (typeof requestAnimationFrame !== 'function') {
+        commitVirtualScrollSample(nextTop, nextHeight)
+        return
+      }
+      if (pendingScrollRafRef.current !== null) return
+      pendingScrollRafRef.current = requestAnimationFrame(() => {
+        pendingScrollRafRef.current = null
+        const sample = pendingScrollSampleRef.current
+        pendingScrollSampleRef.current = null
+        if (sample) {
+          commitVirtualScrollSample(sample.top, sample.height)
+        }
+      })
+    },
+    [commitVirtualScrollSample],
+  )
 
   const updateTableScrollShadows = useCallback(() => {
     const el = tableScrollRef.current
     if (!el) return
     setHasScrollLeft(el.scrollLeft > 2)
     setHasScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 2)
+    if (el.clientHeight > 0) {
+      setViewportHeight((prev) => (prev === el.clientHeight ? prev : el.clientHeight))
+    }
   }, [])
 
   const scrollTableHorizontally = useCallback((deltaPx: number) => {
@@ -1150,10 +1357,21 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
     return { bg: 'var(--tv-bg-elevated)', fg: 'var(--tv-text-secondary)' }
   }
 
-  const visibleRows = useMemo(
-    () => sortedRows.slice(0, renderLimit),
-    [sortedRows, renderLimit],
+  const virtualWindow = useMemo(
+    () =>
+      computeScreenerVirtualWindow({
+        totalRows: sortedRows.length,
+        scrollTop: effectiveScrollTop,
+        viewportHeight,
+      }),
+    [sortedRows.length, effectiveScrollTop, viewportHeight],
   )
+
+  const visibleRows = useMemo(
+    () => sortedRows.slice(virtualWindow.startIdx, virtualWindow.endIdx),
+    [sortedRows, virtualWindow.startIdx, virtualWindow.endIdx],
+  )
+  const tableColCount = hasYumekoPlugin ? 16 : 15
 
   return (
     <div className="relative flex flex-col h-full min-h-0 overflow-hidden">
@@ -2338,9 +2556,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
         onScroll={(e) => {
           updateTableScrollShadows()
           const el = e.currentTarget
-          if (renderLimit < sortedRows.length && el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
-            setRenderLimit((prev) => Math.min(sortedRows.length, prev + 100))
-          }
+          handleVirtualTableScroll(el.scrollTop, el.clientHeight)
         }}
       >
         {isDojoBlindUnrevealed ? (
@@ -2416,23 +2632,38 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           <tbody>
             {sortedRows.length === 0 ? (
               <tr>
-                <td colSpan={hasYumekoPlugin ? 16 : 15} className="text-center py-6" style={{ color: 'var(--tv-text-secondary)' }}>
+                <td colSpan={tableColCount} className="text-center py-6" style={{ color: 'var(--tv-text-secondary)' }}>
                   {scanning
                     ? `Đang quét ${result?.scannedSymbols && result.scannedSymbols > 0 ? `${result.scannedSymbols.toLocaleString('en-US')} mã` : 'toàn thị trường'} Việt Nam theo bộ tiêu chí QMV...`
                     : 'Không có cổ phiếu nào khớp tổ hợp điều kiện hiện tại. Nhấn "Gỡ bộ lọc mặc định" để mở rộng.'}
                 </td>
               </tr>
             ) : (
-              visibleRows.map((row) => {
-                const tb = tierBadgeStyle(row.moneyTier)
-                const z5 = row.qmvFlowZ50T05
-                const z20 = row.qmvFlowZ50T20
-                return (
-                  /* unslop-anything-ignore clickable-div */
+              <>
+                {virtualWindow.topPadPx > 0 && (
                   <tr
-                    key={row.ticker}
-                    className="cursor-pointer"
-                    onClick={() => setActiveTicker(row.ticker)}
+                    aria-hidden="true"
+                    data-screener-spacer="top"
+                    style={{ height: virtualWindow.topPadPx }}
+                  >
+                    <td
+                      colSpan={tableColCount}
+                      style={{ height: virtualWindow.topPadPx, padding: 0, border: 0 }}
+                    />
+                  </tr>
+                )}
+                {visibleRows.map((row) => {
+                  const tb = tierBadgeStyle(row.moneyTier)
+                  const z5 = row.qmvFlowZ50T05
+                  const z20 = row.qmvFlowZ50T20
+                  return (
+                    /* unslop-anything-ignore clickable-div */
+                    <tr
+                      key={row.ticker}
+                      data-screener-row={row.ticker}
+                      className="cursor-pointer"
+                      style={{ height: SCREENER_ROW_HEIGHT_PX }}
+                      onClick={() => setActiveTicker(row.ticker)}
                     onDoubleClick={() => {
                       setActiveTicker(row.ticker)
                       setBottomDockFullTableMode(false)
@@ -2956,7 +3187,20 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
                     </td>
                   </tr>
                 )
-              })
+                })}
+                {virtualWindow.bottomPadPx > 0 && (
+                  <tr
+                    aria-hidden="true"
+                    data-screener-spacer="bottom"
+                    style={{ height: virtualWindow.bottomPadPx }}
+                  >
+                    <td
+                      colSpan={tableColCount}
+                      style={{ height: virtualWindow.bottomPadPx, padding: 0, border: 0 }}
+                    />
+                  </tr>
+                )}
+              </>
             )}
           </tbody>
         </table>

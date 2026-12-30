@@ -15,8 +15,22 @@ vi.mock('klinecharts', () => ({
 }))
 
 import * as api from '../api/tauri'
+import { webFallbackApi } from '../api/webFallback'
 import { KLineViewport } from '../chart/KLineViewport'
+import {
+  MAX_VRVP_PROFILE_BARS,
+  computeVrvpProfile,
+  vrvpIndicator,
+} from '../chart/indicators/customIndicators'
 import { buildQuarterlyStepSeries, finPbIndicator, finPeIndicator } from '../chart/indicators/fundamentalIndicators'
+import {
+  clearIndicatorCalcMemoCaches,
+  wrapIndicatorPresentationAdapter,
+} from '../chart/indicators/registerAll'
+import {
+  sumiV4FlowPulseIndicator,
+  sumiV4PaStructureIndicator,
+} from '../chart/indicators/sumiV4SignatureIndicators'
 import {
   extractRecordDrawnAdjustment,
   normalizeDrawingAdjustment,
@@ -30,12 +44,29 @@ import { RightWidgetBar } from '../components/RightWidgetBar'
 import { TopDownContextStrip } from '../components/TopDownContextStrip'
 import { TopHeader } from '../components/TopHeader'
 import { PaperBrokerTab } from '../components/dock/PaperBrokerTab'
+import {
+  SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX,
+  SCREENER_ROW_HEIGHT_PX,
+  StockScreenerTab,
+  buildScreenerRowSearchKey,
+  computeScreenerVirtualWindow,
+  matchesPrecomputedScreenerSearchKey,
+  tokenizeScreenerSearchQuery,
+} from '../components/dock/StockScreenerTab'
 import { BUILTIN_SUMI_V4_INDICATOR_TEMPLATES } from '../store/indicatorTemplatesCatalog'
-import { resolveEffectiveActiveSlotId, useWorkspaceStore } from '../store/workspaceStore'
+import {
+  cancelPendingActiveTickerEnrichment,
+  resolveEffectiveActiveSlotId,
+  useWorkspaceStore,
+} from '../store/workspaceStore'
 import type {
+  ChartContextMenuState,
   MarketSlotGearboxSnapshotDto,
   ReplaySnapshotResponse,
   SavedDrawingRecord,
+  ScreenerRowDto,
+  SelectedDrawingState,
+  StockScreenerResponse,
   SymbolFundamentalsResponse,
   TopDownSymbolContextDto,
   ValuationQuarterDto,
@@ -83,6 +114,8 @@ function renderSsrWithStorePatch(
 
 describe('Sumi v4.7 Post-Refactor Audit — Wave A (Financial Math, Causal PIT, Active Slot Lock, Drawing Split Scale & Replay Hygiene)', () => {
   beforeEach(() => {
+    cancelPendingActiveTickerEnrichment()
+    clearIndicatorCalcMemoCaches()
     clearFundamentalsCache()
     clearQmvRealSeriesCache()
     vi.restoreAllMocks()
@@ -913,5 +946,395 @@ describe('Sumi v4.7 Post-Refactor Audit — Wave A (Financial Math, Causal PIT, 
     expect(strokeFigs).toHaveLength(1)
     expect(strokeFigs[0]?.type).toBe('line')
     expect(strokeFigs[0]?.styles?.lineCap).toBe('round')
+  })
+})
+
+describe('Sumi v4.7 Post-Refactor Audit — Wave B (1,500-Row Screener Virtualization, Single-Flight Read IPC Coalescing, Calc Memoization & < 60ms VRVP)', () => {
+  beforeEach(() => {
+    cancelPendingActiveTickerEnrichment()
+    clearIndicatorCalcMemoCaches()
+    clearFundamentalsCache()
+    clearQmvRealSeriesCache()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('[Wave B F1 / P0-09] virtualizes 1,500 StockScreenerTab rows (< 80 mounted <tr data-screener-row>) and filters accent-insensitively via precomputed _searchKey in < 16ms', () => {
+    const sectors = [
+      'Ngân hàng TMCP',
+      'Công nghệ & Viễn thông',
+      'Bất động sản Khu công nghiệp',
+      'Chứng khoán & Ngân hàng Đầu tư',
+      'Thép & Vật liệu xây dựng',
+    ]
+    const rows1500: ScreenerRowDto[] = Array.from({ length: 1500 }, (_, i) => {
+      const ex = i % 3 === 0 ? 'HOSE' : i % 3 === 1 ? 'HNX' : 'UPCOM'
+      const sym = i === 0 ? 'VCB' : i === 1 ? 'FPT' : `S${String(i).padStart(4, '0')}`
+      const desc =
+        i === 0
+          ? 'Ngân hàng TMCP Ngoại thương Việt Nam'
+          : i === 1
+            ? 'CTCP FPT Công nghệ Thông tin'
+            : `Doanh nghiệp niêm yết ${sym}`
+      return {
+        ticker: `${ex}:${sym}`,
+        exchange: ex,
+        symbol: sym,
+        description: desc,
+        qmvSectorLabel: sectors[i % sectors.length],
+        moneyTier: i % 2 === 0 ? 'DT1' : 'DT2',
+        lastClose: 25_000 + (i % 90) * 500,
+        changePct: ((i % 13) - 6) * 0.45,
+        lastVolume: 450_000 + i * 1_000,
+        avgVol20: 400_000,
+        rvol20: 1.18,
+        rsi14: 54.2,
+        macdHist: 0.4,
+        atrPct: 2.3,
+        regime: 'Uptrend',
+        regimeShort: 'UP',
+        healthScore: 60,
+        bullishSignals: 3,
+        bearishSignals: 0,
+        matchedSignals: ['Sumi Native BB v4.1'],
+        selectedSignalValue: null,
+        lastTimestampMs: 1_766_448_000_000,
+        nativeBbPriorityScore: 95 - (i % 60),
+        nativeBbStatus: 'TienKhoe',
+        pe: 12.5,
+        roe: 19.4,
+        safetyPassed: true,
+        forensicTier: 'clean',
+      }
+    })
+
+    const mock1500Result: StockScreenerResponse = {
+      totalCatalogSignals: 142,
+      scannedSymbols: 1500,
+      matchedSymbols: 1500,
+      elapsedMs: 38,
+      rows: rows1500,
+    }
+
+    // 1. Node SSR `renderToStaticMarkup` (`0` window / ResizeObserver) mounts strictly the first window (`32 < 80` rows), NOT 1,500 rows!
+    const html = renderSsrWithStorePatch(
+      React.createElement(StockScreenerTab, { initialResult: mock1500Result }),
+      { replay: null },
+    )
+    const mountedRowCount = html.split('data-screener-row="').length - 1
+    expect(mountedRowCount).toBeGreaterThanOrEqual(24)
+    expect(mountedRowCount).toBeLessThan(80)
+    expect(html).toContain('data-screener-row="HOSE:VCB"')
+    expect(html).toContain('data-screener-row="HNX:FPT"')
+    expect(html).not.toContain('data-screener-row="UPCOM:S1499"')
+    expect(html).toContain('data-screener-spacer="bottom"')
+
+    // 2. Sliding virtual window preserves exact 1,500 * 32px = 48,000px total height at top, middle, and bottom
+    const totalExpectedHeightPx = 1500 * SCREENER_ROW_HEIGHT_PX
+    const winTop = computeScreenerVirtualWindow({
+      totalRows: 1500,
+      scrollTop: 0,
+      viewportHeight: SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX,
+    })
+    expect(winTop.startIdx).toBe(0)
+    expect(winTop.endIdx - winTop.startIdx).toBeLessThan(80)
+    expect(
+      winTop.topPadPx + (winTop.endIdx - winTop.startIdx) * SCREENER_ROW_HEIGHT_PX + winTop.bottomPadPx,
+    ).toBe(totalExpectedHeightPx)
+
+    const winMid = computeScreenerVirtualWindow({
+      totalRows: 1500,
+      scrollTop: 16_000,
+      viewportHeight: SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX,
+    })
+    expect(winMid.startIdx).toBeGreaterThan(450)
+    expect(winMid.endIdx - winMid.startIdx).toBeLessThan(80)
+    expect(
+      winMid.topPadPx + (winMid.endIdx - winMid.startIdx) * SCREENER_ROW_HEIGHT_PX + winMid.bottomPadPx,
+    ).toBe(totalExpectedHeightPx)
+
+    const winBottom = computeScreenerVirtualWindow({
+      totalRows: 1500,
+      scrollTop: 48_000,
+      viewportHeight: SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX,
+    })
+    expect(winBottom.endIdx).toBe(1500)
+    expect(winBottom.bottomPadPx).toBe(0)
+    expect(winBottom.endIdx - winBottom.startIdx).toBeLessThan(80)
+
+    // 3. Precomputed `_searchKey` filters 1,500 rows accent-insensitively (`đ` -> `d`, NFD stripped) in < 16ms
+    const indexed = rows1500.map((r) => ({
+      ...r,
+      _searchKey: buildScreenerRowSearchKey(r),
+    }))
+    const t0 = performance.now()
+    const vcbTokens = tokenizeScreenerSearchQuery('ngan hang ngoai thuong')
+    const matchedVcb = indexed.filter((r) =>
+      matchesPrecomputedScreenerSearchKey(r._searchKey, vcbTokens),
+    )
+    const dauTuTokens = tokenizeScreenerSearchQuery('ngân hàng đầu tư dt1')
+    const matchedDauTuDt1 = indexed.filter((r) =>
+      matchesPrecomputedScreenerSearchKey(r._searchKey, dauTuTokens),
+    )
+    const elapsedFilterMs = performance.now() - t0
+
+    expect(matchedVcb).toHaveLength(1)
+    expect(matchedVcb[0]?.ticker).toBe('HOSE:VCB')
+    expect(matchedDauTuDt1.length).toBeGreaterThan(100)
+    expect(matchedDauTuDt1.every((r) => r.moneyTier === 'DT1')).toBe(true)
+    expect(elapsedFilterMs).toBeLessThan(16)
+  })
+
+  it('[Wave B F2 / P0-09 & P1-15] coalesces 5 concurrent Read IPC calls into 1 single bridge call and cancels rapid 10-ticker enrichment bursts', async () => {
+    const spyQmvSeries = vi.spyOn(webFallbackApi, 'yumekoGetQmvSeries')
+    const spyTopdown = vi.spyOn(webFallbackApi, 'yumekoGetTopdownContext')
+    const spyPretrade = vi.spyOn(webFallbackApi, 'companionEvaluatePretradeGuard')
+
+    // 1. Fire 5 concurrent `api.yumekoGetQmvSeries('HOSE:FPT', null)` variants -> strictly 1 underlying execution!
+    const concurrentSeries = await Promise.all([
+      api.yumekoGetQmvSeries('HOSE:FPT', null),
+      api.yumekoGetQmvSeries('hose:fpt', undefined),
+      api.yumekoGetQmvSeries('HOSE:FPT', ''),
+      api.yumekoGetQmvSeries(' HOSE:FPT ', null),
+      api.yumekoGetQmvSeries('HOSE:FPT', null),
+    ])
+    expect(spyQmvSeries).toHaveBeenCalledTimes(1)
+    expect(concurrentSeries).toHaveLength(5)
+    for (const item of concurrentSeries) {
+      expect(item.symbol).toBe('FPT')
+      expect(item).toBe(concurrentSeries[0])
+    }
+
+    // Subsequent call after settlement executes fresh (proving `.finally()` removed the key)
+    await api.yumekoGetQmvSeries('HOSE:FPT', null)
+    expect(spyQmvSeries).toHaveBeenCalledTimes(2)
+
+    // 2. Concurrent `yumekoGetTopdownContext` & `companionEvaluatePretradeGuard` also coalesce 5 -> 1
+    const [topdowns, guards] = await Promise.all([
+      Promise.all(
+        Array.from({ length: 5 }, () => api.yumekoGetTopdownContext('HOSE:FPT', '2026-12-29')),
+      ),
+      Promise.all(
+        Array.from({ length: 5 }, () =>
+          api.companionEvaluatePretradeGuard({ symbol: 'HOSE:FPT', side: 'BUY' }),
+        ),
+      ),
+    ])
+    expect(spyTopdown).toHaveBeenCalledTimes(1)
+    expect(spyPretrade).toHaveBeenCalledTimes(1)
+    expect(topdowns[4]).toBe(topdowns[0])
+    expect(guards[4]).toBe(guards[0])
+
+    // 3. Rapid 10-ticker watchlist clicking yields synchronous lane to `get_bars` and fires ONLY 1 Yumeko load for the final symbol
+    spyTopdown.mockClear()
+    spyQmvSeries.mockClear()
+    vi.useFakeTimers()
+    const rapidTickers = [
+      'HOSE:VCB',
+      'HOSE:BID',
+      'HOSE:CTG',
+      'HOSE:TCB',
+      'HOSE:MBB',
+      'HOSE:ACB',
+      'HOSE:VPB',
+      'HOSE:HPG',
+      'HOSE:MWG',
+      'HOSE:SSI',
+    ]
+    for (const tk of rapidTickers) {
+      useWorkspaceStore.getState().setActiveTicker(tk, 'pane-0')
+    }
+    // Immediate active ticker state is synchronous for `KLineViewport.getBars`, while 0 Yumeko calls ran at 0ms
+    expect(useWorkspaceStore.getState().panes[0]?.ticker).toBe('HOSE:SSI')
+    expect(spyTopdown).toHaveBeenCalledTimes(0)
+
+    await vi.advanceTimersByTimeAsync(25)
+    expect(spyTopdown).toHaveBeenCalledTimes(1)
+    expect(spyTopdown).toHaveBeenCalledWith('HOSE:SSI', null)
+    vi.useRealTimers()
+  })
+
+  it('[Wave B F3 & F4 / P1-15 & P2-10] memoizes registerAll.ts calc(), shares SUMI_V4 signature compute (0-byte Gate-7 diff), breaks chart<->components cycle, and runs VRVP on 5,000 bars in < 60ms', () => {
+    // Bottom-layer `types/market.ts` contract check (`F4` module-cycle break)
+    const sampleMenu: ChartContextMenuState = {
+      x: 100,
+      y: 120,
+      price: 98_500,
+      timestamp: 1_766_000_000_000,
+      priceLabel: '98,500',
+      hasSelectedDrawing: false,
+    }
+    const sampleDrawing: SelectedDrawingState = {
+      id: 'drw_1',
+      name: 'segment',
+      color: '#2962FF',
+      size: 2,
+      lineStyle: 'solid',
+      lock: false,
+    }
+    expect(sampleMenu.priceLabel).toBe('98,500')
+    expect(sampleDrawing.lineStyle).toBe('solid')
+
+    // Build 5,000 realistic daily OHLCV bars (`~20` years)
+    const startTs = Date.parse('2006-01-03T02:00:00Z')
+    let price = 24_000
+    const bars5000 = Array.from({ length: 5000 }, (_, i) => {
+      const drift = Math.sin(i * 0.07) * 420 + Math.cos(i * 0.019) * 260 + 14
+      const open = Math.max(4_000, Math.round(price))
+      const close = Math.max(4_000, Math.round(open + drift))
+      const high = Math.max(open, close) + 350 + (i % 7) * 60
+      const low = Math.max(3_500, Math.min(open, close) - 310 - (i % 5) * 50)
+      const volume = 600_000 + ((i * 7919) % 2_400_000)
+      price = close
+      return {
+        timestamp: startTs + i * 86_400_000,
+        open,
+        high,
+        low,
+        close,
+        volume,
+      }
+    })
+
+    // 1. Generic `wrapIndicatorPresentationAdapter` `calc()` memoization hit (< 0.05ms) & invalidation
+    const spyCalc = vi.fn((dataList: typeof bars5000) =>
+      dataList.map((b) => ({ val: b.close * 1.01 })),
+    )
+    const wrappedCustom = wrapIndicatorPresentationAdapter({
+      name: 'TEST_HEAVY_IND',
+      shortName: 'TEST',
+      series: 'normal',
+      calcParams: [14],
+      figures: [],
+      calc: spyCalc as never,
+    })
+    const baseInd = {
+      id: 'ind_test_1',
+      name: 'TEST_HEAVY_IND',
+      paneId: 'pane_test',
+      calcParams: [14],
+      extendData: {
+        ticker: 'HOSE:REE',
+        interval: '1D',
+        calcRev: 'rev_1',
+        hoverRulerIdx: -1,
+      },
+      styles: { lines: [{ color: '#2962FF' }] },
+    }
+    const r1 = wrappedCustom.calc(bars5000, baseInd as never)
+    // Hover / style / resize change MUST return the exact memoized array without re-running `spyCalc`!
+    const r2 = wrappedCustom.calc(bars5000, {
+      ...baseInd,
+      extendData: { ...baseInd.extendData, hoverRulerIdx: 128 },
+      styles: { lines: [{ color: '#089981' }] },
+    } as never)
+    expect(spyCalc).toHaveBeenCalledTimes(1)
+    expect(r2).toBe(r1)
+
+    // Changing `calcRev` or `[ADJ] <-> [RAW]` historical `firstBarClose` invalidates cleanly
+    const r3 = wrappedCustom.calc(bars5000, {
+      ...baseInd,
+      extendData: { ...baseInd.extendData, calcRev: 'rev_2' },
+    } as never)
+    expect(spyCalc).toHaveBeenCalledTimes(2)
+    expect(r3).not.toBe(r1)
+
+    const splitAdjustedBars = bars5000.map((b, idx) =>
+      idx < 2500
+        ? { ...b, open: b.open * 0.5, high: b.high * 0.5, low: b.low * 0.5, close: b.close * 0.5 }
+        : b,
+    )
+    wrappedCustom.calc(splitAdjustedBars, {
+      ...baseInd,
+      extendData: { ...baseInd.extendData, calcRev: 'rev_2' },
+    } as never)
+    expect(spyCalc).toHaveBeenCalledTimes(3)
+
+    // 2. Shared single-compute `computeSumiV4SignatureTs` across `SUMI_V4_PA_STRUCTURE` & `SUMI_V4_FLOW_PULSE`
+    const bars600 = bars5000.slice(-600)
+    const wrappedPa = wrapIndicatorPresentationAdapter(sumiV4PaStructureIndicator)
+    const wrappedFlow = wrapIndicatorPresentationAdapter(sumiV4FlowPulseIndicator)
+    const v4Ext = { ticker: 'HOSE:REE', interval: '1D', calcRev: 'v4_rev_1' }
+    const paRes = wrappedPa.calc(bars600, {
+      id: 'pa_1',
+      name: 'SUMI_V4_PA_STRUCTURE',
+      paneId: 'candle_pane',
+      calcParams: [],
+      extendData: v4Ext,
+    } as never)
+    const tFlow0 = performance.now()
+    const flowRes = wrappedFlow.calc(bars600, {
+      id: 'flow_1',
+      name: 'SUMI_V4_FLOW_PULSE',
+      paneId: 'pane_sumi_v4_flow',
+      calcParams: [],
+      extendData: v4Ext,
+    } as never)
+    const flowSharedMs = performance.now() - tFlow0
+    const directFlowRes = sumiV4FlowPulseIndicator.calc(bars600, {
+      id: 'flow_direct',
+      name: 'SUMI_V4_FLOW_PULSE',
+      paneId: 'pane_sumi_v4_flow',
+      calcParams: [],
+      extendData: v4Ext,
+    } as never)
+    expect(Array.isArray(paRes) && paRes.length).toBe(600)
+    expect(flowRes).toEqual(directFlowRes)
+    expect(flowSharedMs).toBeLessThan(15)
+
+    // 3. `VRVP` on `5,000` bars (`calc` + `computeVrvpProfile` + full `draw` pass) completes in < 60ms!
+    const wrappedVrvp = wrapIndicatorPresentationAdapter(vrvpIndicator)
+    const mockCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      fillRect: vi.fn(),
+      setLineDash: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      fillText: vi.fn(),
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      font: '',
+      textAlign: 'right',
+      textBaseline: 'bottom',
+    }
+    const vrvpInd = {
+      id: 'vrvp_1',
+      name: 'VRVP',
+      paneId: 'candle_pane',
+      calcParams: [24],
+      visible: true,
+      extendData: { ticker: 'HOSE:REE', interval: '1D', calcRev: 'vrvp_1' },
+    }
+    const tVrvp0 = performance.now()
+    const vrvpCalc1 = wrappedVrvp.calc(bars5000, vrvpInd as never)
+    const vrvpCalc2 = wrappedVrvp.calc(bars5000, vrvpInd as never)
+    const profile = computeVrvpProfile(bars5000, 0, 4999, 24)
+    wrappedVrvp.draw?.({
+      ctx: mockCtx as never,
+      chart: {
+        getDataList: () => bars5000,
+        getVisibleRange: () => ({ from: 0, to: 4999, realFrom: 0, realTo: 4999 }),
+      } as never,
+      indicator: vrvpInd as never,
+      bounding: { width: 960, height: 480, left: 0, top: 0, right: 960, bottom: 480 },
+      yAxis: { convertToPixel: (p: number) => 480 - p * 0.005 } as never,
+      xAxis: { convertToPixel: (i: number) => i * 0.2 } as never,
+    })
+    const vrvpElapsedMs = performance.now() - tVrvp0
+
+    expect(vrvpCalc1).toHaveLength(5000)
+    expect(vrvpCalc2).toBe(vrvpCalc1)
+    expect(profile).not.toBeNull()
+    expect((profile?.to ?? 0) - (profile?.from ?? 0) + 1).toBeLessThanOrEqual(MAX_VRVP_PROFILE_BARS)
+    expect(profile!.valPrice).toBeGreaterThanOrEqual(profile!.lo)
+    expect(profile!.vahPrice).toBeLessThanOrEqual(profile!.hi + 1e-6)
+    expect(profile!.pocPrice).toBeGreaterThanOrEqual(profile!.lo)
+    expect(profile!.pocPrice).toBeLessThanOrEqual(profile!.hi)
+    expect(mockCtx.fillRect).toHaveBeenCalled()
+    expect(vrvpElapsedMs).toBeLessThan(60)
   })
 })

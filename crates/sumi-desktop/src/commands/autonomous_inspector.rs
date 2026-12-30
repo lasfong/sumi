@@ -760,7 +760,7 @@ fn build_inspector_bundle_from_report_opts(
         rep.final_cash_vnd
     };
 
-    AutonomousInspectorBundleDto {
+    let mut bundle = AutonomousInspectorBundleDto {
         profile_id: profile_id.to_owned(),
         profile_label_vi: profile_label_vi.to_owned(),
         available_profiles: available_profile_options(),
@@ -815,7 +815,23 @@ fn build_inspector_bundle_from_report_opts(
         tactical_phase,
         wfo_report,
         ablation_ladder,
+    };
+    shrink_inspector_bundle_dto(&mut bundle);
+    bundle
+}
+
+fn shrink_inspector_bundle_dto(bundle: &mut AutonomousInspectorBundleDto) {
+    bundle.available_profiles.shrink_to_fit();
+    bundle.playbook_trade_counts.shrink_to_fit();
+    bundle.cycle_scores.shrink_to_fit();
+    bundle.equity_curve.shrink_to_fit();
+    bundle.journal.shrink_to_fit();
+    for c in &mut bundle.campaigns {
+        c.journal_seqs.shrink_to_fit();
+        c.sl_ratchet_points.shrink_to_fit();
     }
+    bundle.campaigns.shrink_to_fit();
+    bundle.armed_next_session_orders.shrink_to_fit();
 }
 
 fn load_adj_over_raw_series(market_store: &SqliteMarketStore, ticker: &str) -> Vec<(i64, f64)> {
@@ -970,7 +986,12 @@ type LiveInspectorCacheMap = HashMap<LiveInspectorCacheKey, AutonomousInspectorB
 
 fn live_inspector_cache() -> &'static Mutex<LiveInspectorCacheMap> {
     static CACHE: OnceLock<Mutex<LiveInspectorCacheMap>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(1)))
+}
+
+fn live_inspector_sim_single_flight() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn in_flight_inspector_jobs() -> &'static Mutex<HashSet<String>> {
@@ -1000,6 +1021,7 @@ fn eod_synced_store_paths() -> &'static Mutex<HashSet<String>> {
 pub fn invalidate_autonomous_inspector_live_cache() {
     if let Ok(mut guard) = live_inspector_cache().lock() {
         guard.clear();
+        guard.shrink_to_fit();
     }
 }
 
@@ -1193,14 +1215,31 @@ pub fn load_or_refresh_inspector_bundle_with_options(
             return Ok(cached.clone());
         }
 
-        match sumi_cli::engine::build_autonomous_trader_sim_from_store_with_options(
-            Some(market_store.path()),
-            sumi_core::scanner::PitQuarterConfig::default(),
-            use_yumeko_qmv_real,
-        ) {
-            Ok(sim) => {
-                let cfg = config_for_profile(profile_key, wfo_report.as_ref(), true);
-                let live_rep = sim.run(&cfg);
+        let _sim_guard = live_inspector_sim_single_flight()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref cache_key) = cache_key_opt
+            && let Ok(guard) = live_inspector_cache().lock()
+            && let Some(cached) = guard.get(cache_key)
+        {
+            return Ok(cached.clone());
+        }
+
+        // Run & IMMEDIATELY drop the 16-year `AutonomousTraderSim` (`~940 MB` indicator tapes)
+        // inside a tight block BEFORE allocating the compact output DTO (`[P0-08]`)!
+        let sim_result = {
+            let cfg = config_for_profile(profile_key, wfo_report.as_ref(), true);
+            sumi_cli::engine::build_autonomous_trader_sim_from_store_with_options(
+                Some(market_store.path()),
+                sumi_core::scanner::PitQuarterConfig::default(),
+                use_yumeko_qmv_real,
+            )
+            .map(|sim| sim.run(&cfg))
+        };
+        drop(_sim_guard);
+
+        match sim_result {
+            Ok(live_rep) => {
                 let live_lbl = format!("{label_vi} · Tự động cập nhật Live EOD");
                 let mut bundle = build_inspector_bundle_from_report(
                     profile_key,
@@ -1213,12 +1252,13 @@ pub fn load_or_refresh_inspector_bundle_with_options(
                 bundle.is_live_auto_refreshed = true;
                 bundle.is_revalidating_live = false;
                 bundle.latest_store_vnindex_date = vni_latest;
+                shrink_inspector_bundle_dto(&mut bundle);
                 if let Some(cache_key) = cache_key_opt
                     && let Ok(mut guard) = live_inspector_cache().lock()
                 {
-                    if guard.len() >= 8 {
-                        guard.clear();
-                    }
+                    // Strictly cap cache to `<= 1` compact report (`[P0-08]`)!
+                    guard.clear();
+                    guard.shrink_to_fit();
                     guard.insert(cache_key, bundle.clone());
                 }
                 return Ok(bundle);
@@ -1465,13 +1505,6 @@ pub async fn autonomous_inspector_run_live_cmd(
         let ablation_ladder: Option<AblationLadderReport> =
             read_json_from_dirs(&dirs, "ablation_ladder_report.json");
 
-        let sim = sumi_cli::engine::build_autonomous_trader_sim_from_store_with_options(
-            Some(market_store.path()),
-            sumi_core::scanner::PitQuarterConfig::default(),
-            use_yumeko_qmv_real,
-        )
-        .map_err(DesktopError::Internal)?;
-
         let label_vi = match canonical_profile {
             "baseline_v321" => "Chạy Trực Tiếp · Baseline v3.2.1 (Read-Only)",
             "cand_c_v321" => "Chạy Trực Tiếp · CAND_C v3.2.1+ (Read-Only)",
@@ -1482,7 +1515,21 @@ pub async fn autonomous_inspector_run_live_cmd(
         };
         let cfg = config_for_profile(canonical_profile, wfo_report.as_ref(), true);
 
-        let rep = sim.run(&cfg);
+        // Run & IMMEDIATELY drop the 16-year `AutonomousTraderSim` (`~940 MB` indicator tapes)
+        // before extracting & shrinking the output DTO (`[P0-08]`)!
+        let rep = {
+            let _sim_guard = live_inspector_sim_single_flight()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sim = sumi_cli::engine::build_autonomous_trader_sim_from_store_with_options(
+                Some(market_store.path()),
+                sumi_core::scanner::PitQuarterConfig::default(),
+                use_yumeko_qmv_real,
+            )
+            .map_err(DesktopError::Internal)?;
+            sim.run(&cfg)
+        };
+
         let mut bundle = build_inspector_bundle_from_report(
             canonical_profile,
             label_vi,
@@ -1492,6 +1539,7 @@ pub async fn autonomous_inspector_run_live_cmd(
             ablation_ladder,
         );
         bundle.is_live_auto_refreshed = true;
+        shrink_inspector_bundle_dto(&mut bundle);
         Ok(bundle)
     })
     .await

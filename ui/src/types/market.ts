@@ -4059,3 +4059,26 @@ export interface CompanionGuideChapterDto {
   title: string
   markdown: string
 }
+
+// ─── Bottom-Layer Chart UI Overlay State Contracts (Breaks `chart <-> components` Cycle) ───
+
+export type DrawingLineStyleKind = 'solid' | 'dashed' | 'dotted'
+
+export interface SelectedDrawingState {
+  id: string
+  name: string
+  color: string
+  size: number
+  lineStyle: DrawingLineStyleKind
+  lock: boolean
+  text?: string
+}
+
+export interface ChartContextMenuState {
+  x: number
+  y: number
+  price: number | null
+  timestamp: number | null
+  priceLabel: string
+  hasSelectedDrawing: boolean
+}

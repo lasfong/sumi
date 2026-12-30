@@ -22,11 +22,13 @@ import type {
 } from 'klinecharts'
 import * as api from '../api/tauri'
 import type {
+  ChartContextMenuState,
   ChartPaneConfig,
   CorporateEventMarker,
   GridLayoutKind,
   IntervalKey,
   SavedDrawingRecord,
+  SelectedDrawingState,
   SymbolPlanNoteStance,
   VnBandLevels,
   WeeklyScenarioPlanV1,
@@ -67,11 +69,8 @@ import {
   getChartAdjKeepOutRightPx,
   setChartAdjKeepOutRightPx,
 } from './overlays/tradingViewOverlays'
-import {
-  FloatingDrawingToolbar,
-  type SelectedDrawingState,
-} from '../components/FloatingDrawingToolbar'
-import { ChartContextMenu, type ChartContextMenuState } from '../components/ChartContextMenu'
+import { FloatingDrawingToolbar } from '../components/FloatingDrawingToolbar'
+import { ChartContextMenu } from '../components/ChartContextMenu'
 import { formatShortcut } from '../utils/platform'
 import {
   computeVnSessionBreaks,
@@ -2317,18 +2316,23 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       return
     }
     let cancelled = false
-    void fetchQmvRealSeriesSingleFlight(pane.ticker, qmvTargetAsOf, (tk, eff) =>
-      api.yumekoGetQmvSeries(tk, eff),
-    )
-      .then(() => {
-        if (cancelled) return
-        setPaneQmvNonce((v) => v + 1)
-      })
-      .catch(() => {
-        // Offline / pure local OHLCV fallback already handled seamlessly by Sumi Native BB v4.1
-      })
+    // Yield 16ms so `get_bars` paints first and rapid `1 -> 4 -> 1` layout / symbol switches cancel queued IPCs (`Wave B F2`)
+    const timer = setTimeout(() => {
+      if (cancelled) return
+      void fetchQmvRealSeriesSingleFlight(pane.ticker, qmvTargetAsOf, (tk, eff) =>
+        api.yumekoGetQmvSeries(tk, eff),
+      )
+        .then(() => {
+          if (cancelled) return
+          setPaneQmvNonce((v) => v + 1)
+        })
+        .catch(() => {
+          // Offline / pure local OHLCV fallback already handled seamlessly by Sumi Native BB v4.1
+        })
+    }, 16)
     return () => {
       cancelled = true
+      clearTimeout(timer)
     }
   }, [
     pane.indicators,
@@ -2364,7 +2368,12 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     )
     if (hasFin && pane.ticker && !blindLocked) {
       if (!getFundamentalsCache(pane.ticker, finTargetAsOf)) {
-        void loadFundamentalsForTicker(pane.ticker, finTargetAsOf)
+        const timer = setTimeout(() => {
+          void loadFundamentalsForTicker(pane.ticker, finTargetAsOf)
+        }, 16)
+        return () => {
+          clearTimeout(timer)
+        }
       }
     }
   }, [

@@ -1,6 +1,10 @@
 import React, { useEffect, useRef } from 'react'
 import { Briefcase, CalendarClock, CheckCircle2, Database, FileCheck2, Star } from 'lucide-react'
-import { resolveEffectiveActiveSlotId, useWorkspaceStore } from '../store/workspaceStore'
+import {
+  hasPendingActiveTickerEnrich,
+  resolveEffectiveActiveSlotId,
+  useWorkspaceStore,
+} from '../store/workspaceStore'
 import { resolveEffectiveCausalAsOf } from '../utils/indicatorSeriesCache'
 import { formatWeeklyFocusRoleTagVi, isSyntheticFormulaTicker } from '../utils/vnMarket'
 
@@ -30,29 +34,69 @@ export const TopDownContextStrip: React.FC = () => {
   }
   const loadTriggerAsOf = replay?.active && replayPlaying ? latchedLoadAsOfRef.current : effectiveAsOf
 
-  useEffect(() => {
-    const tk = activePane?.ticker
-    if (!tk) return
-    if (tk.startsWith('MÃ ẨN') && !replay?.active) return
-    const seq = ++requestSeqRef.current
-    void loadYumekoForActiveTicker().finally(() => {
-      if (seq !== requestSeqRef.current) return
-    })
-  }, [activePane?.ticker, loadTriggerAsOf, replay?.active, loadYumekoForActiveTicker])
-
-  // Suppress upstream Top-Down spoilers while an unrevealed True Blind Replay Drill is active!
-  if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) {
-    return null
-  }
-
   const activeTickerRaw = activePane?.ticker ?? ''
   const isFormulaTicker = isSyntheticFormulaTicker(activeTickerRaw)
   const activeSymBare = isFormulaTicker
     ? ''
     : (activeTickerRaw.split(':').pop() ?? activeTickerRaw).trim().toUpperCase()
+  const targetContextKey = activeSymBare ? `${activeSymBare}|${loadTriggerAsOf ?? 'LIVE'}` : ''
+  const loadedRequestedAsOf = yumekoContext?.requestedAsOf?.trim() || null
   const contextMatchesSymbol =
     !isFormulaTicker &&
     Boolean(yumekoContext?.symbol && yumekoContext.symbol.trim().toUpperCase() === activeSymBare)
+  const contextMatchesSymbolAndAsOf =
+    contextMatchesSymbol && (loadedRequestedAsOf ?? 'LIVE') === (loadTriggerAsOf ?? 'LIVE')
+
+  // Avoid duplicate `loadYumekoForActiveTicker()` when `workspaceStore` (`bootstrap`, `setActiveTicker`,
+  // `setActiveSlotId`, `setYumekoAsOf`) already hydrated or scheduled the active symbol (`[P0-09]` / `Wave B F2`).
+  useEffect(() => {
+    const tk = activePane?.ticker
+    if (!tk || isFormulaTicker) return
+    if (tk.startsWith('MÃ ẨN') && !replay?.active) return
+    if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) return
+    if (
+      contextMatchesSymbolAndAsOf ||
+      yumekoLoading ||
+      hasPendingActiveTickerEnrich(targetContextKey)
+    ) {
+      return
+    }
+    const seq = ++requestSeqRef.current
+    const timer = setTimeout(() => {
+      if (seq !== requestSeqRef.current) return
+      const cur = useWorkspaceStore.getState()
+      const curLoadedAsOf = cur.yumekoContext?.requestedAsOf?.trim() || null
+      const curMatches =
+        Boolean(
+          cur.yumekoContext?.symbol &&
+            cur.yumekoContext.symbol.trim().toUpperCase() === activeSymBare,
+        ) && (curLoadedAsOf ?? 'LIVE') === (loadTriggerAsOf ?? 'LIVE')
+      if (curMatches || cur.yumekoLoading || hasPendingActiveTickerEnrich()) {
+        return
+      }
+      void loadYumekoForActiveTicker()
+    }, 24)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [
+    activePane?.ticker,
+    activeSymBare,
+    isFormulaTicker,
+    targetContextKey,
+    contextMatchesSymbolAndAsOf,
+    yumekoLoading,
+    loadTriggerAsOf,
+    replay?.active,
+    replay?.blindDrill?.enabled,
+    replay?.blindDrill?.revealed,
+    loadYumekoForActiveTicker,
+  ])
+
+  // Suppress upstream Top-Down spoilers while an unrevealed True Blind Replay Drill is active!
+  if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) {
+    return null
+  }
 
   const bb = contextMatchesSymbol ? (yumekoContext?.hp01Blackbox ?? null) : null
   const isReal =

@@ -23,9 +23,9 @@ pub use corporate_safety::{
     build_market_store_quarterly_valuations, calibrate_blackbox_proxy_series,
     compute_beneish_m_score_pair, evaluate_corporate_safety_ro,
     evaluate_full_pit_rows_corporate_safety, evaluate_market_store_corporate_safety,
-    evaluate_market_store_corporate_safety_map, open_strict_readonly_sqlite,
-    pit_three_statement_row_to_period_input, read_corporate_safety_map_ro,
-    read_division_daily_map_ro,
+    evaluate_market_store_corporate_safety_for_symbols, evaluate_market_store_corporate_safety_map,
+    open_strict_readonly_sqlite, pit_three_statement_row_to_period_input,
+    read_corporate_safety_for_symbols_ro, read_corporate_safety_map_ro, read_division_daily_map_ro,
 };
 pub use evidence::{
     ExportedVerdictListItem, ExportedVerdictReceipt, evaluate_kt01_gate,
@@ -37,9 +37,9 @@ pub use reader::{
     Dm01HoldingDto, Dm01WatchlistEntryDto, DnseLoadedSeries, EpisodicThesisDto,
     MacroObservationDto, NativeBbV41ChartPointDto, QmvActiveMoneyPointDto, QmvForeignFlowPointDto,
     QmvRealChartSeriesDto, QmvScreenerSnapshotDto, QmvStockBbPointDto, QmvStockBlackboxSnapshotDto,
-    ResearchExportVerificationDto, SectorBreadthSnapshotDto, TopDownSymbolContextDto,
-    ValuationQuarterDto, Vm01MarketContextDto, YumekoBridgeStatus, YumekoPracticalBasketsDto,
-    YumekoReadOnlyBridge,
+    QmvTechnicalMetricsPointDto, ResearchExportVerificationDto, SectorBreadthSnapshotDto,
+    TopDownSymbolContextDto, ValuationQuarterDto, Vm01MarketContextDto, YumekoBridgeStatus,
+    YumekoPracticalBasketsDto, YumekoReadOnlyBridge,
 };
 pub use weekly_plan::{
     WEEKLY_SCENARIO_META_PREFIX, WEEKLY_SCENARIO_PLAN_SCHEMA_V1, WeeklyFocusSymbolPlanV1,

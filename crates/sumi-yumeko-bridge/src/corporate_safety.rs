@@ -1650,6 +1650,38 @@ fn merge_period_input(dst: &mut PeriodFinancialInput, src: PeriodFinancialInput)
     dst.audit_or_restriction_flag |= src.audit_or_restriction_flag;
 }
 
+/// Builds the 6 canonical B-tree index-friendly entity/symbol bind variants
+/// (`"FPT"`, `"fpt"`, `"HOSE:FPT"`, `"HNX:FPT"`, `"UPCOM:FPT"`, and raw/titlecase fallback)
+/// so SQLite executes `O(log N)` multi-point B-tree seeks (`IN (?1, ?2, ?3, ?4, ?5, ?6)`)
+/// instead of full-table scans caused by `UPPER(entity) = ?` (`[P0-09]`).
+#[must_use]
+pub(crate) fn canonical_symbol_sql_variants(raw: &str) -> [String; 6] {
+    let trimmed = raw.trim();
+    let bare_upper = strip_exchange_prefix(trimmed).trim().to_ascii_uppercase();
+    let bare_lower = bare_upper.to_ascii_lowercase();
+    let hose = format!("HOSE:{bare_upper}");
+    let hnx = format!("HNX:{bare_upper}");
+    let upcom = format!("UPCOM:{bare_upper}");
+    let extra = if !trimmed.is_empty()
+        && trimmed != bare_upper
+        && trimmed != bare_lower
+        && trimmed != hose
+        && trimmed != hnx
+        && trimmed != upcom
+    {
+        trimmed.to_owned()
+    } else if !bare_upper.is_empty() {
+        let mut chars = bare_upper.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first, chars.as_str().to_ascii_lowercase()),
+            None => bare_upper.clone(),
+        }
+    } else {
+        String::new()
+    };
+    [bare_upper, bare_lower, hose, hnx, upcom, extra]
+}
+
 fn load_symbol_financial_inputs_ro(
     primary_conn: Option<&Connection>,
     shared_conn: Option<&Connection>,
@@ -1657,6 +1689,7 @@ fn load_symbol_financial_inputs_ro(
     as_of: Option<&str>,
 ) -> BridgeResult<Vec<PeriodFinancialInput>> {
     let sym = strip_exchange_prefix(symbol).to_ascii_uppercase();
+    let sym_vars = canonical_symbol_sql_variants(symbol);
     let as_of_date = as_of
         .map(str::trim)
         .filter(|s| s.len() == 10)
@@ -1688,14 +1721,15 @@ fn load_symbol_financial_inputs_ro(
                 format!(
                     "SELECT period, eps, bvps, {roe_expr}, roa, debt_to_equity, {metrics_expr}, content_date
                      FROM symbol_valuation_snapshots
-                     WHERE UPPER(symbol) = ?1 AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?2)
+                     WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
+                       AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?7)
                      ORDER BY period DESC LIMIT 120"
                 )
             } else {
                 format!(
                     "SELECT period, eps, bvps, {roe_expr}, roa, debt_to_equity, {metrics_expr}, content_date
                      FROM symbol_valuation_snapshots
-                     WHERE UPPER(symbol) = ?1
+                     WHERE symbol IN (?1, ?2, ?3, ?4, ?5, ?6)
                      ORDER BY period DESC LIMIT 60"
                 )
             };
@@ -1728,11 +1762,34 @@ fn load_symbol_financial_inputs_ro(
             };
             let collected: Vec<(PeriodFinancialInput, Option<String>)> =
                 if let Some(cut) = as_of_clean {
-                    stmt.query_map(params![&sym, cut], map_fn)?
-                        .flatten()
-                        .collect()
+                    stmt.query_map(
+                        params![
+                            &sym_vars[0],
+                            &sym_vars[1],
+                            &sym_vars[2],
+                            &sym_vars[3],
+                            &sym_vars[4],
+                            &sym_vars[5],
+                            cut
+                        ],
+                        map_fn,
+                    )?
+                    .flatten()
+                    .collect()
                 } else {
-                    stmt.query_map(params![&sym], map_fn)?.flatten().collect()
+                    stmt.query_map(
+                        params![
+                            &sym_vars[0],
+                            &sym_vars[1],
+                            &sym_vars[2],
+                            &sym_vars[3],
+                            &sym_vars[4],
+                            &sym_vars[5]
+                        ],
+                        map_fn,
+                    )?
+                    .flatten()
+                    .collect()
                 };
 
             for (row, cdate_opt) in collected {
@@ -2099,14 +2156,14 @@ fn load_symbol_financial_inputs_ro(
                 let sql_tab = if as_of_clean.is_some() {
                     "SELECT content_date, schema_ref, body
                      FROM qmv_compact_rows
-                     WHERE family = 'symbol_tab' AND UPPER(entity) = ?1
-                       AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?2)
+                     WHERE family = 'symbol_tab' AND entity IN (?1, ?2, ?3, ?4, ?5, ?6)
+                       AND (content_date IS NULL OR TRIM(content_date) = '' OR substr(TRIM(content_date), 1, 10) <= ?7)
                        AND (body LIKE '%\"KQKD\"%' OR body LIKE '%\"CDKT\"%' OR body LIKE '%\"LCTT\"%' OR body LIKE '%\"CSTC\"%')
                      ORDER BY COALESCE(content_date, '') DESC, revision DESC"
                 } else {
                     "SELECT content_date, schema_ref, body
                      FROM qmv_compact_rows
-                     WHERE family = 'symbol_tab' AND UPPER(entity) = ?1
+                     WHERE family = 'symbol_tab' AND entity IN (?1, ?2, ?3, ?4, ?5, ?6)
                        AND (body LIKE '%\"KQKD\"%' OR body LIKE '%\"CDKT\"%' OR body LIKE '%\"LCTT\"%' OR body LIKE '%\"CSTC\"%')
                      ORDER BY COALESCE(content_date, '') DESC, revision DESC"
                 };
@@ -2120,11 +2177,34 @@ fn load_symbol_financial_inputs_ro(
                     };
                     let tab_rows: Vec<(Option<String>, String, String)> =
                         if let Some(cut) = as_of_clean {
-                            stmt.query_map(params![&sym, cut], row_fn)?
-                                .flatten()
-                                .collect()
+                            stmt.query_map(
+                                params![
+                                    &sym_vars[0],
+                                    &sym_vars[1],
+                                    &sym_vars[2],
+                                    &sym_vars[3],
+                                    &sym_vars[4],
+                                    &sym_vars[5],
+                                    cut
+                                ],
+                                row_fn,
+                            )?
+                            .flatten()
+                            .collect()
                         } else {
-                            stmt.query_map(params![&sym], row_fn)?.flatten().collect()
+                            stmt.query_map(
+                                params![
+                                    &sym_vars[0],
+                                    &sym_vars[1],
+                                    &sym_vars[2],
+                                    &sym_vars[3],
+                                    &sym_vars[4],
+                                    &sym_vars[5]
+                                ],
+                                row_fn,
+                            )?
+                            .flatten()
+                            .collect()
                         };
                     for (cdate_opt, sref, body_str) in tab_rows {
                         let Some(fields) = schemas.get(&sref) else {
@@ -2392,7 +2472,7 @@ fn lookup_symbol_icb_ro(
     shared_conn: Option<&Connection>,
     symbol: &str,
 ) -> (Option<String>, Option<String>) {
-    let sym = symbol.trim().to_ascii_uppercase();
+    let sym_vars = canonical_symbol_sql_variants(symbol);
     for conn in [primary_conn, shared_conn].into_iter().flatten() {
         let Ok(true) = table_exists_ro(conn, "qmv_compact_rows") else {
             continue;
@@ -2404,10 +2484,17 @@ fn lookup_symbol_icb_ro(
             "SELECT r.body, s.body
              FROM qmv_compact_rows r
              JOIN qmv_compact_schemas s ON s.id = r.schema_ref
-             WHERE r.family = 'division_current' AND UPPER(r.entity) = ?1
+             WHERE r.family = 'division_current' AND r.entity IN (?1, ?2, ?3, ?4, ?5, ?6)
              ORDER BY COALESCE(r.content_date, '') DESC, r.revision DESC
              LIMIT 1",
-            params![&sym],
+            params![
+                &sym_vars[0],
+                &sym_vars[1],
+                &sym_vars[2],
+                &sym_vars[3],
+                &sym_vars[4],
+                &sym_vars[5]
+            ],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         ) else {
             continue;
@@ -2690,7 +2777,7 @@ pub fn evaluate_market_store_corporate_safety_map(
 ) -> BridgeResult<HashMap<String, CorporateSafetyAuditDto>> {
     let tax_map = store.load_vn_symbol_taxonomy_map().unwrap_or_default();
     let full_by_sym = store
-        .load_all_full_pit_quarterly_fundamentals()
+        .load_all_full_pit_quarterly_fundamentals_without_notes()
         .map_err(|e| crate::contract::BridgeError::Contract(e.to_string()))?;
     let mut all_syms: BTreeSet<String> = full_by_sym.keys().cloned().collect();
     for sym in tax_map.keys() {
@@ -2708,6 +2795,82 @@ pub fn evaluate_market_store_corporate_safety_map(
             evaluate_full_pit_rows_corporate_safety(&sym, as_of, rows, icb_code, icb_name),
         );
     }
+    out.shrink_to_fit();
+    Ok(out)
+}
+
+/// Evaluates Corporate Safety & 3-Statement Forensic BCTC strictly for `target_symbols`
+/// (`WHERE symbol IN (...)` via [`sumi_data::SqliteMarketStore::load_full_pit_quarterly_fundamentals_for_symbols`]),
+/// eliminating the `+436.7 MB` full-universe BCTC load during Personal Trade Forensics (`[P0-08]`).
+pub fn evaluate_market_store_corporate_safety_for_symbols(
+    store: &sumi_data::SqliteMarketStore,
+    target_symbols: &BTreeSet<String>,
+    as_of: Option<&str>,
+) -> BridgeResult<HashMap<String, CorporateSafetyAuditDto>> {
+    if target_symbols.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut clean_syms = BTreeSet::new();
+    for raw in target_symbols {
+        let sym = strip_exchange_prefix(raw).trim().to_ascii_uppercase();
+        if !sym.is_empty() {
+            clean_syms.insert(sym);
+        }
+    }
+    if clean_syms.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let full_by_sym = store
+        .load_full_pit_quarterly_fundamentals_for_symbols(&clean_syms)
+        .map_err(|e| crate::contract::BridgeError::Contract(e.to_string()))?;
+    let tax_map = if clean_syms.len() > 12 {
+        Some(store.load_vn_symbol_taxonomy_map().unwrap_or_default())
+    } else {
+        None
+    };
+    let mut out = HashMap::with_capacity(clean_syms.len());
+    for sym in clean_syms {
+        let rows = full_by_sym.get(&sym).map(Vec::as_slice).unwrap_or(&[]);
+        let owned_icb;
+        let (icb_code, icb_name) = if let Some(ref tm) = tax_map {
+            match tm.get(&sym) {
+                Some((c, n, _, _)) => (c.as_deref(), n.as_deref()),
+                None => (None, None),
+            }
+        } else {
+            owned_icb = lookup_market_store_icb(store, &sym);
+            (owned_icb.0.as_deref(), owned_icb.1.as_deref())
+        };
+        out.insert(
+            sym.clone(),
+            evaluate_full_pit_rows_corporate_safety(&sym, as_of, rows, icb_code, icb_name),
+        );
+    }
+    drop(full_by_sym);
+    out.shrink_to_fit();
+    Ok(out)
+}
+
+/// Evaluates Corporate Safety Gates across Yumeko's read-only connections strictly for `target_symbols`.
+pub fn read_corporate_safety_for_symbols_ro(
+    primary_conn: Option<&Connection>,
+    shared_conn: Option<&Connection>,
+    target_symbols: &BTreeSet<String>,
+    as_of: Option<&str>,
+) -> BridgeResult<HashMap<String, CorporateSafetyAuditDto>> {
+    if target_symbols.is_empty() || (primary_conn.is_none() && shared_conn.is_none()) {
+        return Ok(HashMap::new());
+    }
+    let mut out = HashMap::with_capacity(target_symbols.len());
+    for raw in target_symbols {
+        let sym = strip_exchange_prefix(raw).trim().to_ascii_uppercase();
+        if sym.is_empty() || out.contains_key(&sym) {
+            continue;
+        }
+        let audit = evaluate_corporate_safety_ro(primary_conn, shared_conn, &sym, as_of)?;
+        out.insert(sym, audit);
+    }
+    out.shrink_to_fit();
     Ok(out)
 }
 

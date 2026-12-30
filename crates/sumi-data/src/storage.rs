@@ -4345,11 +4345,74 @@ impl SqliteMarketStore {
             Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>,
         >,
     > {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
-        Self::load_full_pit_rows_from_conn(&conn, None)
+        let ro_conn = self.open_read_conn()?;
+        let guard;
+        let conn: &Connection = if let Some(ref c) = ro_conn {
+            c
+        } else {
+            guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &guard
+        };
+        Self::load_full_pit_rows_from_conn(conn, None, None, true)
+    }
+
+    /// Bulk-loads all 58 numeric 3-statement PIT quarterly fundamental columns while omitting
+    /// `note_metrics_json` (`NULL`) so full-universe Screener safety sweeps never allocate
+    /// `45,000+` unused JSON note strings on the heap (`[P0-08]`).
+    pub fn load_all_full_pit_quarterly_fundamentals_without_notes(
+        &self,
+    ) -> Result<
+        std::collections::HashMap<
+            String,
+            Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>,
+        >,
+    > {
+        let ro_conn = self.open_read_conn()?;
+        let guard;
+        let conn: &Connection = if let Some(ref c) = ro_conn {
+            c
+        } else {
+            guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &guard
+        };
+        Self::load_full_pit_rows_from_conn(conn, None, None, false)
+    }
+
+    /// Loads **59-column** 3-statement PIT quarterly fundamental rows strictly for `target_symbols`
+    /// (`WHERE symbol IN (...)` hitting `idx_pit_qfunda_visible_ts`, returning an empty `BTreeMap`
+    /// with `0` SQLite queries when `target_symbols` is empty — `[P0-08]`).
+    pub fn load_full_pit_quarterly_fundamentals_for_symbols(
+        &self,
+        target_symbols: &std::collections::BTreeSet<String>,
+    ) -> Result<
+        std::collections::BTreeMap<
+            String,
+            Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>,
+        >,
+    > {
+        let clean_syms = normalize_target_pit_symbol_set(target_symbols);
+        if clean_syms.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let ro_conn = self.open_read_conn()?;
+        let guard;
+        let conn: &Connection = if let Some(ref c) = ro_conn {
+            c
+        } else {
+            guard = self
+                .conn
+                .lock()
+                .map_err(|_| DataError::Storage("SQLite mutex poisoned".to_owned()))?;
+            &guard
+        };
+        let loaded = Self::load_full_pit_rows_from_conn(conn, None, Some(&clean_syms), true)?;
+        Ok(loaded.into_iter().collect())
     }
 
     /// Queries **59-column** 3-statement PIT quarterly fundamental rows for `symbol` visible at
@@ -4376,19 +4439,27 @@ impl SqliteMarketStore {
             .rsplit_once(':')
             .map_or(symbol.trim(), |(_, s)| s.trim())
             .to_ascii_uppercase();
-        let mut map = Self::load_full_pit_rows_from_conn(conn, Some((&sym, as_of_ts_ms)))?;
+        let mut map =
+            Self::load_full_pit_rows_from_conn(conn, Some((&sym, as_of_ts_ms)), None, true)?;
         Ok(map.remove(&sym).unwrap_or_default())
     }
 
     fn load_full_pit_rows_from_conn(
         conn: &Connection,
         sym_cutoff: Option<(&str, i64)>,
+        subset_symbols: Option<&[String]>,
+        include_notes: bool,
     ) -> Result<
         std::collections::HashMap<
             String,
             Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>,
         >,
     > {
+        if let Some(syms) = subset_symbols
+            && syms.is_empty()
+        {
+            return Ok(std::collections::HashMap::new());
+        }
         let has_tbl: Option<i32> = conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_pit_quarterly_fundamentals'",
@@ -4419,16 +4490,17 @@ impl SqliteMarketStore {
         let npt_expr = expr_for("npat_total_vnd");
         let extra_select = PIT_THREE_STATEMENT_EXTRA_COLUMNS
             .iter()
-            .map(|(n, _)| expr_for(n))
+            .map(|(n, _)| {
+                if !include_notes && *n == "note_metrics_json" {
+                    "NULL"
+                } else {
+                    expr_for(n)
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
 
-        let where_clause = if sym_cutoff.is_some() {
-            "WHERE symbol = ?1 AND public_visible_ts_ms <= ?2"
-        } else {
-            ""
-        };
-        let sql = format!(
+        let select_prefix = format!(
             r#"
             SELECT exchange, symbol, fiscal_year, fiscal_quarter, {fye_expr}, period_end_ms,
                    published_at_ms, public_visible_ts_ms,
@@ -4436,20 +4508,21 @@ impl SqliteMarketStore {
                    eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, {dil_expr}, source,
                    {extra_select}
             FROM symbol_pit_quarterly_fundamentals
-            {where_clause}
+            "#
+        );
+        let order_suffix = r#"
             ORDER BY symbol ASC, fiscal_year ASC, fiscal_quarter ASC,
                      CASE exchange WHEN 'HOSE' THEN 3 WHEN 'HNX' THEN 2 WHEN 'UPCOM' THEN 1 ELSE 0 END DESC,
                      updated_at_ms DESC, public_visible_ts_ms ASC
-            "#
-        );
-        let mut stmt = conn.prepare(&sql)?;
+        "#;
+
         let mut raw_map: std::collections::HashMap<
             String,
             std::collections::BTreeMap<
                 (i32, u8),
                 crate::pit_bctc_importer::PitThreeStatementQuarterRow,
             >,
-        > = std::collections::HashMap::new();
+        > = std::collections::HashMap::with_capacity(subset_symbols.map_or(256, <[String]>::len));
 
         let parse_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<
             crate::pit_bctc_importer::PitThreeStatementQuarterRow,
@@ -4540,11 +4613,31 @@ impl SqliteMarketStore {
         };
 
         if let Some((s, cutoff)) = sym_cutoff {
+            let sql = format!(
+                "{select_prefix} WHERE symbol = ?1 AND public_visible_ts_ms <= ?2 {order_suffix}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(params![s, cutoff])?;
             while let Some(r) = rows.next()? {
                 ingest(parse_row(r)?);
             }
+        } else if let Some(syms) = subset_symbols {
+            for chunk in syms.chunks(200) {
+                let placeholders = (1..=chunk.len())
+                    .map(|idx| format!("?{idx}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql =
+                    format!("{select_prefix} WHERE symbol IN ({placeholders}) {order_suffix}");
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    ingest(parse_row(r)?);
+                }
+            }
         } else {
+            let sql = format!("{select_prefix} {order_suffix}");
+            let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 ingest(parse_row(r)?);
@@ -4553,7 +4646,11 @@ impl SqliteMarketStore {
 
         Ok(raw_map
             .into_iter()
-            .map(|(k, btm)| (k, btm.into_values().collect()))
+            .map(|(k, btm)| {
+                let mut vec: Vec<_> = btm.into_values().collect();
+                vec.shrink_to_fit();
+                (k, vec)
+            })
             .collect())
     }
 
@@ -6180,6 +6277,44 @@ fn refresh_series_meta_tx(
     Ok(())
 }
 
+fn normalize_target_pit_symbol_set(
+    target_symbols: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let mut dedup = std::collections::BTreeSet::new();
+    for raw in target_symbols {
+        let trimmed = raw.trim();
+        let bare = trimmed
+            .rsplit_once(':')
+            .map_or(trimmed, |(_, s)| s.trim())
+            .to_ascii_uppercase();
+        if !bare.is_empty() {
+            dedup.insert(bare);
+        }
+    }
+    dedup.into_iter().collect()
+}
+
+/// Loads **59-column** 3-statement PIT quarterly fundamental rows strictly for `target_symbols`
+/// from `db_path` (`WHERE symbol IN (...)` hitting `idx_pit_qfunda_visible_ts`).
+///
+/// Short-circuits with `Ok(BTreeMap::new())` (`0` file opens, `0` SQLite queries) whenever
+/// `target_symbols` is empty (`[P0-08]`).
+pub fn load_full_pit_quarterly_fundamentals_for_symbols(
+    db_path: &Path,
+    target_symbols: &std::collections::BTreeSet<String>,
+) -> Result<
+    std::collections::BTreeMap<String, Vec<crate::pit_bctc_importer::PitThreeStatementQuarterRow>>,
+> {
+    let clean_syms = normalize_target_pit_symbol_set(target_symbols);
+    if clean_syms.is_empty() || !db_path.is_file() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let conn = open_sqlite_readonly_zero_mutation(db_path, 5_000)?;
+    let loaded =
+        SqliteMarketStore::load_full_pit_rows_from_conn(&conn, None, Some(&clean_syms), true)?;
+    Ok(loaded.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -7727,5 +7862,87 @@ mod tests {
         assert_eq!(post_atc_fresh.fresh_series, 0);
         assert_eq!(post_atc_fresh.stale_series, 1);
         assert_eq!(post_atc_fresh.max_missing_sessions, 1);
+    }
+
+    #[test]
+    fn wave_b_load_full_pit_quarterly_fundamentals_for_symbols_queries_only_requested_subset() {
+        // 1. Empty target symbol set MUST short-circuit with 0 file opens / 0 SQLite queries
+        //    (succeeds cleanly even when db_path does not exist).
+        let empty_set = std::collections::BTreeSet::new();
+        let nonexistent = std::env::temp_dir().join("sumi_nonexistent_wave_b_pit_empty.db");
+        let empty_res =
+            load_full_pit_quarterly_fundamentals_for_symbols(&nonexistent, &empty_set).unwrap();
+        assert!(empty_res.is_empty());
+
+        // 2. Seed 50 symbols into SQLite, then request only `{"HOSE:FPT", "vcb"}` ->
+        //    MUST load strictly `FPT` and `VCB` (0 full-universe materialization).
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("subset_pit_bctc.db");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+        let mut records = Vec::new();
+        for idx in 0..48_usize {
+            records.push(PitQuarterlyFundamentalRecord {
+                exchange: "HOSE".to_owned(),
+                symbol: format!("SYM{idx:02}"),
+                fiscal_year: 2025,
+                fiscal_quarter: 4,
+                fye_month: Some(12),
+                period_end_ms: 1_767_139_200_000,
+                published_at_ms: Some(1_769_385_600_000),
+                public_visible_ts_ms: 1_769_385_600_000,
+                eps_ttm: Some(2_500.0 + idx as f64),
+                eps_yoy_pct: Some(12.0),
+                roe_pct: Some(15.0),
+                net_profit_yoy_pct: Some(10.0),
+                dilution_pct: Some(0.0),
+                source: "test".to_owned(),
+                updated_at_ms: 1_769_385_600_000,
+            });
+        }
+        for (sym, eps) in [("FPT", 6_100.0), ("VCB", 5_400.0)] {
+            records.push(PitQuarterlyFundamentalRecord {
+                exchange: "HOSE".to_owned(),
+                symbol: sym.to_owned(),
+                fiscal_year: 2025,
+                fiscal_quarter: 4,
+                fye_month: Some(12),
+                period_end_ms: 1_767_139_200_000,
+                published_at_ms: Some(1_769_385_600_000),
+                public_visible_ts_ms: 1_769_385_600_000,
+                eps_ttm: Some(eps),
+                eps_yoy_pct: Some(18.5),
+                roe_pct: Some(22.0),
+                net_profit_yoy_pct: Some(19.0),
+                dilution_pct: Some(0.0),
+                source: "test".to_owned(),
+                updated_at_ms: 1_769_385_600_000,
+            });
+        }
+        store.upsert_pit_quarterly_fundamentals(&records).unwrap();
+
+        assert!(
+            store
+                .load_full_pit_quarterly_fundamentals_for_symbols(&empty_set)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut targets = std::collections::BTreeSet::new();
+        targets.insert("HOSE:FPT".to_owned());
+        targets.insert("vcb".to_owned());
+        targets.insert("   ".to_owned());
+
+        let subset_from_store = store
+            .load_full_pit_quarterly_fundamentals_for_symbols(&targets)
+            .unwrap();
+        let subset_from_path =
+            load_full_pit_quarterly_fundamentals_for_symbols(&db_path, &targets).unwrap();
+        assert_eq!(subset_from_store.len(), 2);
+        assert_eq!(subset_from_path.len(), 2);
+        assert!(subset_from_store.contains_key("FPT"));
+        assert!(subset_from_store.contains_key("VCB"));
+        assert!(!subset_from_store.contains_key("SYM00"));
+        assert_eq!(subset_from_path["FPT"][0].base.eps_ttm, Some(6_100.0));
+        assert_eq!(subset_from_path["VCB"][0].base.eps_ttm, Some(5_400.0));
     }
 }
