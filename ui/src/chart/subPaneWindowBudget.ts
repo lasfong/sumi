@@ -64,7 +64,7 @@ export function computeSubPaneHeightBudget(
   const minOpenPanePx = isMultiPane
     ? 50
     : containerHeight > 0 &&
-        (containerHeight < 320 || (containerHeight >= 380 && containerHeight < 500)) &&
+        (containerHeight < 320 || (containerHeight >= 350 && containerHeight < 500)) &&
         subSpecs.length >= 4
       ? 48
       : 52
@@ -82,8 +82,8 @@ export function computeSubPaneHeightBudget(
     Math.floor(containerHeight) - 26 - separatorOverhead - explicitCollapsedSpecs.length * 22
   const baseAvailForRatio = Math.max(180, rawNetAvailAfterExplicit)
   const protectedSingleChartFloor =
-    !isMultiPane && containerHeight >= 380
-      ? Math.min(258, Math.floor(containerHeight * 0.58))
+    !isMultiPane && containerHeight >= 350
+      ? Math.min(258, Math.floor(containerHeight * 0.665))
       : 150
   const targetMinCandle = isMultiPane
     ? Math.max(180, Math.floor(baseAvailForRatio * 0.58))
@@ -404,12 +404,22 @@ export function buildPaneIndicatorExtendDataAndSignature(params: {
       : isFinInd
         ? {
             ticker,
+            expectedTicker: ticker,
             asOf: effectiveAsOf ?? null,
             interval,
             adjustmentMode,
-            adj1DBars: finAdj1DBars,
-            raw1DBars: finRaw1DBars,
-            corpEvents,
+            adj1DBarsLen: finAdj1DBars?.length ?? 0,
+            raw1DBarsLen: finRaw1DBars?.length ?? 0,
+            corpEventsLen: corpEvents?.length ?? 0,
+            // Opaque getter closure (`[NEW-P0-FIN-MERGE-01]`): `klinecharts@10.1.1` `overrideIndicator`
+            // deep-merges plain arrays element-by-element without shrinking `.length`; wrapping arrays inside
+            // a function swaps the reference atomically in O(1) with `0` stale tail bars across symbol switches!
+            getSplitPlaneContext: () => ({
+              ticker,
+              adj1DBars: finAdj1DBars,
+              raw1DBars: finRaw1DBars,
+              corpEvents,
+            }),
             calcRev: fundaRevKey,
           }
         : undefined

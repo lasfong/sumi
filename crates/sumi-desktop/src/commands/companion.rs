@@ -292,6 +292,15 @@ fn companion_forensics_cmd_cache() -> &'static std::sync::Mutex<Vec<ForensicsCmd
     CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(2)))
 }
 
+/// Clears and shrinks all in-RAM Companion forensics, holding-shield, and pre-trade caches (`[P0-08]`).
+pub fn clear_companion_ram_caches() {
+    if let Ok(mut guard) = companion_forensics_cmd_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    sumi_agent_memory::clear_personal_memory_ram_caches();
+}
+
 #[tauri::command]
 pub async fn companion_get_forensics_report_cmd(
     state: State<'_, AppState>,
@@ -374,6 +383,8 @@ pub async fn companion_get_forensics_report_with_state(
                 }
                 cache_guard.push((cmd_key, std::sync::Arc::clone(&computed)));
             }
+            market_store.shrink_sqlite_memory();
+            sumi_data::release_unused_allocator_pages();
             computed
         };
 

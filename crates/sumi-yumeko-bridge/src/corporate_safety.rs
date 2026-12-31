@@ -211,6 +211,8 @@ pub fn open_strict_readonly_sqlite(path: &Path) -> BridgeResult<Option<Connectio
     let conn = sumi_data::open_sqlite_readonly_zero_mutation(path, 3_000)?;
     conn.pragma_update(None, "query_only", "ON")?;
     let _ = conn.pragma_update(None, "trusted_schema", "OFF");
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "cache_size", -6_000_i64);
     Ok(Some(conn))
 }
 
@@ -1676,6 +1678,17 @@ fn compact_schema_cache()
     static CACHE: OnceLock<Mutex<HashMap<OwnerCacheKey, std::sync::Arc<CompactSchemaFieldMap>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn clear_corporate_safety_runtime_caches() {
+    if let Ok(mut guard) = owner_scope_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    if let Ok(mut guard) = compact_schema_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
 }
 
 pub(crate) fn resolve_cached_compact_schema_fields(
@@ -3208,7 +3221,7 @@ pub fn evaluate_market_store_corporate_safety_for_symbols(
         return Ok(HashMap::new());
     }
     let full_by_sym = store
-        .load_full_pit_quarterly_fundamentals_for_symbols(&clean_syms)
+        .load_full_pit_quarterly_fundamentals_without_notes_for_symbols(&clean_syms)
         .map_err(|e| crate::contract::BridgeError::Contract(e.to_string()))?;
     let tax_map = if clean_syms.len() > 12 {
         Some(store.load_vn_symbol_taxonomy_map().unwrap_or_default())
@@ -3233,7 +3246,10 @@ pub fn evaluate_market_store_corporate_safety_for_symbols(
             evaluate_full_pit_rows_corporate_safety(&sym, as_of, rows, icb_code, icb_name),
         );
     }
+    drop(tax_map);
     drop(full_by_sym);
+    store.shrink_sqlite_memory();
+    sumi_data::release_unused_allocator_pages();
     out.shrink_to_fit();
     Ok(out)
 }

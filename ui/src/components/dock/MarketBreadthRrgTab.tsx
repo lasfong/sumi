@@ -459,6 +459,7 @@ export const MarketBreadthRrgTab: React.FC = () => {
   const setBottomDockFullTableMode = useWorkspaceStore((s) => s.setBottomDockFullTableMode)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const replay = useWorkspaceStore((s) => s.replay)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
   const eodSyncCompletedNonce = useWorkspaceStore((s) => s.eodSyncCompletedNonce)
   const theme = useWorkspaceStore((s) => s.theme)
   const bottomDockFullTableMode = useWorkspaceStore((s) => s.bottomDockFullTableMode)
@@ -509,8 +510,9 @@ export const MarketBreadthRrgTab: React.FC = () => {
   }, [scope, yumekoAsOf, pushToast])
 
   useEffect(() => {
+    if (replay?.active && replayPlaying) return
     void loadData()
-  }, [loadData, replay?.cutoffTimestampMs, eodSyncCompletedNonce])
+  }, [loadData, replay?.active, replay?.cutoffTimestampMs, replayPlaying, eodSyncCompletedNonce])
 
   const snap = data?.snapshot
   const bb = data?.marketBreadthBb

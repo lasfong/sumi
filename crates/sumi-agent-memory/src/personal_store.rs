@@ -389,6 +389,23 @@ fn pretrade_symbol_tech_cache() -> &'static std::sync::Mutex<PretradeTechCacheMa
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Evicts and shrinks all in-RAM personal forensics, holding-shield, and pre-trade technical
+/// caches before full-market 16-year simulations (`[P0-08]`).
+pub fn clear_personal_memory_ram_caches() {
+    if let Ok(mut guard) = forensics_report_ram_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    if let Ok(mut guard) = holding_shield_ram_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    if let Ok(mut guard) = pretrade_symbol_tech_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 fn resolve_market_candles_watermark_as_of(
     market_store: Option<&SqliteMarketStore>,
     as_of: &str,
@@ -1916,6 +1933,12 @@ impl SumiAgentMemoryStore {
         {
             self.distill_forensic_v4_lessons(&report_arc, as_of);
         }
+
+        if let Some(st) = market_store {
+            st.shrink_sqlite_memory();
+        }
+        sumi_yumeko_bridge::clear_bridge_runtime_caches();
+        sumi_data::release_unused_allocator_pages();
 
         Ok(report_arc)
     }

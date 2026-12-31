@@ -420,7 +420,7 @@ const SCREENER_CACHE_TTL: Duration = Duration::from_secs(1800);
 const PRESERVED_BREADTH_TTL: Duration = Duration::from_secs(1800);
 const MAX_CACHED_UNIVERSE_SNAPSHOTS: usize = 2;
 const SCREENER_MAX_RECENT_PIT_QUARTERS: usize = 12;
-const SCREENER_SYMBOL_CHUNK_SIZE: usize = 128;
+const SCREENER_SYMBOL_CHUNK_SIZE: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScreenerDataSignature {
@@ -605,7 +605,9 @@ impl ScreenerRuntimeCache {
     pub fn clear(&mut self) {
         self.aux_maps = None;
         self.universes.clear();
+        self.universes.shrink_to_fit();
         self.preserved_pit_breadth.clear();
+        self.preserved_pit_breadth.shrink_to_fit();
     }
 
     /// Refreshes single-symbol screener caches after an on-demand `1D Unadjusted` tail-desync heal
@@ -1605,6 +1607,7 @@ fn scan_symbol_slice_to_entries(
                         base_row,
                     });
                 }
+                sumi_data::release_unused_allocator_pages();
                 local
             }));
         }
@@ -1813,6 +1816,8 @@ fn build_universe_snapshot_chunked_from_store(
                 )
             })
             .collect();
+    store.shrink_sqlite_memory();
+    sumi_data::release_unused_allocator_pages();
 
     let pit_breadth_above_sma50_pct = if pit_dt12_total > 0 {
         Some((pit_dt12_above_sma50 as f64 / pit_dt12_total as f64) * 100.0)
@@ -1912,9 +1917,12 @@ fn build_universe_snapshot_chunked_from_store(
             scan_symbol_slice_to_entries(&chunk_series, aux, blind_masked, replay_cutoff_ms, &mctx);
         drop(chunk_series);
         entries.extend(chunk_entries);
+        store.shrink_sqlite_memory();
+        sumi_data::release_unused_allocator_pages();
     }
     entries.shrink_to_fit();
     store.shrink_sqlite_memory();
+    sumi_yumeko_bridge::clear_bridge_runtime_caches();
     sumi_data::release_unused_allocator_pages();
 
     CachedUniverseSnapshot {
@@ -2431,7 +2439,7 @@ pub async fn run_stock_screener_with_state(
                     g.clear();
                 }
                 crate::state::bump_rrg_cache_epoch();
-                crate::commands::autonomous_inspector::invalidate_autonomous_inspector_live_cache();
+                crate::state::bump_inspector_cache_epoch();
             }
         }
     }

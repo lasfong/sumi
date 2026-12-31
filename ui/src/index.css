@@ -495,6 +495,25 @@ dialog.tv-dialog::backdrop {
     background-color: var(--tv-bg-panel);
   }
 
+  table.tv-table.tv-screener-compact-table th {
+    padding: 2px 8px;
+  }
+
+  table.tv-table.tv-screener-compact-table th:has(> button) {
+    padding: 0;
+  }
+
+  table.tv-table.tv-screener-compact-table th > button {
+    min-height: 24px;
+    height: 24px;
+    padding: 1px 8px;
+  }
+
+  table.tv-table.tv-screener-compact-table td {
+    padding: 1px 8px;
+    height: 28px;
+  }
+
   table.tv-table th.tv-sticky-col-right {
     z-index: 30;
     background-color: var(--tv-bg-panel);

@@ -8,6 +8,7 @@ import { ALL_INTERVALS } from './chart/periods'
 import type {
   DeepLinkPayload,
   IntervalKey,
+  LabToolKey,
   ReplaySnapshotResponse,
   UiMode,
 } from './types/market'
@@ -16,12 +17,17 @@ export function resolveWorkstationToastPositionClasses(params: {
   uiMode: UiMode
   replayBarVisible: boolean
   companionZen?: boolean
+  sumiAgentOpen?: boolean
+  activeLabTool?: LabToolKey
 }): string {
   if (params.uiMode === 'lab') {
+    if (params.activeLabTool === 'ai_skill_lab') {
+      return params.sumiAgentOpen ? 'bottom-4 left-[36%]' : 'bottom-4 left-[50%]'
+    }
     return params.replayBarVisible ? 'top-[148px] left-[52%]' : 'top-[116px] left-[52%]'
   }
   if (params.uiMode === 'companion' && !params.companionZen) {
-    return 'top-[112px] left-[66%]'
+    return params.sumiAgentOpen ? 'top-[112px] left-[53.5%]' : 'top-[112px] left-[66%]'
   }
   return 'top-[112px] left-[38%]'
 }
@@ -139,7 +145,9 @@ export const App: React.FC = () => {
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const toasts = useWorkspaceStore((s) => s.toasts)
   const uiMode = useWorkspaceStore((s) => s.uiMode)
+  const activeLabTool = useWorkspaceStore((s) => s.activeLabTool)
   const companionPreset = useWorkspaceStore((s) => s.companionPreset)
+  const sumiAgentOpen = useWorkspaceStore((s) => s.sumiAgentOpen)
   const sumiAgentWidth = useWorkspaceStore((s) => s.sumiAgentWidth)
   const proZenMode = useWorkspaceStore((s) => s.proZenMode)
   const clampGeometryToViewport = useWorkspaceStore((s) => s.clampGeometryToViewport)
@@ -1006,7 +1014,9 @@ export const App: React.FC = () => {
             uiMode,
             replayBarVisible: Boolean(replay?.active || replaySelectingCut),
             companionZen: companionPreset === 'zen_chart',
-          })} -translate-x-1/2 z-[110] flex flex-col items-center gap-1.5 w-max max-w-[min(380px,calc(100vw-72px))] pointer-events-none`}
+            sumiAgentOpen,
+            activeLabTool,
+          })} -translate-x-1/2 z-[110] flex flex-col items-center gap-1.5 w-max max-w-[min(340px,calc(100vw-72px))] pointer-events-none`}
         >
           {toasts.map((t) => (
             <div

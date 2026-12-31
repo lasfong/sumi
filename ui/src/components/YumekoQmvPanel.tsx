@@ -82,9 +82,15 @@ export const YumekoQmvPanel: React.FC = () => {
 
   const uiMode = useWorkspaceStore((s) => s.uiMode)
   const replay = useWorkspaceStore((s) => s.replay)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
   const effSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
   const activePane = panes.find((p) => p.slotId === effSlotId) ?? panes[0]
-  const effAsOf = resolveEffectiveCausalAsOf(yumekoAsOf, replay)
+  const rawEffAsOf = resolveEffectiveCausalAsOf(yumekoAsOf, replay)
+  const latchedEffAsOfRef = useRef<string | null>(rawEffAsOf)
+  if (!replay?.active || !replayPlaying) {
+    latchedEffAsOfRef.current = rawEffAsOf
+  }
+  const effAsOf = replay?.active && replayPlaying ? latchedEffAsOfRef.current : rawEffAsOf
 
   useEffect(() => {
     if (replay?.active && replay.blindDrill?.enabled && !replay.blindDrill.revealed) {

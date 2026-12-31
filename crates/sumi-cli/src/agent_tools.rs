@@ -386,6 +386,14 @@ fn live_nine_ball_cache() -> &'static std::sync::Mutex<NineBallCacheMap> {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Clears and shrinks the in-RAM `9-Ball` + `MarketTacticalPhase` snapshot cache (`[P0-08]`).
+pub fn clear_live_nine_ball_ram_cache() {
+    if let Ok(mut guard) = live_nine_ball_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 fn resolve_nine_ball_disk_cache_path(st: &SqliteMarketStore) -> Option<std::path::PathBuf> {
     let parent = st.path().parent()?;
     let bd = parent.join("agent_brain");
@@ -454,6 +462,60 @@ pub fn evaluate_live_nine_ball_snapshot_v2(
     as_of: Option<&str>,
 ) -> NineBallSnapTuple {
     evaluate_live_nine_ball_and_tactical_phase(store, as_of).0
+}
+
+/// Fast `< 0.2ms`, `0-MB` read-only lookup returning a cached `MarketTacticalPhaseSnapshotV1` from
+/// `live_nine_ball_cache` or `.nine_ball_snapshot_cache_v1.json` without triggering a full-universe
+/// 1,537-symbol cold rebuild (`[P0-08]`).
+#[must_use]
+pub fn peek_cached_nine_ball_tactical_phase(
+    store: Option<&SqliteMarketStore>,
+    as_of: Option<&str>,
+) -> Option<sumi_core::scanner::MarketTacticalPhaseSnapshotV1> {
+    let st = store?;
+    if !st.path().is_file() {
+        return None;
+    }
+    let as_of_clean = as_of.map(str::trim).filter(|s| !s.is_empty());
+    let cutoff_ms = as_of_clean.and_then(vn_as_of_end_of_day_ms);
+    let d1_wm = compute_d1_candles_watermark(st, cutoff_ms);
+    let wm_head_ms = d1_wm
+        .split(':')
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&v| v > 0);
+    let wm_latest_ymd = wm_head_ms.map(|ms| format_ts_sec_ymd(ms.div_euclid(1_000)));
+    let as_of_key = match (as_of_clean, wm_latest_ymd.as_deref()) {
+        (Some(req_ymd), Some(wm_ymd)) if req_ymd >= wm_ymd => "LATEST".to_owned(),
+        (Some(req_ymd), _) => req_ymd.to_owned(),
+        (None, _) => "LATEST".to_owned(),
+    };
+    let disk_key = (d1_wm.clone(), as_of_key.clone());
+    let cache_key = (
+        st.path().display().to_string(),
+        d1_wm.clone(),
+        as_of_key.clone(),
+    );
+    if let Ok(guard) = live_nine_ball_cache().lock()
+        && let Some(hit) = guard.get(&cache_key)
+    {
+        return hit.1.clone();
+    }
+    let disk_cache_path = resolve_nine_ball_disk_cache_path(st)?;
+    let raw = std::fs::read_to_string(disk_cache_path).ok()?;
+    let parsed = serde_json::from_str::<NineBallDiskCacheV1>(&raw).ok()?;
+    parsed
+        .entries
+        .into_iter()
+        .find(|(k, _)| {
+            k == &disk_key
+                || (as_of_key == "LATEST"
+                    && k.0 == d1_wm
+                    && wm_latest_ymd
+                        .as_deref()
+                        .is_some_and(|wm_ymd| k.1 == "LATEST" || k.1.as_str() >= wm_ymd))
+        })
+        .and_then(|(_, hit)| hit.1)
 }
 
 /// `v4.3` cached evaluation returning both the 6-tuple `NineBallSnapTuple` and the causal
@@ -558,56 +620,19 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
         None => BarQueryMode::Init,
     };
     let use_historical_pit = as_of_clean.is_some_and(|d| d < "2026-01-01");
+
+    // Resolve `PitUniverseTierCache` FIRST (streaming 32-symbol chunks) so surviving PIT tier
+    // caches sit at the bottom of the heap instead of above `1,537` temporary `QuickSym` vectors (`[P0-08]`)!
+    let pre_dyn_tiers =
+        sumi_data::PitUniverseTierCache::global().resolve_live_tiers_at(st, cutoff_sec);
+    st.shrink_sqlite_memory();
+    sumi_data::release_unused_allocator_pages();
+
     let unadj_map = st
         .load_vn_unadjusted_close_map(cutoff_ms)
         .unwrap_or_default();
 
-    let wm_latest_ms = cache_key
-        .1
-        .split(':')
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-        .filter(|&v| v > 0)
-        .or_else(|| {
-            st.d1_candles_watermark_as_of(cutoff_ms)
-                .ok()
-                .and_then(|wm| wm.split(':').next()?.parse::<i64>().ok())
-                .filter(|&v| v > 0)
-        });
-    let anchor_ms = match (cutoff_ms, wm_latest_ms) {
-        (Some(c), Some(w)) => c.min(w),
-        (Some(c), None) => c,
-        (None, Some(w)) => w,
-        (None, None) => 0,
-    };
-    let min_batch_ts_ms = if anchor_ms > 0 {
-        anchor_ms.saturating_sub(560 * 86_400_000)
-    } else {
-        0
-    };
-    let mut d1_splits_batch = st
-        .load_vn_d1_recent_bars_batch(min_batch_ts_ms, cutoff_ms)
-        .unwrap_or_default();
-    let mut d1_unadj_batch = if use_historical_pit {
-        st.load_vn_d1_recent_bars_batch_for_adjustment(
-            min_batch_ts_ms,
-            cutoff_ms,
-            Adjustment::Unadjusted,
-        )
-        .unwrap_or_default()
-    } else {
-        std::collections::HashMap::new()
-    };
-
-    struct QuickSym {
-        symbol: String,
-        group: QmvSectorGroup,
-        tier: QmvMoneyTier,
-        raw_px: Option<f64>,
-        candles: Vec<Candle>,
-        raw_candles: Vec<Candle>,
-    }
-    let mut owned = Vec::with_capacity(512);
+    let mut eligible_syms = Vec::with_capacity(1_600);
     for s in st.search_local_symbols("", None, 2_500).unwrap_or_default() {
         if !matches!(s.exchange.as_str(), "HOSE" | "HNX" | "UPCOM")
             || s.market_type == "index"
@@ -619,104 +644,111 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
         {
             continue;
         }
-        let Ok(key) = SymbolKey::parse(&s.ticker) else {
-            continue;
-        };
-        let tk_key = key.ticker();
-        let bars = match d1_splits_batch.remove(&tk_key) {
-            Some(b) if b.len() >= 240 || min_batch_ts_ms == 0 => b,
-            Some(b)
-                if st
-                    .series_meta(&SeriesKey::new(&key, Interval::D1, Adjustment::Splits))
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
-            {
-                b
-            }
-            _ => match st.query_bars_readonly(
-                &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
-                query_mode,
-                240,
-            ) {
-                Ok(p) => p.bars,
-                Err(_) => continue,
-            },
-        };
-        let bar_slice = if bars.len() > 240 {
-            &bars[bars.len() - 240..]
-        } else {
-            bars.as_slice()
-        };
-        if bar_slice.len() < 25 {
-            continue;
+        if let Ok(key) = SymbolKey::parse(&s.ticker) {
+            eligible_syms.push((key, s.ticker, s.symbol));
         }
-        let sym_up = s.symbol.to_ascii_uppercase();
-        let prof = lookup_qmv_profile(&sym_up);
-        let (fallback_grp, _) = resolve_vn_sector_and_group(&sym_up);
-        let grp = prof
-            .map(|p| sector_group_for_qmv(p.sector))
-            .unwrap_or(fallback_grp);
-        let candles: Vec<Candle> = bar_slice
-            .iter()
-            .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
-            .collect();
-        let mut raw_candles: Vec<Candle> = if use_historical_pit {
-            let ubars = match d1_unadj_batch.remove(&tk_key) {
-                Some(b) if b.len() >= 120 || min_batch_ts_ms == 0 => b,
-                _ => st
-                    .query_bars_readonly(
-                        &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
-                        query_mode,
-                        120,
-                    )
-                    .map(|p| p.bars)
-                    .unwrap_or_default(),
+    }
+
+    struct QuickSym {
+        symbol: String,
+        group: QmvSectorGroup,
+        tier: QmvMoneyTier,
+        raw_px: Option<f64>,
+        candles: Vec<Candle>,
+        raw_candles: Vec<Candle>,
+    }
+    let need_fallback_raw_candles = pre_dyn_tiers.is_none();
+    let mut owned = Vec::with_capacity(eligible_syms.len().min(1_600));
+    let mut chunk_keys = Vec::with_capacity(32);
+    for chunk in eligible_syms.chunks(32) {
+        chunk_keys.clear();
+        for (k, _, _) in chunk {
+            chunk_keys.push(k.clone());
+        }
+        let mut splits_chunk = st
+            .load_d1_bars_for_keys_chunk(&chunk_keys, Adjustment::Splits, cutoff_ms, 240)
+            .unwrap_or_default();
+        let mut unadj_chunk = if use_historical_pit && need_fallback_raw_candles {
+            st.load_d1_bars_for_keys_chunk(&chunk_keys, Adjustment::Unadjusted, cutoff_ms, 120)
+                .unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        for (key, ticker, symbol) in chunk {
+            let tk_key = key.ticker();
+            let Some(bars) = splits_chunk.remove(&tk_key) else {
+                continue;
             };
-            let uslice = if ubars.len() > 120 {
-                &ubars[ubars.len() - 120..]
-            } else {
-                ubars.as_slice()
-            };
-            uslice
+            if bars.len() < 25 {
+                continue;
+            }
+            let sym_up = symbol.to_ascii_uppercase();
+            let prof = lookup_qmv_profile(&sym_up);
+            let (fallback_grp, _) = resolve_vn_sector_and_group(&sym_up);
+            let grp = prof
+                .map(|p| sector_group_for_qmv(p.sector))
+                .unwrap_or(fallback_grp);
+            let mut candles: Vec<Candle> = bars
                 .iter()
                 .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let raw_px = unadj_map
-            .get(&s.ticker)
-            .or_else(|| unadj_map.get(&sym_up))
-            .copied()
-            .or_else(|| raw_candles.last().map(|b| b.close));
-        if raw_candles.is_empty()
-            && let (Some(rpx), Some(last_c)) = (raw_px, candles.last())
-            && rpx > 0.0
-        {
-            raw_candles.push(Candle {
-                open: rpx,
-                high: rpx,
-                low: rpx,
-                close: rpx,
-                ..last_c.clone()
+                .collect();
+            candles.shrink_to_fit();
+
+            let mut raw_candles: Vec<Candle> = if use_historical_pit && need_fallback_raw_candles {
+                unadj_chunk
+                    .remove(&tk_key)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let raw_px = unadj_map
+                .get(ticker)
+                .or_else(|| unadj_map.get(&sym_up))
+                .copied()
+                .or_else(|| raw_candles.last().map(|b| b.close));
+            if need_fallback_raw_candles
+                && raw_candles.is_empty()
+                && let (Some(rpx), Some(last_c)) = (raw_px, candles.last())
+                && rpx > 0.0
+            {
+                raw_candles.push(Candle {
+                    open: rpx,
+                    high: rpx,
+                    low: rpx,
+                    close: rpx,
+                    ..last_c.clone()
+                });
+            }
+            raw_candles.shrink_to_fit();
+
+            let mut eff_tier = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
+            if raw_px.is_some_and(|rpx| rpx > 0.0 && rpx < 10_000.0)
+                && matches!(eff_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+            {
+                eff_tier = QmvMoneyTier::Dt3;
+            }
+            owned.push(QuickSym {
+                symbol: symbol.clone(),
+                group: grp,
+                tier: eff_tier,
+                raw_px,
+                candles,
+                raw_candles,
             });
         }
-        let mut eff_tier = prof.map_or(QmvMoneyTier::Dt3, |p| p.money_tier);
-        if raw_px.is_some_and(|rpx| rpx > 0.0 && rpx < 10_000.0)
-            && matches!(eff_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-        {
-            eff_tier = QmvMoneyTier::Dt3;
-        }
-        owned.push(QuickSym {
-            symbol: s.symbol,
-            group: grp,
-            tier: eff_tier,
-            raw_px,
-            candles,
-            raw_candles,
-        });
+        drop(splits_chunk);
+        drop(unadj_chunk);
+        st.shrink_sqlite_memory();
+        sumi_data::release_unused_allocator_pages();
     }
+    drop(eligible_syms);
+    drop(unadj_map);
+    st.shrink_sqlite_memory();
+    sumi_data::release_unused_allocator_pages();
     if owned.len() < 15 {
         return (
             (
@@ -730,8 +762,7 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
             None,
         );
     }
-    let tier_cache = sumi_data::PitUniverseTierCache::global();
-    if let Some(dyn_tiers) = tier_cache.resolve_live_tiers_at(st, cutoff_sec) {
+    if let Some(dyn_tiers) = pre_dyn_tiers {
         for o in &mut owned {
             if let Some(&(t, _)) = dyn_tiers.get(&o.symbol.to_ascii_uppercase()) {
                 o.tier = t;
@@ -843,6 +874,11 @@ pub fn evaluate_live_nine_ball_and_tactical_phase(
     );
     let tactical =
         sumi_core::scanner::classify_market_tactical_phase(gearbox, &breadth, &nine_ball);
+    drop(feeds);
+    drop(owned);
+    drop(vni_candles);
+    st.shrink_sqlite_memory();
+    sumi_data::release_unused_allocator_pages();
     let out = (
         (
             breadth.exposure_ceiling.code().to_owned(),

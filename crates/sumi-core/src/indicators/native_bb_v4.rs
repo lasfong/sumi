@@ -209,15 +209,21 @@ fn utc_civil_day(ts: i64) -> i64 {
 
 #[inline]
 fn median_in_place(buf: &mut [f64]) -> f64 {
-    if buf.is_empty() {
+    let len = buf.len();
+    if len == 0 {
         return 0.0;
     }
-    buf.sort_by(f64::total_cmp);
-    let len = buf.len();
+    let mid = len / 2;
+    let (left, &mut mid_val, _) = buf.select_nth_unstable_by(mid, f64::total_cmp);
     if len % 2 == 1 {
-        buf[len / 2]
+        mid_val
     } else {
-        0.5 * (buf[len / 2 - 1] + buf[len / 2])
+        let prev_val = left
+            .iter()
+            .copied()
+            .max_by(f64::total_cmp)
+            .unwrap_or(mid_val);
+        0.5 * (prev_val + mid_val)
     }
 }
 

@@ -565,14 +565,14 @@ export const RightWidgetBar: React.FC<{
   }
 
   const latchedFundaAsOfRef = useRef<string | null>(effectiveAsOf)
-  if (!replay?.active || !replayPlaying) {
-    latchedFundaAsOfRef.current = effectiveAsOf
-  } else if (
-    effectiveAsOf &&
-    latchedFundaAsOfRef.current &&
-    effectiveAsOf.slice(0, 7) !== latchedFundaAsOfRef.current.slice(0, 7)
+  const latchedFundaTickerRef = useRef<string>(activePane.ticker)
+  if (
+    !replay?.active ||
+    !replayPlaying ||
+    latchedFundaTickerRef.current !== activePane.ticker
   ) {
     latchedFundaAsOfRef.current = effectiveAsOf
+    latchedFundaTickerRef.current = activePane.ticker
   }
   const fundaQueryAsOf = replay?.active && replayPlaying ? latchedFundaAsOfRef.current : effectiveAsOf
 

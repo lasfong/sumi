@@ -2222,9 +2222,7 @@ pub async fn sync_universe_eod(
     }
     state.invalidate_analog_memory_bank();
     crate::state::bump_rrg_cache_epoch();
-    crate::commands::autonomous_inspector::mark_eod_sync_completed_for_store(
-        state.market_store.path(),
-    );
+    crate::state::mark_eod_sync_completed_for_store(state.market_store.path());
     state.workspace.checkpoint_wal_passive();
     let brain_dir_ckpt = sumi_agent_memory::default_agent_brain_dir(Some(&state.data_dir));
     let _ = tokio::task::spawn_blocking(move || {

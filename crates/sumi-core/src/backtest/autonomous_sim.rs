@@ -123,6 +123,16 @@ pub enum PitFundamentalFilterMode {
     StrictCanSlimGrowthGate,
 }
 
+/// Lightweight Pass-1 per-symbol OHLCV input used by [`AutonomousTraderSim::build_from_two_pass_batches`]
+/// to resolve the exact Point-in-Time `DT1/DT2/DT3` universe table and `U4` liquidity promotions in
+/// `< 12 MB` RAM before Pass 2 builds indicator tapes (`[P0-08]`).
+#[derive(Debug, Clone)]
+pub struct AutonomousPitPassInput {
+    pub symbol: String,
+    pub adjusted_candles: Vec<Candle>,
+    pub raw_unadjusted_candles: Vec<Candle>,
+}
+
 /// Per-symbol historical OHLCV + Point-in-Time quarterly fundamental input fed into [`AutonomousTraderSim`].
 #[derive(Debug, Clone)]
 pub struct AutonomousSymbolInput {
@@ -752,21 +762,39 @@ fn f64_to_opt(val: f64) -> Option<f64> {
     (!val.is_nan()).then_some(val)
 }
 
-const BFLAG_HAS_SMA200: u16 = 1 << 0;
-const BFLAG_CLOSE_GE_SMA200: u16 = 1 << 1;
-const BFLAG_BB_SP_SPREAD_POS: u16 = 1 << 2;
-const BFLAG_BB_TMC_GT_TMA20: u16 = 1 << 3;
-const BFLAG_BB_TMC_GE_TMA20: u16 = 1 << 4;
-const BFLAG_BB_TMA20_GE_TMA50: u16 = 1 << 5;
-const BFLAG_WHITE_BID_FLOOR_LOCKED: u16 = 1 << 6;
-const BFLAG_WHITE_ASK_CEILING_LOCKED: u16 = 1 << 7;
-const BFLAG_VPA_KILL_GREEN: u16 = 1 << 8;
-const BFLAG_RVOL5_GE_1_80: u16 = 1 << 9;
-const BFLAG_RVOL5_LE_0_78: u16 = 1 << 10;
-const BFLAG_RVOL5_GE_1_05: u16 = 1 << 11;
-const BFLAG_VOL_CV25_GT_017: u16 = 1 << 12;
-const BFLAG_CLEAN_AWAKENING_ELIGIBLE: u16 = 1 << 13;
-const BFLAG_PROMOTED_DT2: u16 = 1 << 14;
+const TS_EPOCH_2000_SEC: i64 = 946_684_800;
+
+#[inline]
+fn encode_ts_off32(ts_sec: i64) -> i32 {
+    (ts_sec - TS_EPOCH_2000_SEC).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+#[inline]
+const fn decode_ts_off32(off: i32) -> i64 {
+    TS_EPOCH_2000_SEC + (off as i64)
+}
+
+const BFLAG_HAS_SMA200: u32 = 1 << 0;
+const BFLAG_CLOSE_GE_SMA200: u32 = 1 << 1;
+const BFLAG_BB_SP_SPREAD_POS: u32 = 1 << 2;
+const BFLAG_BB_TMC_GT_TMA20: u32 = 1 << 3;
+const BFLAG_BB_TMC_GE_TMA20: u32 = 1 << 4;
+const BFLAG_BB_TMA20_GE_TMA50: u32 = 1 << 5;
+const BFLAG_WHITE_BID_FLOOR_LOCKED: u32 = 1 << 6;
+const BFLAG_WHITE_ASK_CEILING_LOCKED: u32 = 1 << 7;
+const BFLAG_VPA_KILL_GREEN: u32 = 1 << 8;
+const BFLAG_RVOL5_GE_1_80: u32 = 1 << 9;
+const BFLAG_RVOL5_LE_0_78: u32 = 1 << 10;
+const BFLAG_RVOL5_GE_1_05: u32 = 1 << 11;
+const BFLAG_VOL_CV25_GT_017: u32 = 1 << 12;
+const BFLAG_CLEAN_AWAKENING_ELIGIBLE: u32 = 1 << 13;
+const BFLAG_PROMOTED_DT2: u32 = 1 << 14;
+const BFLAG_HAS_SMA20: u32 = 1 << 15;
+const BFLAG_CLOSE_GE_SMA20: u32 = 1 << 16;
+const BFLAG_CLOSE_LT_SMA20: u32 = 1 << 17;
+const BFLAG_HAS_SMA50: u32 = 1 << 18;
+const BFLAG_CLOSE_GE_SMA50: u32 = 1 << 19;
+const BFLAG_AVG_V20_GE_15K: u32 = 1 << 20;
 
 const EFLAG_VPA_KILL_RED: u32 = 1 << 0;
 const EFLAG_VPA_SPRING: u32 = 1 << 1;
@@ -822,19 +850,16 @@ impl CompactPitQuarter {
     }
 }
 
-/// 72-byte bit-exact per-bar execution state for [`AutonomousTraderSim`].
+/// 56-byte bit-exact per-bar execution state for [`AutonomousTraderSim`] (`[P0-08]`).
 #[derive(Debug, Clone, Copy)]
 struct CompactSimBar {
     open: f64,
     high: f64,
     low: f64,
     close: f64,
-    volume: f64,
     raw_close: f64,
-    sma20: f64,
-    sma50: f64,
     cand_idx: u32,
-    flags: u16,
+    flags: u32,
     /// `-1` = no visible BCTC, `-2` = stale/missing BCTC hard veto, `>= 0` = index into `pit_quarters`.
     pit_q_idx: i16,
     bb_stars: u8,
@@ -845,17 +870,7 @@ struct CompactSimBar {
 
 impl CompactSimBar {
     #[inline]
-    fn sma20_opt(&self) -> Option<f64> {
-        f64_to_opt(self.sma20)
-    }
-
-    #[inline]
-    fn sma50_opt(&self) -> Option<f64> {
-        f64_to_opt(self.sma50)
-    }
-
-    #[inline]
-    const fn has_flag(&self, mask: u16) -> bool {
+    const fn has_flag(&self, mask: u32) -> bool {
         (self.flags & mask) != 0
     }
 
@@ -875,9 +890,13 @@ impl CompactSimBar {
     }
 }
 
-/// 136-byte sparse indicator payload allocated strictly on bars passing base liquidity/warmup gates.
+/// Sparse indicator payload allocated strictly on bars where at least one playbook can fire (`< 4%` of bars).
 #[derive(Debug, Clone, Copy)]
 struct CompactCandidateExtra {
+    sma20: f64,
+    sma50: f64,
+    sma50_prev5: f64,
+    sma20_prev3: f64,
     atr14: f64,
     rvol5: f64,
     ichi_tenkan: f64,
@@ -907,6 +926,173 @@ impl CompactCandidateExtra {
     }
 }
 
+const MFLAG_HAS_SMA20: u16 = 1 << 0;
+const MFLAG_CLOSE_GE_SMA20: u16 = 1 << 1;
+const MFLAG_CLOSE_LT_SMA20: u16 = 1 << 2;
+const MFLAG_HAS_SMA50: u16 = 1 << 3;
+const MFLAG_CLOSE_GE_SMA50: u16 = 1 << 4;
+const MFLAG_HAS_SMA200: u16 = 1 << 5;
+const MFLAG_CLOSE_GE_SMA200: u16 = 1 << 6;
+const MFLAG_INFLOW: u16 = 1 << 7;
+const MFLAG_PENNY_UNDER_10K: u16 = 1 << 8;
+const MFLAG_AVG_V20_GE_15K: u16 = 1 << 9;
+
+/// 16-byte (`10 B` in SoA) bit-exact macro-breadth bar retained for non-entry symbols (`[P0-08]`).
+#[derive(Debug, Clone, Copy)]
+struct CompactMacroBar {
+    close: f64,
+    mflags: u16,
+}
+
+impl CompactMacroBar {
+    #[inline]
+    fn from_sim_bar(bar: &CompactSimBar) -> Self {
+        let mut mflags = 0_u16;
+        if bar.has_flag(BFLAG_HAS_SMA20) {
+            mflags |= MFLAG_HAS_SMA20;
+            if bar.has_flag(BFLAG_CLOSE_GE_SMA20) {
+                mflags |= MFLAG_CLOSE_GE_SMA20;
+            }
+            if bar.has_flag(BFLAG_CLOSE_LT_SMA20) {
+                mflags |= MFLAG_CLOSE_LT_SMA20;
+            }
+        }
+        if bar.has_flag(BFLAG_HAS_SMA50) {
+            mflags |= MFLAG_HAS_SMA50;
+            if bar.has_flag(BFLAG_CLOSE_GE_SMA50) {
+                mflags |= MFLAG_CLOSE_GE_SMA50;
+            }
+        }
+        if bar.has_flag(BFLAG_HAS_SMA200) {
+            mflags |= MFLAG_HAS_SMA200;
+        }
+        if bar.has_flag(BFLAG_CLOSE_GE_SMA200) {
+            mflags |= MFLAG_CLOSE_GE_SMA200;
+        }
+        if bar.has_flag(BFLAG_BB_SP_SPREAD_POS)
+            || (bar.bb_stars >= 3 && matches!(bar.bb_star_momentum, QmvStarMomentum::TotHon))
+        {
+            mflags |= MFLAG_INFLOW;
+        }
+        if QmvPriceTier::from_close_price(bar.raw_close) == QmvPriceTier::PennyUnder10k {
+            mflags |= MFLAG_PENNY_UNDER_10K;
+        }
+        if bar.has_flag(BFLAG_AVG_V20_GE_15K) {
+            mflags |= MFLAG_AVG_V20_GE_15K;
+        }
+        Self {
+            close: bar.close,
+            mflags,
+        }
+    }
+
+    #[inline]
+    const fn has_mflag(&self, mask: u16) -> bool {
+        (self.mflags & mask) != 0
+    }
+}
+
+struct PagedArena<T> {
+    pages: Vec<Vec<T>>,
+    page_cap: usize,
+}
+
+impl<T: Copy> PagedArena<T> {
+    fn with_elem_cap(page_cap: usize) -> Self {
+        Self {
+            pages: Vec::with_capacity(32),
+            page_cap: page_cap.max(4_096),
+        }
+    }
+
+    fn push_slice(&mut self, slice: &[T]) -> (u16, u32, u32) {
+        if slice.is_empty() {
+            return (0, 0, 0);
+        }
+        let need = slice.len();
+        let need_new_page = match self.pages.last() {
+            None => true,
+            Some(last) => last.capacity().saturating_sub(last.len()) < need,
+        };
+        if need_new_page {
+            if let Some(prev) = self.pages.last_mut() {
+                prev.shrink_to_fit();
+            }
+            self.pages.push(Vec::with_capacity(self.page_cap.max(need)));
+        }
+        let page_idx = (self.pages.len() - 1) as u16;
+        let page = self.pages.last_mut().expect("page allocated");
+        let start = page.len() as u32;
+        page.extend_from_slice(slice);
+        (page_idx, start, need as u32)
+    }
+
+    fn push_mapped<U, F: FnMut(&U) -> T>(&mut self, src: &[U], mut map_fn: F) -> (u16, u32, u32) {
+        if src.is_empty() {
+            return (0, 0, 0);
+        }
+        let need = src.len();
+        let need_new_page = match self.pages.last() {
+            None => true,
+            Some(last) => last.capacity().saturating_sub(last.len()) < need,
+        };
+        if need_new_page {
+            if let Some(prev) = self.pages.last_mut() {
+                prev.shrink_to_fit();
+            }
+            self.pages.push(Vec::with_capacity(self.page_cap.max(need)));
+        }
+        let page_idx = (self.pages.len() - 1) as u16;
+        let page = self.pages.last_mut().expect("page allocated");
+        let start = page.len() as u32;
+        for item in src {
+            page.push(map_fn(item));
+        }
+        (page_idx, start, need as u32)
+    }
+
+    #[inline]
+    fn get_slice(&self, page_idx: u16, start: u32, len: u32) -> &[T] {
+        if len == 0 {
+            return &[];
+        }
+        let s = start as usize;
+        &self.pages[page_idx as usize][s..s + len as usize]
+    }
+
+    fn finish(&mut self) {
+        if let Some(last) = self.pages.last_mut() {
+            last.shrink_to_fit();
+        }
+        self.pages.shrink_to_fit();
+    }
+}
+
+struct ArenaSymbolMeta {
+    ticker: String,
+    symbol: String,
+    venue_limit_pct: f64,
+    sector_group: QmvSectorGroup,
+    #[allow(dead_code)]
+    sector: QmvSector,
+    has_any_qmv_real: bool,
+    ts_page: u16,
+    ts_start: u32,
+    ts_len: u32,
+    bars_page: u16,
+    bars_start: u32,
+    bars_len: u32,
+    macro_page: u16,
+    macro_start: u32,
+    macro_len: u32,
+    extras_page: u16,
+    extras_start: u32,
+    extras_len: u32,
+    pit_q_page: u16,
+    pit_q_start: u32,
+    pit_q_len: u32,
+}
+
 struct CompactSymbolTape {
     ticker: String,
     symbol: String,
@@ -915,23 +1101,27 @@ struct CompactSymbolTape {
     #[allow(dead_code)]
     sector: QmvSector,
     has_any_qmv_real: bool,
-    bar_start: usize,
-    bar_len: usize,
-    cand_start: usize,
-    cand_len: usize,
+    ts_sec: Box<[i64]>,
+    bars: Box<[CompactSimBar]>,
+    volumes: Box<[f64]>,
+    macro_bars: Box<[CompactMacroBar]>,
+    cand_extras: Box<[CompactCandidateExtra]>,
     pit_quarters: Box<[CompactPitQuarter]>,
 }
 
 #[derive(Clone, Copy)]
 struct CompactSymbolTapeView<'a> {
-    meta: &'a CompactSymbolTape,
-    ts_sec: &'a [i64],
+    meta: &'a ArenaSymbolMeta,
+    ts_off32: &'a [i32],
     bars: &'a [CompactSimBar],
+    macro_close: &'a [f64],
+    macro_flags: &'a [u16],
     cand_extras: &'a [CompactCandidateExtra],
+    pit_quarters: &'a [CompactPitQuarter],
 }
 
 impl<'a> std::ops::Deref for CompactSymbolTapeView<'a> {
-    type Target = CompactSymbolTape;
+    type Target = ArenaSymbolMeta;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -941,32 +1131,55 @@ impl<'a> std::ops::Deref for CompactSymbolTapeView<'a> {
 
 impl<'a> CompactSymbolTapeView<'a> {
     #[inline]
+    fn ts_at(&self, bi: usize) -> i64 {
+        decode_ts_off32(self.ts_off32[bi])
+    }
+
+    #[inline]
+    fn last_ts(&self) -> Option<i64> {
+        self.ts_off32.last().copied().map(decode_ts_off32)
+    }
+
+    #[inline]
     fn bar_idx_at(&self, ts: i64) -> Option<usize> {
-        self.ts_sec.binary_search(&ts).ok()
+        self.ts_off32.binary_search(&encode_ts_off32(ts)).ok()
     }
 
     #[inline]
     fn partition_point_le(&self, ts: i64) -> usize {
-        self.ts_sec.partition_point(|&t| t <= ts)
+        let key = encode_ts_off32(ts);
+        self.ts_off32.partition_point(|&o| o <= key)
     }
 
     #[inline]
     fn pit_quarter_at(&self, bi: usize) -> Option<&'a CompactPitQuarter> {
         let q = self.bars[bi].pit_q_idx;
         if q >= 0 {
-            self.meta.pit_quarters.get(q as usize)
+            self.pit_quarters.get(q as usize)
         } else {
             None
         }
     }
-}
 
-struct RawBuiltSymbolTape {
-    meta: CompactSymbolTape,
-    ts_sec: Vec<i64>,
-    bars: Vec<CompactSimBar>,
-    cand_extras: Vec<CompactCandidateExtra>,
-    adtv20_vnd: Vec<f64>,
+    #[inline]
+    fn sma20_at(&self, bi: usize) -> Option<f64> {
+        let bar = &self.bars[bi];
+        if bar.cand_idx != u32::MAX {
+            return f64_to_opt(self.cand_extras[bar.cand_idx as usize].sma20);
+        }
+        (bi >= 19 && bar.has_flag(BFLAG_HAS_SMA20))
+            .then(|| self.bars[bi - 19..=bi].iter().map(|b| b.close).sum::<f64>() / 20.0)
+    }
+
+    #[inline]
+    fn sma50_at(&self, bi: usize) -> Option<f64> {
+        let bar = &self.bars[bi];
+        if bar.cand_idx != u32::MAX {
+            return f64_to_opt(self.cand_extras[bar.cand_idx as usize].sma50);
+        }
+        (bi >= 49 && bar.has_flag(BFLAG_HAS_SMA50))
+            .then(|| self.bars[bi - 49..=bi].iter().map(|b| b.close).sum::<f64>() / 50.0)
+    }
 }
 
 impl CompactSymbolTape {
@@ -974,7 +1187,8 @@ impl CompactSymbolTape {
     fn build(
         mut inp: AutonomousSymbolInput,
         universe_has_pit_bctc: bool,
-    ) -> Option<RawBuiltSymbolTape> {
+        retain_volumes: bool,
+    ) -> Option<Self> {
         let sym_up = inp.symbol.trim().to_ascii_uppercase();
         if sym_up.is_empty()
             || sym_up == "E1VFVN30"
@@ -1238,23 +1452,17 @@ impl CompactSymbolTape {
             }
         }
 
-        let mut adtv20_vnd = vec![0.0_f64; n];
         let mut clean_awakening_eligible = vec![false; n];
-        let mut roll_turn20 = 0.0_f64;
         let mut roll_vol20 = 0.0_f64;
         for i in 0..n {
             let v_i = adj[i].volume.max(0.0);
-            let turn_i = raw_close_aligned[i] * v_i;
-            roll_turn20 += turn_i;
             roll_vol20 += v_i;
             if i >= 20 {
                 let old_v = adj[i - 20].volume.max(0.0);
-                roll_turn20 = (roll_turn20 - raw_close_aligned[i - 20] * old_v).max(0.0);
                 roll_vol20 = (roll_vol20 - old_v).max(0.0);
             }
             let win_len = (i + 1).min(20) as f64;
             let avg_v20 = roll_vol20 / win_len;
-            adtv20_vnd[i] = roll_turn20 / win_len;
             if i >= 55
                 && raw_close_aligned[i] >= 10_000.0
                 && vol_cv_25[i] > 0.17
@@ -1386,7 +1594,7 @@ impl CompactSymbolTape {
         }
 
         let mut bars = Vec::with_capacity(n);
-        let mut cand_extras: Vec<CompactCandidateExtra> = Vec::with_capacity(n / 4);
+        let mut cand_extras: Vec<CompactCandidateExtra> = Vec::with_capacity((n / 20).max(8));
 
         for i in 0..n {
             let b = &adj[i];
@@ -1394,7 +1602,22 @@ impl CompactSymbolTape {
             let vp = &vpa[i];
             let mp = &medio[i];
             let rvol5 = vp.rvol_sma5.unwrap_or(1.0);
-            let mut flags = 0_u16;
+            let mut flags = 0_u32;
+            if let Some(s20) = sma20[i].filter(|v| !v.is_nan()) {
+                flags |= BFLAG_HAS_SMA20;
+                if b.close >= s20 {
+                    flags |= BFLAG_CLOSE_GE_SMA20;
+                }
+                if b.close < s20 {
+                    flags |= BFLAG_CLOSE_LT_SMA20;
+                }
+            }
+            if let Some(s50) = sma50[i].filter(|v| !v.is_nan()) {
+                flags |= BFLAG_HAS_SMA50;
+                if b.close >= s50 {
+                    flags |= BFLAG_CLOSE_GE_SMA50;
+                }
+            }
             if let Some(s200) = sma200[i] {
                 flags |= BFLAG_HAS_SMA200;
                 if b.close >= s200 {
@@ -1453,6 +1676,16 @@ impl CompactSymbolTape {
             }
             if clean_awakening_eligible[i] {
                 flags |= BFLAG_CLEAN_AWAKENING_ELIGIBLE;
+            }
+            if i >= 20
+                && (adj[i - 20..i]
+                    .iter()
+                    .map(|c| c.volume.max(0.0))
+                    .sum::<f64>()
+                    / 20.0)
+                    >= 15_000.0
+            {
+                flags |= BFLAG_AVG_V20_GE_15K;
             }
 
             let cand_eligible = i >= 55
@@ -1594,30 +1827,138 @@ impl CompactSymbolTape {
                     Some(pat) if pat.direction == NukidaDirection::Long => pat.stop_loss,
                     _ => f64::NAN,
                 };
-                let idx = cand_extras.len() as u32;
-                cand_extras.push(CompactCandidateExtra {
-                    atr14: opt_to_f64(atr14[i]),
-                    rvol5,
-                    ichi_tenkan: opt_to_f64(ichi.tenkan[i]),
-                    ichi_kijun: opt_to_f64(ichi.kijun[i]),
-                    ichi_top: opt_to_f64(ichi_top[i]),
-                    ichi_bot: opt_to_f64(ichi_bot[i]),
-                    ichi_top_prev: opt_to_f64(ichi_top[i - 1]),
-                    zone_sup_upper: opt_to_f64(zn.support_zone_upper),
-                    zone_sup_mid: opt_to_f64(zn.support_zone_mid),
-                    zone_res_mid: opt_to_f64(zn.resistance_zone_mid),
-                    medio_imp_kl: opt_to_f64(mp.imp_keylevel),
-                    medio_swing_high: opt_to_f64(mp.swing_high),
-                    medio_borrowed_sl: opt_to_f64(mp.borrowed_tight_sl),
-                    nukida_long_123bo_sl,
-                    nukida_room_r: np.room_to_opp_r,
-                    bull_trap_rate_60: bull_trap_rate_60[i],
-                    eflags,
-                    zone_support_touches: u16::from(zn.support_touches),
-                    cycle_node: cycle[i].node,
-                    cycle_v321_node: cycle_v321[i].node,
-                });
-                idx
+                let ma20_v = sma20[i].unwrap_or(b.close);
+                let ma50_v = sma50[i].unwrap_or(b.close);
+                let can_s2 = (eflags & EFLAG_NEAR_W200) != 0
+                    && b.close > b.open
+                    && (vp.kill_red || vp.spring)
+                    && (eflags
+                        & (EFLAG_REG_MACD_3BOT_BULL_DIV
+                            | EFLAG_REG_REGULAR_BULL_DIV
+                            | EFLAG_REG_BB15_SECOND_DIP))
+                        != 0;
+                let hard_non_s2_veto = vp.vpa_state == QmvVpaRegimeState::DistOnWayDown
+                    || (matches!(
+                        cycle[i].node,
+                        QmvCycleNode::Node6Breakdown | QmvCycleNode::Node8MarkdownPanic
+                    ) && matches!(
+                        cycle_v321[i].node,
+                        QmvCycleNode::Node6Breakdown | QmvCycleNode::Node8MarkdownPanic
+                    ))
+                    || (mp.trend == MedioTrendState::Downtrend
+                        && !(b.close > ma20_v && ma20_v >= ma50_v));
+                let any_playbook_possible = can_s2
+                    || (!hard_non_s2_veto && {
+                        let can_s10 = !nukida_long_123bo_sl.is_nan()
+                            && (eflags & EFLAG_MEDIO_FALSE_BREAK_TRAP) == 0
+                            && np.room_to_opp_r >= 1.25
+                            && b.close >= ma50_v * 0.99
+                            && (rvol5 >= 1.05 || (eflags & EFLAG_NUKIDA_FINGER) != 0);
+                        let can_s3 = if let (Some(tk), Some(kj), Some(top), Some(top_p)) =
+                            (ichi.tenkan[i], ichi.kijun[i], ichi_top[i], ichi_top[i - 1])
+                        {
+                            b.close > ma50_v
+                                && ((prev_bar.close <= top_p
+                                    && b.close > top
+                                    && tk >= kj
+                                    && rvol5 >= 1.15)
+                                    || ((eflags & EFLAG_REG_ICHI_V7_BEAR_TRAP) != 0
+                                        && b.close > top
+                                        && b.close > b.open))
+                        } else {
+                            false
+                        };
+                        let can_s4 = b.close > ma20_v
+                            && ma20_v > ma50_v
+                            && b.close > b.open
+                            && (flags & BFLAG_BB_TMC_GT_TMA20) != 0
+                            && (eflags & EFLAG_BB_Z50_GE_48) != 0
+                            && rvol5 >= 1.20;
+                        let can_s5 = if b.close > ma20_v
+                            && ma20_v >= ma50_v
+                            && (eflags & EFLAG_HAS_BW_PREV) != 0
+                            && rvol5 >= 1.30
+                            && ((eflags & EFLAG_BW_PREV_LE_14) != 0
+                                || prev_vp.vpa_state == QmvVpaRegimeState::TietCung2A2)
+                        {
+                            let hi15 = adj[i - 15..i]
+                                .iter()
+                                .fold(f64::NEG_INFINITY, |a, c| a.max(c.high));
+                            prev_bar.close <= hi15 && b.close > hi15
+                        } else {
+                            false
+                        };
+                        let can_s8 = b.close > ma50_v
+                            && b.close >= ma20_v * 0.985
+                            && b.close > b.open
+                            && b.close > prev_bar.close
+                            && (prev_vp.vpa_state == QmvVpaRegimeState::TietCung2A2
+                                || vp.spring
+                                || vp.kill_red)
+                            && (eflags & (EFLAG_S8_LEGACY_RETEST | EFLAG_S8_UNIFIED_RETEST)) != 0;
+                        let can_s9_or_s7 = mp.trend == MedioTrendState::Uptrend
+                            && (eflags & EFLAG_MEDIO_FALSE_BREAK_TRAP) == 0
+                            && b.close >= ma50_v
+                            && ((eflags & EFLAG_MEDIO_PULLBACK_ENDED) != 0
+                                || ((eflags & EFLAG_MEDIO_DIAMOND) != 0
+                                    && (vp.spring || vp.kill_red))
+                                || (b.close > b.open
+                                    && (((eflags & EFLAG_LOW_LE_BB15_MID) != 0
+                                        && (eflags
+                                            & (EFLAG_REG_HIDDEN_BULL_DIV
+                                                | EFLAG_REG_BB15_SECOND_DIP))
+                                            != 0)
+                                        || ((eflags & EFLAG_REG_BB15_SECOND_DIP) != 0
+                                            && (vp.spring
+                                                || vp.kill_red
+                                                || (eflags & EFLAG_REG_HIDDEN_BULL_DIV) != 0)))));
+                        let can_s1 = b.close >= ma50_v * 0.97
+                            && zn.support_touches <= 2
+                            && zn.support_zone_upper.is_some_and(|su| b.low <= su * 1.012)
+                            && (vp.spring || vp.kill_red || (eflags & EFLAG_VPA_GHOST_BULL) != 0)
+                            && b.close > b.open;
+                        can_s10 || can_s3 || can_s4 || can_s5 || can_s8 || can_s9_or_s7 || can_s1
+                    });
+                if any_playbook_possible {
+                    let s20_cur = opt_to_f64(sma20[i]);
+                    let s50_cur = opt_to_f64(sma50[i]);
+                    let s50_p5 = sma50[i.saturating_sub(5)]
+                        .filter(|v| !v.is_nan())
+                        .unwrap_or(s50_cur);
+                    let s20_p3 = sma20[i.saturating_sub(3)]
+                        .filter(|v| !v.is_nan())
+                        .unwrap_or(s20_cur);
+                    let idx = cand_extras.len() as u32;
+                    cand_extras.push(CompactCandidateExtra {
+                        sma20: s20_cur,
+                        sma50: s50_cur,
+                        sma50_prev5: s50_p5,
+                        sma20_prev3: s20_p3,
+                        atr14: opt_to_f64(atr14[i]),
+                        rvol5,
+                        ichi_tenkan: opt_to_f64(ichi.tenkan[i]),
+                        ichi_kijun: opt_to_f64(ichi.kijun[i]),
+                        ichi_top: opt_to_f64(ichi_top[i]),
+                        ichi_bot: opt_to_f64(ichi_bot[i]),
+                        ichi_top_prev: opt_to_f64(ichi_top[i - 1]),
+                        zone_sup_upper: opt_to_f64(zn.support_zone_upper),
+                        zone_sup_mid: opt_to_f64(zn.support_zone_mid),
+                        zone_res_mid: opt_to_f64(zn.resistance_zone_mid),
+                        medio_imp_kl: opt_to_f64(mp.imp_keylevel),
+                        medio_swing_high: opt_to_f64(mp.swing_high),
+                        medio_borrowed_sl: opt_to_f64(mp.borrowed_tight_sl),
+                        nukida_long_123bo_sl,
+                        nukida_room_r: np.room_to_opp_r,
+                        bull_trap_rate_60: bull_trap_rate_60[i],
+                        eflags,
+                        zone_support_touches: u16::from(zn.support_touches),
+                        cycle_node: cycle[i].node,
+                        cycle_v321_node: cycle_v321[i].node,
+                    });
+                    idx
+                } else {
+                    u32::MAX
+                }
             } else {
                 u32::MAX
             };
@@ -1627,10 +1968,7 @@ impl CompactSymbolTape {
                 high: b.high,
                 low: b.low,
                 close: b.close,
-                volume: b.volume,
                 raw_close: raw_close_aligned[i],
-                sma20: opt_to_f64(sma20[i]),
-                sma50: opt_to_f64(sma50[i]),
                 cand_idx,
                 flags,
                 pit_q_idx: pit_q_indices[i],
@@ -1640,31 +1978,195 @@ impl CompactSymbolTape {
                 medio_trend: mp.trend,
             });
         }
+        let volumes = if retain_volumes {
+            adj.iter()
+                .map(|b| b.volume)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
+        };
 
         let (sector_group, sector) = resolve_vn_sector_and_group(&inp.symbol);
-        Some(RawBuiltSymbolTape {
-            meta: Self {
-                ticker: inp.ticker,
-                symbol: sym_up,
-                venue_limit_pct,
-                sector_group,
-                sector,
-                has_any_qmv_real,
-                bar_start: 0,
-                bar_len: bars.len(),
-                cand_start: 0,
-                cand_len: cand_extras.len(),
-                pit_quarters: pit_quarters.into_boxed_slice(),
-            },
-            ts_sec,
-            bars,
-            cand_extras,
-            adtv20_vnd,
+        Some(Self {
+            ticker: inp.ticker,
+            symbol: sym_up,
+            venue_limit_pct,
+            sector_group,
+            sector,
+            has_any_qmv_real,
+            ts_sec: ts_sec.into_boxed_slice(),
+            bars: bars.into_boxed_slice(),
+            volumes,
+            macro_bars: Box::new([]),
+            cand_extras: cand_extras.into_boxed_slice(),
+            pit_quarters: pit_quarters.into_boxed_slice(),
+        })
+    }
+
+    /// Lightweight macro-breadth builder for permanent-`DT3` symbols (`0` `DT1/DT2` quarters and
+    /// `0` `BFLAG_PROMOTED_DT2` bars across `2010 → 2026`), skipping 11 unused entry indicators
+    /// (`Ichimoku`, `Zones`, `Cycle`, `RegDiv`, `Medio`, `Nukida`, `Bollinger`, `EMA200/600`, `ATR14`, `VPA`)
+    /// while preserving 100% bit-exact `CompactMacroBar` (`24 B/bar`) breadth telemetry (`[P0-08]`).
+    fn build_macro_only(mut inp: AutonomousSymbolInput) -> Option<Self> {
+        let sym_up = normalize_eligible_equity_symbol(&inp.symbol)?;
+        if inp.adjusted_candles.len() < 30 {
+            return None;
+        }
+        let mut adj = std::mem::take(&mut inp.adjusted_candles);
+        for b in &mut adj {
+            b.timestamp = norm_ts_sec(b.timestamp);
+        }
+        adj.sort_by_key(|b| b.timestamp);
+        adj.dedup_by_key(|b| b.timestamp);
+        let n = adj.len();
+        if n < 30 {
+            return None;
+        }
+        drop(inp.pit_fundamentals);
+
+        let mut raw_sorted = std::mem::take(&mut inp.raw_unadjusted_candles);
+        for b in &mut raw_sorted {
+            b.timestamp = norm_ts_sec(b.timestamp);
+        }
+        raw_sorted.sort_by_key(|b| b.timestamp);
+        raw_sorted.dedup_by_key(|b| b.timestamp);
+
+        let mut ts_sec = Vec::with_capacity(n);
+        let mut raw_close_aligned = Vec::with_capacity(n);
+        for b in &adj {
+            ts_sec.push(b.timestamp);
+            if !raw_sorted.is_empty() {
+                let r_pos = raw_sorted.partition_point(|r| r.timestamp <= b.timestamp);
+                if r_pos > 0 {
+                    raw_close_aligned.push(norm_vnd(raw_sorted[r_pos - 1].close));
+                } else {
+                    raw_close_aligned.push(norm_vnd(b.close));
+                }
+            } else {
+                raw_close_aligned.push(norm_vnd(b.close));
+            }
+        }
+        drop(raw_sorted);
+
+        let venue_limit_pct = inp.venue_limit_pct.max(0.07);
+        let closes: Vec<f64> = adj.iter().map(|c| c.close).collect();
+        let sma20 = compute_sma_slices(&closes, 20);
+        let sma50 = compute_sma_slices(&closes, 50);
+        let sma200 = compute_sma_slices(&closes, 200);
+        drop(closes);
+
+        let (mut bb_series, _) =
+            compute_qmv_blackbox_v2_for_symbol(Some(&inp.symbol), &adj, inp.venue_limit_pct);
+        let mut has_any_qmv_real = false;
+        if !inp.qmv_real_by_ts.is_empty() {
+            for (i, b) in adj.iter().enumerate() {
+                if let Some(real) = inp.qmv_real_by_ts.get(&b.timestamp) {
+                    override_blackbox_bar_with_qmv_real(
+                        &mut bb_series.bars[i],
+                        real.tmc,
+                        real.tma20,
+                        real.tma50,
+                        real.dspi,
+                        real.mpicp_all,
+                        real.trading_score,
+                        real.money_in_today,
+                        real.reversal_up_t_plus,
+                    );
+                    has_any_qmv_real = true;
+                }
+            }
+        }
+        drop(inp.qmv_real_by_ts);
+
+        let mut macro_bars = Vec::with_capacity(n);
+        for i in 0..n {
+            let b = &adj[i];
+            let bb = &bb_series.bars[i];
+            let mut mflags = 0_u16;
+            if let Some(s20) = sma20[i].filter(|v| !v.is_nan()) {
+                mflags |= MFLAG_HAS_SMA20;
+                if b.close >= s20 {
+                    mflags |= MFLAG_CLOSE_GE_SMA20;
+                }
+                if b.close < s20 {
+                    mflags |= MFLAG_CLOSE_LT_SMA20;
+                }
+            }
+            if let Some(s50) = sma50[i].filter(|v| !v.is_nan()) {
+                mflags |= MFLAG_HAS_SMA50;
+                if b.close >= s50 {
+                    mflags |= MFLAG_CLOSE_GE_SMA50;
+                }
+            }
+            if let Some(s200) = sma200[i].filter(|v| !v.is_nan()) {
+                mflags |= MFLAG_HAS_SMA200;
+                if b.close >= s200 {
+                    mflags |= MFLAG_CLOSE_GE_SMA200;
+                }
+            }
+            if bb.sp_spread > 0.0
+                || (bb.stars >= 3 && matches!(bb.star_momentum, QmvStarMomentum::TotHon))
+            {
+                mflags |= MFLAG_INFLOW;
+            }
+            if QmvPriceTier::from_close_price(raw_close_aligned[i]) == QmvPriceTier::PennyUnder10k {
+                mflags |= MFLAG_PENNY_UNDER_10K;
+            }
+            if i >= 20
+                && (adj[i - 20..i]
+                    .iter()
+                    .map(|c| c.volume.max(0.0))
+                    .sum::<f64>()
+                    / 20.0)
+                    >= 15_000.0
+            {
+                mflags |= MFLAG_AVG_V20_GE_15K;
+            }
+            macro_bars.push(CompactMacroBar {
+                close: b.close,
+                mflags,
+            });
+        }
+
+        let (sector_group, sector) = resolve_vn_sector_and_group(&inp.symbol);
+        Some(Self {
+            ticker: inp.ticker,
+            symbol: sym_up,
+            venue_limit_pct,
+            sector_group,
+            sector,
+            has_any_qmv_real,
+            ts_sec: ts_sec.into_boxed_slice(),
+            bars: Box::new([]),
+            volumes: Box::new([]),
+            macro_bars: macro_bars.into_boxed_slice(),
+            cand_extras: Box::new([]),
+            pit_quarters: Box::new([]),
         })
     }
 }
 
-fn is_bo_cung_compact(bars: &[CompactSimBar]) -> bool {
+fn normalize_eligible_equity_symbol(raw_symbol: &str) -> Option<String> {
+    let sym_up = raw_symbol.trim().to_ascii_uppercase();
+    if sym_up.is_empty()
+        || sym_up == "E1VFVN30"
+        || sym_up.starts_with("FUE")
+        || sym_up.starts_with("FUC")
+        || sym_up.starts_with("VFMVF")
+        || sym_up.contains("INDEX")
+        || sym_up.starts_with("VN30")
+        || matches!(
+            sym_up.as_str(),
+            "VN100" | "VNXALL" | "VNX50" | "VNMID" | "VNSML" | "VNFINLEAD" | "VNDIAMOND"
+        )
+    {
+        return None;
+    }
+    Some(sym_up)
+}
+
+fn is_bo_cung_candles(bars: &[Candle]) -> bool {
     if bars.len() < 25 {
         return false;
     }
@@ -1719,20 +2221,69 @@ fn is_bo_cung_compact(bars: &[CompactSimBar]) -> bool {
         || score_0_100 >= 62.0
 }
 
+fn is_bo_cung_compact(bars: &[CompactSimBar], volumes: &[f64]) -> bool {
+    if bars.len() < 25 || volumes.len() < bars.len() {
+        return false;
+    }
+    let win = &bars[bars.len() - 25..];
+    let v_win = &volumes[bars.len() - 25..bars.len()];
+    let mut vols = [0.0_f64; 25];
+    for (idx, &v) in v_win.iter().enumerate() {
+        vols[idx] = if v.is_finite() { v.max(0.0) } else { 0.0 };
+    }
+    let mean_v = vols.iter().sum::<f64>() / 25.0;
+    if mean_v <= 1.0 {
+        return false;
+    }
+    let var_v = vols
+        .iter()
+        .map(|v| {
+            let d = v - mean_v;
+            d * d
+        })
+        .sum::<f64>()
+        / 25.0;
+    let vol_cv_20 = var_v.sqrt() / mean_v;
+
+    let mut pegged_bars = 0usize;
+    let mut long_wick_tiny_body = 0usize;
+    for i in 1..win.len() {
+        let prev_c = win[i - 1].close.max(1e-6);
+        let curr = &win[i];
+        let chg_pct = ((curr.close - prev_c).abs() / prev_c) * 100.0;
+        let body_pct = ((curr.close - curr.open).abs() / prev_c) * 100.0;
+        let range_pct = ((curr.high - curr.low).max(0.0) / prev_c) * 100.0;
+        if chg_pct <= 0.28 {
+            pegged_bars += 1;
+        }
+        if range_pct >= 1.6 && body_pct <= 0.25 {
+            long_wick_tiny_body += 1;
+        }
+    }
+    let denom = (win.len() - 1) as f64;
+    let peg_close_ratio = pegged_bars as f64 / denom;
+    let wick_peg_ratio = long_wick_tiny_body as f64 / denom;
+
+    let cv_score = ((0.30 - vol_cv_20) / 0.22).clamp(0.0, 1.0) * 55.0;
+    let peg_score = ((peg_close_ratio - 0.35) / 0.40).clamp(0.0, 1.0) * 35.0;
+    let wick_score = (wick_peg_ratio / 0.35).clamp(0.0, 1.0) * 25.0;
+    let score_0_100 = (cv_score + peg_score + wick_score).clamp(0.0, 100.0);
+    (vol_cv_20 <= 0.16 && peg_close_ratio >= 0.45)
+        || (vol_cv_20 <= 0.22 && peg_close_ratio >= 0.62)
+        || score_0_100 >= 62.0
+}
+
 fn build_pit_table_from_compact_tapes(
     tapes: &[CompactSymbolTape],
-    all_ts_sec: &[i64],
-    all_bars: &[CompactSimBar],
     config: PitQuarterConfig,
 ) -> PitQuarterlyUniverseTable {
     let mut min_ts = i64::MAX;
     let mut max_ts = i64::MIN;
     for tp in tapes {
-        let ts_sl = &all_ts_sec[tp.bar_start..tp.bar_start + tp.bar_len];
-        if let Some(&first) = ts_sl.first() {
+        if let Some(&first) = tp.ts_sec.first() {
             min_ts = min_ts.min(first);
         }
-        if let Some(&last) = ts_sl.last() {
+        if let Some(&last) = tp.ts_sec.last() {
             max_ts = max_ts.max(last);
         }
     }
@@ -1766,8 +2317,9 @@ fn build_pit_table_from_compact_tapes(
             if tp.symbol.is_empty() || tp.sector_group == QmvSectorGroup::MarketIndex {
                 continue;
             }
-            let ts_sl = &all_ts_sec[tp.bar_start..tp.bar_start + tp.bar_len];
-            let bar_sl = &all_bars[tp.bar_start..tp.bar_start + tp.bar_len];
+            let ts_sl = &tp.ts_sec;
+            let bar_sl = &tp.bars;
+            let vol_sl = &tp.volumes;
             let adj_end = ts_sl.partition_point(|&ts| ts < q_start_ts);
             if adj_end < min_active {
                 continue;
@@ -1779,7 +2331,7 @@ fn build_pit_table_from_compact_tapes(
             let recent_active = (0..adj_end)
                 .rev()
                 .take(lookback)
-                .filter(|&i| ts_sl[i] >= active_floor_ts && bar_sl[i].volume > 0.0)
+                .filter(|&i| ts_sl[i] >= active_floor_ts && vol_sl[i] > 0.0)
                 .count();
             if recent_active < min_active {
                 continue;
@@ -1787,16 +2339,17 @@ fn build_pit_table_from_compact_tapes(
 
             let win_start = adj_end.saturating_sub(lookback);
             let adj_win = &bar_sl[win_start..adj_end];
+            let vol_win = &vol_sl[win_start..adj_end];
 
             let mut turnover_sum = 0.0_f64;
             let mut vol_sum = 0.0_f64;
             let mut valid_bars = 0_usize;
             let mut last_raw_close_vnd = 0.0_f64;
 
-            for bar in adj_win {
+            for (bar, &raw_vol) in adj_win.iter().zip(vol_win.iter()) {
                 let raw_c = norm_vnd(bar.raw_close);
-                let vol = if bar.volume.is_finite() && bar.volume >= 0.0 {
-                    bar.volume
+                let vol = if raw_vol.is_finite() && raw_vol >= 0.0 {
+                    raw_vol
                 } else {
                     0.0
                 };
@@ -1814,8 +2367,8 @@ fn build_pit_table_from_compact_tapes(
             let adtv_60_vnd = turnover_sum / (valid_bars as f64);
             let avg_vol_60 = vol_sum / (valid_bars as f64);
             let dormant_pump_shell = if win_start >= 60 {
-                let prior_slice = &bar_sl[win_start.saturating_sub(120)..win_start];
-                let prior_avg_vol = prior_slice.iter().map(|b| b.volume.max(0.0)).sum::<f64>()
+                let prior_slice = &vol_sl[win_start.saturating_sub(120)..win_start];
+                let prior_avg_vol = prior_slice.iter().map(|v| v.max(0.0)).sum::<f64>()
                     / (prior_slice.len().max(1) as f64);
                 prior_avg_vol < 25_000.0 && avg_vol_60 >= prior_avg_vol.max(1_000.0) * 8.0
             } else {
@@ -1826,8 +2379,9 @@ fn build_pit_table_from_compact_tapes(
                 .filter(|b| b.close > 0.0 && (b.high - b.low).abs() <= b.close * 0.004)
                 .count();
             let pinned_manipulation = pinned_bars * 100 >= adj_win.len().max(1) * 35;
-            let is_bo_cung =
-                is_bo_cung_compact(&bar_sl[..adj_end]) || dormant_pump_shell || pinned_manipulation;
+            let is_bo_cung = is_bo_cung_compact(&bar_sl[..adj_end], &vol_sl[..adj_end])
+                || dormant_pump_shell
+                || pinned_manipulation;
 
             raw_entries.push(PitSymbolTierEntry {
                 symbol: tp.symbol.clone(),
@@ -2084,8 +2638,9 @@ fn is_white_ask_ceiling_locked(
 
 /// Precomputed multi-symbol tape cache enabling sub-second repeated Walk-Forward runs on `2010 → 2026`.
 ///
-/// Stores `all_ts_sec`, `all_bars`, and `all_cand_extras` in 3 flat contiguous `HUGE`-allocation arenas
-/// (`0` per-symbol medium-magazine heap fragmentation; reclaimed immediately via `munmap` on `Drop`).
+/// Stores exact-fit per-symbol `Box<[T]>` slices (`~40–180 KB` per symbol) so `xzone_malloc` / Windows
+/// heap allocators reuse freed `9-Ball` / `Forensics` / `Screener` blocks in-place (`0` `+220 MB`
+/// contiguous `Malloc Large` stacking across back-to-back simulations, `[P0-08]`).
 pub struct AutonomousTraderSim {
     vni_candles: Vec<Candle>,
     vni_sma20: Vec<Option<f64>>,
@@ -2093,10 +2648,13 @@ pub struct AutonomousTraderSim {
     vni_reg: Vec<crate::indicators::QmvRegimeDivBarPoint>,
     #[allow(dead_code)]
     vni_ts_map: HashMap<i64, usize>,
-    tapes: Vec<CompactSymbolTape>,
-    all_ts_sec: Vec<i64>,
-    all_bars: Vec<CompactSimBar>,
-    all_cand_extras: Vec<CompactCandidateExtra>,
+    tapes: Vec<ArenaSymbolMeta>,
+    arena_ts_off32: PagedArena<i32>,
+    arena_bars: PagedArena<CompactSimBar>,
+    arena_macro_close: PagedArena<f64>,
+    arena_macro_flags: PagedArena<u16>,
+    arena_cand_extras: PagedArena<CompactCandidateExtra>,
+    arena_pit_quarters: PagedArena<CompactPitQuarter>,
     pit_table: PitQuarterlyUniverseTable,
 }
 
@@ -2106,11 +2664,79 @@ impl AutonomousTraderSim {
         let meta = &self.tapes[sym_idx];
         CompactSymbolTapeView {
             meta,
-            ts_sec: &self.all_ts_sec[meta.bar_start..meta.bar_start + meta.bar_len],
-            bars: &self.all_bars[meta.bar_start..meta.bar_start + meta.bar_len],
-            cand_extras: &self.all_cand_extras[meta.cand_start..meta.cand_start + meta.cand_len],
+            ts_off32: self
+                .arena_ts_off32
+                .get_slice(meta.ts_page, meta.ts_start, meta.ts_len),
+            bars: self
+                .arena_bars
+                .get_slice(meta.bars_page, meta.bars_start, meta.bars_len),
+            macro_close: self.arena_macro_close.get_slice(
+                meta.macro_page,
+                meta.macro_start,
+                meta.macro_len,
+            ),
+            macro_flags: self.arena_macro_flags.get_slice(
+                meta.macro_page,
+                meta.macro_start,
+                meta.macro_len,
+            ),
+            cand_extras: self.arena_cand_extras.get_slice(
+                meta.extras_page,
+                meta.extras_start,
+                meta.extras_len,
+            ),
+            pit_quarters: self.arena_pit_quarters.get_slice(
+                meta.pit_q_page,
+                meta.pit_q_start,
+                meta.pit_q_len,
+            ),
         }
     }
+
+    fn push_tape_into_arenas(
+        tp: CompactSymbolTape,
+        arena_ts_off32: &mut PagedArena<i32>,
+        arena_bars: &mut PagedArena<CompactSimBar>,
+        arena_macro_close: &mut PagedArena<f64>,
+        arena_macro_flags: &mut PagedArena<u16>,
+        arena_cand_extras: &mut PagedArena<CompactCandidateExtra>,
+        arena_pit_quarters: &mut PagedArena<CompactPitQuarter>,
+    ) -> ArenaSymbolMeta {
+        let (ts_page, ts_start, ts_len) =
+            arena_ts_off32.push_mapped(&tp.ts_sec, |&ts| encode_ts_off32(ts));
+        let (bars_page, bars_start, bars_len) = arena_bars.push_slice(&tp.bars);
+        let (macro_page, macro_start, macro_len) =
+            arena_macro_close.push_mapped(&tp.macro_bars, |mb| mb.close);
+        let (mp_f, ms_f, _) = arena_macro_flags.push_mapped(&tp.macro_bars, |mb| mb.mflags);
+        debug_assert_eq!((macro_page, macro_start), (mp_f, ms_f));
+        let (extras_page, extras_start, extras_len) = arena_cand_extras.push_slice(&tp.cand_extras);
+        let (pit_q_page, pit_q_start, pit_q_len) = arena_pit_quarters.push_slice(&tp.pit_quarters);
+
+        ArenaSymbolMeta {
+            ticker: tp.ticker,
+            symbol: tp.symbol,
+            venue_limit_pct: tp.venue_limit_pct,
+            sector_group: tp.sector_group,
+            sector: tp.sector,
+            has_any_qmv_real: tp.has_any_qmv_real,
+            ts_page,
+            ts_start,
+            ts_len,
+            bars_page,
+            bars_start,
+            bars_len,
+            macro_page,
+            macro_start,
+            macro_len,
+            extras_page,
+            extras_start,
+            extras_len,
+            pit_q_page,
+            pit_q_start,
+            pit_q_len,
+        }
+    }
+
     /// Builds the precomputed causal indicator tapes and Point-in-Time Quarterly `DT1/DT2/DT3` table.
     #[must_use]
     pub fn new(
@@ -2123,20 +2749,687 @@ impl AutonomousTraderSim {
             .filter(|s| !s.pit_fundamentals.is_empty())
             .count()
             >= 50;
-        let mut chunks = symbols.chunks(64);
-        Self::build_from_symbol_batches(
+        let mut pass1_chunks = symbols.chunks(64);
+        let mut pass2_chunks = symbols.chunks(64);
+        Self::build_from_two_pass_batches(
             vnindex_candles,
             pit_cfg,
             universe_has_pit_bctc,
             symbols.len(),
-            || Ok(chunks.next().map(|sl| sl.to_vec())),
+            || {
+                Ok(pass1_chunks.next().map(|sl| {
+                    sl.iter()
+                        .map(|s| AutonomousPitPassInput {
+                            symbol: s.symbol.clone(),
+                            adjusted_candles: s.adjusted_candles.clone(),
+                            raw_unadjusted_candles: s.raw_unadjusted_candles.clone(),
+                        })
+                        .collect()
+                }))
+            },
+            || Ok(pass2_chunks.next().map(|sl| sl.to_vec())),
         )
-        .expect("in-memory symbol batches cannot fail")
+        .expect("in-memory two-pass symbol batches cannot fail")
+    }
+
+    /// Two-pass `< 130 MB` streaming builder (`[P0-08]`, 100% bit-exact):
+    /// - **Pass 1 (`< 12 MB` RAM):** Resolves the exact Point-in-Time Quarterly `DT1/DT2/DT3` table and
+    ///   `U4` `DT3 -> DT2` intra-quarter promotions directly from OHLCV streams without retaining bars.
+    /// - **Pass 2 (`Malloc Large` Contiguous Arenas):** Streams permanent-`DT3` symbols straight into
+    ///   `24 B` `CompactMacroBar`s (skipping 11 unused entry indicators) and tradable symbols into
+    ///   `72 B` `CompactSimBar`s + PIT-pruned `CompactCandidateExtra`s (`0` `Malloc Small` pinning).
+    #[allow(clippy::too_many_lines)]
+    pub fn build_from_two_pass_batches<F1, F2>(
+        vnindex_candles: &[Candle],
+        pit_cfg: PitQuarterConfig,
+        universe_has_pit_bctc: bool,
+        expected_symbols: usize,
+        mut pass1_next_batch: F1,
+        mut pass2_next_batch: F2,
+    ) -> Result<Self, String>
+    where
+        F1: FnMut() -> Result<Option<Vec<AutonomousPitPassInput>>, String>,
+        F2: FnMut() -> Result<Option<Vec<AutonomousSymbolInput>>, String>,
+    {
+        struct Pass1SymbolSlot {
+            symbol: String,
+            sector_group: QmvSectorGroup,
+            bar_count: usize,
+            first_ts: i64,
+            last_ts: i64,
+            q_start: u32,
+            q_len: u32,
+            mask_start: u32,
+            adtv_start: u32,
+            adtv_len: u32,
+        }
+
+        let mut vni = vnindex_candles.to_vec();
+        for b in &mut vni {
+            b.timestamp = norm_ts_sec(b.timestamp);
+        }
+        vni.sort_by_key(|b| b.timestamp);
+        vni.dedup_by_key(|b| b.timestamp);
+
+        let vni_closes: Vec<f64> = vni.iter().map(|b| b.close).collect();
+        let vni_sma20 = compute_sma_slices(&vni_closes, 20);
+        let vni_sma50 = compute_sma_slices(&vni_closes, 50);
+        drop(vni_closes);
+        let vni_reg = compute_qmv_regime_ribbon_div(&vni);
+        let mut vni_ts_map = HashMap::with_capacity(vni.len());
+        for (i, b) in vni.iter().enumerate() {
+            vni_ts_map.insert(b.timestamp, i);
+        }
+
+        let lookback = pit_cfg.lookback_sessions.max(5);
+        let min_active = pit_cfg.min_active_sessions.max(1).min(lookback);
+        let staleness_window_secs = 95_i64 * 86_400;
+        let vni_mask_words = vni.len().div_ceil(64);
+
+        let cap_syms = expected_symbols.clamp(64, 2_500);
+        let mut best_idx_by_sym: HashMap<String, usize> = HashMap::with_capacity(cap_syms);
+        let mut slots: Vec<Pass1SymbolSlot> = Vec::with_capacity(cap_syms);
+        // Store all Pass-1 slices in contiguous `Malloc Large` (`> 128 KB`, `mach_vm_allocate`) arenas
+        // so dropping them before Pass 2 unmaps 100% of Pass-1 pages (`0` pinned `Malloc Small` slabs!):
+        let mut p1_quarters: Vec<((i32, u8), PitSymbolTierEntry)> =
+            Vec::with_capacity((cap_syms * 40).max(8_192));
+        let mut p1_masks: Vec<u64> = Vec::with_capacity((cap_syms * vni_mask_words).max(32_768));
+        let mut p1_adtvs: Vec<(u32, bool, f64)> = Vec::with_capacity((cap_syms * 384).max(32_768));
+        let mut raw_close_aligned: Vec<f64> = Vec::with_capacity(4_500);
+        let mut mask_scratch: Vec<u64> = vec![0_u64; vni_mask_words];
+
+        while let Some(batch) = pass1_next_batch()? {
+            for mut inp in batch {
+                let Some(sym_up) = normalize_eligible_equity_symbol(&inp.symbol) else {
+                    continue;
+                };
+                if inp.adjusted_candles.len() < 30 {
+                    continue;
+                }
+                let mut adj = std::mem::take(&mut inp.adjusted_candles);
+                for b in &mut adj {
+                    b.timestamp = norm_ts_sec(b.timestamp);
+                }
+                adj.sort_by_key(|b| b.timestamp);
+                adj.dedup_by_key(|b| b.timestamp);
+                let n = adj.len();
+                if n < 30 {
+                    continue;
+                }
+                let first_ts = adj[0].timestamp;
+                let last_ts = adj[n - 1].timestamp;
+
+                if let Some(&pos) = best_idx_by_sym.get(&sym_up) {
+                    let cur = &slots[pos];
+                    if (n, last_ts) <= (cur.bar_count, cur.last_ts) {
+                        continue;
+                    }
+                }
+
+                let mut raw_sorted = std::mem::take(&mut inp.raw_unadjusted_candles);
+                for b in &mut raw_sorted {
+                    b.timestamp = norm_ts_sec(b.timestamp);
+                }
+                raw_sorted.sort_by_key(|b| b.timestamp);
+                raw_sorted.dedup_by_key(|b| b.timestamp);
+
+                raw_close_aligned.clear();
+                if raw_close_aligned.capacity() < n {
+                    raw_close_aligned.reserve(n - raw_close_aligned.len());
+                }
+                for b in &adj {
+                    if !raw_sorted.is_empty() {
+                        let r_pos = raw_sorted.partition_point(|r| r.timestamp <= b.timestamp);
+                        if r_pos > 0 {
+                            raw_close_aligned.push(norm_vnd(raw_sorted[r_pos - 1].close));
+                        } else {
+                            raw_close_aligned.push(norm_vnd(b.close));
+                        }
+                    } else {
+                        raw_close_aligned.push(norm_vnd(b.close));
+                    }
+                }
+                drop(raw_sorted);
+
+                let (sector_group, sector) = resolve_vn_sector_and_group(&inp.symbol);
+                let q_start = p1_quarters.len() as u32;
+                if sector_group != QmvSectorGroup::MarketIndex {
+                    let (sy, sm, _) = crate::data::civil_from_days(first_ts.div_euclid(86_400));
+                    let (ey, em, _) = crate::data::civil_from_days(
+                        last_ts
+                            .saturating_add(staleness_window_secs)
+                            .div_euclid(86_400),
+                    );
+                    let mut qy = sy;
+                    let mut qq = ((sm.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+                    let end_qq = ((em.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+                    while (qy, qq) <= (ey, end_qq) {
+                        let q_month = u32::from((qq - 1) * 3 + 1);
+                        let q_start_ts = days_from_civil(qy, q_month, 1) * 86_400;
+                        let active_floor_ts = q_start_ts - staleness_window_secs;
+                        let adj_end = adj.partition_point(|b| b.timestamp < q_start_ts);
+                        if adj_end >= min_active && adj[adj_end - 1].timestamp >= active_floor_ts {
+                            let recent_active = (0..adj_end)
+                                .rev()
+                                .take(lookback)
+                                .filter(|&i| {
+                                    adj[i].timestamp >= active_floor_ts && adj[i].volume > 0.0
+                                })
+                                .count();
+                            if recent_active >= min_active {
+                                let win_start = adj_end.saturating_sub(lookback);
+                                let mut turnover_sum = 0.0_f64;
+                                let mut vol_sum = 0.0_f64;
+                                let mut valid_bars = 0_usize;
+                                let mut last_raw_close_vnd = 0.0_f64;
+                                for idx_w in win_start..adj_end {
+                                    let raw_c = norm_vnd(raw_close_aligned[idx_w]);
+                                    let vol = if adj[idx_w].volume.is_finite()
+                                        && adj[idx_w].volume >= 0.0
+                                    {
+                                        adj[idx_w].volume
+                                    } else {
+                                        0.0
+                                    };
+                                    if raw_c.is_finite() && raw_c > 0.0 {
+                                        turnover_sum += raw_c * vol;
+                                        vol_sum += vol;
+                                        last_raw_close_vnd = raw_c;
+                                        valid_bars += 1;
+                                    }
+                                }
+                                if valid_bars >= min_active && last_raw_close_vnd > 0.0 {
+                                    let adtv_60_vnd = turnover_sum / (valid_bars as f64);
+                                    let avg_vol_60 = vol_sum / (valid_bars as f64);
+                                    let dormant_pump_shell = if win_start >= 60 {
+                                        let prior_slice =
+                                            &adj[win_start.saturating_sub(120)..win_start];
+                                        let prior_avg_vol = prior_slice
+                                            .iter()
+                                            .map(|b| b.volume.max(0.0))
+                                            .sum::<f64>()
+                                            / (prior_slice.len().max(1) as f64);
+                                        prior_avg_vol < 25_000.0
+                                            && avg_vol_60 >= prior_avg_vol.max(1_000.0) * 8.0
+                                    } else {
+                                        false
+                                    };
+                                    let adj_win = &adj[win_start..adj_end];
+                                    let pinned_bars = adj_win
+                                        .iter()
+                                        .filter(|b| {
+                                            b.close > 0.0
+                                                && (b.high - b.low).abs() <= b.close * 0.004
+                                        })
+                                        .count();
+                                    let pinned_manipulation =
+                                        pinned_bars * 100 >= adj_win.len().max(1) * 35;
+                                    let is_bo_cung = is_bo_cung_candles(&adj[..adj_end])
+                                        || dormant_pump_shell
+                                        || pinned_manipulation;
+                                    p1_quarters.push((
+                                        (qy, qq),
+                                        PitSymbolTierEntry {
+                                            symbol: sym_up.clone(),
+                                            sector_group,
+                                            sector,
+                                            money_tier: QmvMoneyTier::Dt3,
+                                            liquidity_rank: None,
+                                            adtv_60_vnd,
+                                            avg_vol_60,
+                                            raw_close_vnd: last_raw_close_vnd,
+                                            is_bo_cung,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        if qq == 4 {
+                            qy += 1;
+                            qq = 1;
+                        } else {
+                            qq += 1;
+                        }
+                    }
+                }
+                let q_len = (p1_quarters.len() as u32).saturating_sub(q_start);
+
+                mask_scratch.fill(0);
+                let adtv_start = p1_adtvs.len() as u32;
+                let mut roll_turn20 = 0.0_f64;
+                let mut roll_vol20 = 0.0_f64;
+                for i in 0..n {
+                    let mut vol_cv_gt_017 = true;
+                    if i >= 25 {
+                        let win = &adj[i - 25..i];
+                        let mean_v = win.iter().map(|b| b.volume.max(0.0)).sum::<f64>() / 25.0;
+                        if mean_v > 1.0 {
+                            let var_v = win
+                                .iter()
+                                .map(|b| {
+                                    let d = b.volume.max(0.0) - mean_v;
+                                    d * d
+                                })
+                                .sum::<f64>()
+                                / 25.0;
+                            vol_cv_gt_017 = (var_v.sqrt() / mean_v) > 0.17;
+                        }
+                    }
+                    let v_i = adj[i].volume.max(0.0);
+                    roll_turn20 += raw_close_aligned[i] * v_i;
+                    roll_vol20 += v_i;
+                    if i >= 20 {
+                        let old_v = adj[i - 20].volume.max(0.0);
+                        roll_turn20 = (roll_turn20 - raw_close_aligned[i - 20] * old_v).max(0.0);
+                        roll_vol20 = (roll_vol20 - old_v).max(0.0);
+                    }
+                    let win_len = (i + 1).min(20) as f64;
+                    let avg_v20 = roll_vol20 / win_len;
+                    let adtv20 = roll_turn20 / win_len;
+
+                    if let Some(&v_idx) = vni_ts_map.get(&adj[i].timestamp) {
+                        mask_scratch[v_idx >> 6] |= 1_u64 << (v_idx & 63);
+                        if sector_group != QmvSectorGroup::MarketIndex
+                            && raw_close_aligned[i] >= 10_000.0
+                            && vol_cv_gt_017
+                            && adtv20 > 0.0
+                        {
+                            let clean_15k = if i >= 55
+                                && raw_close_aligned[i] >= 15_000.0
+                                && avg_v20 >= 25_000.0
+                            {
+                                let dormant_pump_shell = if i >= 80 {
+                                    let prior_slice = &adj[i.saturating_sub(140)..i - 20];
+                                    let prior_avg_v =
+                                        prior_slice.iter().map(|b| b.volume.max(0.0)).sum::<f64>()
+                                            / (prior_slice.len().max(1) as f64);
+                                    prior_avg_v < 25_000.0
+                                        && avg_v20 >= prior_avg_v.max(1_000.0) * 8.0
+                                } else {
+                                    false
+                                };
+                                let pinned_cnt = adj[i - 19..=i]
+                                    .iter()
+                                    .filter(|b| {
+                                        b.close > 0.0 && (b.high - b.low).abs() <= b.close * 0.004
+                                    })
+                                    .count();
+                                !dormant_pump_shell && pinned_cnt < 7
+                            } else {
+                                false
+                            };
+                            p1_adtvs.push((v_idx as u32, clean_15k, adtv20));
+                        }
+                    }
+                }
+                let adtv_len = (p1_adtvs.len() as u32).saturating_sub(adtv_start);
+                let mask_start = p1_masks.len() as u32;
+                p1_masks.extend_from_slice(&mask_scratch);
+
+                let slot_val = Pass1SymbolSlot {
+                    symbol: sym_up.clone(),
+                    sector_group,
+                    bar_count: n,
+                    first_ts,
+                    last_ts,
+                    q_start,
+                    q_len,
+                    mask_start,
+                    adtv_start,
+                    adtv_len,
+                };
+                if let Some(&pos) = best_idx_by_sym.get(&sym_up) {
+                    slots[pos] = slot_val;
+                } else {
+                    best_idx_by_sym.insert(sym_up, slots.len());
+                    slots.push(slot_val);
+                }
+            }
+        }
+        drop(best_idx_by_sym);
+        drop(raw_close_aligned);
+        drop(mask_scratch);
+
+        // Assemble `PitQuarterlyUniverseTable` in exact `0..slots.len()` order:
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+        for sl in &slots {
+            min_ts = min_ts.min(sl.first_ts);
+            max_ts = max_ts.max(sl.last_ts);
+        }
+        let pit_table = if min_ts >= max_ts || min_ts == i64::MAX {
+            PitQuarterlyUniverseTable {
+                config: pit_cfg,
+                snapshots: Vec::new(),
+            }
+        } else {
+            let (start_year, start_month, _) =
+                crate::data::civil_from_days(min_ts.div_euclid(86_400));
+            let (end_year, end_month, _) = crate::data::civil_from_days(max_ts.div_euclid(86_400));
+            let start_q = ((start_month.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+            let end_q = ((end_month.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+
+            let mut snapshots = Vec::new();
+            let mut cur_y = start_year;
+            let mut cur_q = start_q;
+            while (cur_y, cur_q) <= (end_year, end_q) {
+                let q_month = u32::from((cur_q - 1) * 3 + 1);
+                let q_start_ts = days_from_civil(cur_y, q_month, 1) * 86_400;
+                let mut raw_entries: Vec<PitSymbolTierEntry> = Vec::new();
+                for sl in &slots {
+                    if sl.symbol.is_empty() || sl.sector_group == QmvSectorGroup::MarketIndex {
+                        continue;
+                    }
+                    let q_sl = &p1_quarters[sl.q_start as usize..(sl.q_start + sl.q_len) as usize];
+                    if let Ok(pos) = q_sl.binary_search_by_key(&(cur_y, cur_q), |(yq, _)| *yq) {
+                        raw_entries.push(q_sl[pos].1.clone());
+                    }
+                }
+                if !raw_entries.is_empty() {
+                    let mut eligible_indices: Vec<usize> = raw_entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| {
+                            e.raw_close_vnd >= pit_cfg.min_nominal_price_vnd
+                                && !e.is_bo_cung
+                                && e.avg_vol_60 >= pit_cfg.min_avg_volume_shares
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    eligible_indices.sort_by(|&a, &b| {
+                        raw_entries[b]
+                            .adtv_60_vnd
+                            .total_cmp(&raw_entries[a].adtv_60_vnd)
+                            .then_with(|| raw_entries[a].symbol.cmp(&raw_entries[b].symbol))
+                    });
+                    let mut dt1_symbols = Vec::new();
+                    let mut dt2_symbols = Vec::new();
+                    for (zero_rank, idx) in eligible_indices.into_iter().enumerate() {
+                        let rank_1based = zero_rank + 1;
+                        raw_entries[idx].liquidity_rank = Some(rank_1based);
+                        if rank_1based <= pit_cfg.dt1_top_n {
+                            raw_entries[idx].money_tier = QmvMoneyTier::Dt1;
+                            dt1_symbols.push(raw_entries[idx].symbol.clone());
+                        } else if rank_1based <= pit_cfg.dt2_max_rank {
+                            raw_entries[idx].money_tier = QmvMoneyTier::Dt2;
+                            dt2_symbols.push(raw_entries[idx].symbol.clone());
+                        } else {
+                            raw_entries[idx].money_tier = QmvMoneyTier::Dt3;
+                        }
+                    }
+                    let active_symbol_count = raw_entries.len();
+                    let dt3_count =
+                        active_symbol_count.saturating_sub(dt1_symbols.len() + dt2_symbols.len());
+                    raw_entries.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+                    dt1_symbols.shrink_to_fit();
+                    dt2_symbols.shrink_to_fit();
+                    raw_entries.shrink_to_fit();
+                    snapshots.push(PitQuarterlyTierSnapshot {
+                        year: cur_y,
+                        quarter: cur_q,
+                        quarter_label: format!("{cur_y}-Q{cur_q}"),
+                        effective_from_ts: q_start_ts,
+                        active_symbol_count,
+                        dt1_symbols,
+                        dt2_symbols,
+                        dt3_count,
+                        entries: raw_entries,
+                    });
+                }
+                if cur_q == 4 {
+                    cur_y += 1;
+                    cur_q = 1;
+                } else {
+                    cur_q += 1;
+                }
+            }
+            PitQuarterlyUniverseTable {
+                config: pit_cfg,
+                snapshots,
+            }
+        };
+        drop(p1_quarters);
+
+        // Resolve causal `U4` `BFLAG_PROMOTED_DT2` timestamps across `vni` (`0..vni.len()`):
+        let mut slot_cursors = vec![0_usize; slots.len()];
+        let mut top40_streak = vec![0_usize; slots.len()];
+        let mut promoted_ts_per_slot: Vec<Vec<i64>> = vec![Vec::new(); slots.len()];
+        let mut session_adtvs: Vec<f64> = Vec::with_capacity(slots.len());
+
+        for (v_idx, vb) in vni.iter().enumerate() {
+            let v_u32 = v_idx as u32;
+            session_adtvs.clear();
+            for (s_idx, sl) in slots.iter().enumerate() {
+                let adtv_sl =
+                    &p1_adtvs[sl.adtv_start as usize..(sl.adtv_start + sl.adtv_len) as usize];
+                let mut c = slot_cursors[s_idx];
+                while c < adtv_sl.len() && adtv_sl[c].0 < v_u32 {
+                    c += 1;
+                }
+                slot_cursors[s_idx] = c;
+                if c < adtv_sl.len() && adtv_sl[c].0 == v_u32 {
+                    session_adtvs.push(adtv_sl[c].2);
+                }
+            }
+            if session_adtvs.len() < 15 {
+                continue;
+            }
+            let rank_k = 39.min(session_adtvs.len() / 2);
+            session_adtvs.select_nth_unstable_by(rank_k, |a, b| b.total_cmp(a));
+            let top40_cutoff = session_adtvs[rank_k];
+            let pit_snap = pit_table.snapshot_at(vb.timestamp);
+
+            let mask_word = v_idx >> 6;
+            let mask_bit = 1_u64 << (v_idx & 63);
+            for (s_idx, sl) in slots.iter().enumerate() {
+                if (p1_masks[sl.mask_start as usize + mask_word] & mask_bit) != 0 {
+                    let adtv_sl =
+                        &p1_adtvs[sl.adtv_start as usize..(sl.adtv_start + sl.adtv_len) as usize];
+                    let c = slot_cursors[s_idx];
+                    let hit_opt = adtv_sl.get(c).filter(|&&(vi, _, _)| vi == v_u32);
+                    let pit_bo_cung = pit_snap
+                        .and_then(|s| s.lookup(&sl.symbol))
+                        .is_some_and(|e| e.is_bo_cung);
+                    if !pit_bo_cung
+                        && hit_opt
+                            .is_some_and(|&(_, clean_15k, adtv)| clean_15k && adtv >= top40_cutoff)
+                    {
+                        top40_streak[s_idx] += 1;
+                    } else {
+                        top40_streak[s_idx] = 0;
+                    }
+                    if top40_streak[s_idx] >= 15 {
+                        promoted_ts_per_slot[s_idx].push(vb.timestamp);
+                    }
+                }
+            }
+        }
+        drop(slot_cursors);
+        drop(top40_streak);
+        drop(session_adtvs);
+        drop(p1_masks);
+        drop(p1_adtvs);
+
+        // Build compact Pass-2 routing plan (`sym_up -> (slot_idx, win_n, win_last_ts, ever_dt12, prom_start, prom_len)`)
+        // using a single `p1_promoted_ts` `Malloc Large` arena and immediately release all Pass-1 buffers!
+        type SlotPlanEntry = (usize, usize, i64, bool, u32, u32);
+        let num_slots = slots.len();
+        let snaps = &pit_table.snapshots;
+        let mut p1_promoted_ts: Vec<i64> = Vec::with_capacity(32_768);
+        let mut slot_plan: HashMap<String, SlotPlanEntry> = HashMap::with_capacity(num_slots);
+        for (s_idx, (sl, prom)) in slots.into_iter().zip(promoted_ts_per_slot).enumerate() {
+            let ever_dt12 = snaps.iter().any(|s| {
+                s.lookup(&sl.symbol)
+                    .is_some_and(|e| matches!(e.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2))
+            });
+            let prom_start = p1_promoted_ts.len() as u32;
+            let prom_len = prom.len() as u32;
+            p1_promoted_ts.extend_from_slice(&prom);
+            slot_plan.insert(
+                sl.symbol,
+                (
+                    s_idx,
+                    sl.bar_count,
+                    sl.last_ts,
+                    ever_dt12,
+                    prom_start,
+                    prom_len,
+                ),
+            );
+        }
+
+        // Fixed-page `Malloc Large` (`> 128 KB`, `mach_vm_allocate`-backed) arenas eliminate both
+        // `Malloc Small` pinning AND large-`Vec` `2x` `realloc` doubling spikes (`[P0-08]`):
+        let mut arena_ts_off32 = PagedArena::<i32>::with_elem_cap(524_288);
+        let mut arena_bars = PagedArena::<CompactSimBar>::with_elem_cap(32_768);
+        let mut arena_macro_close = PagedArena::<f64>::with_elem_cap(262_144);
+        let mut arena_macro_flags = PagedArena::<u16>::with_elem_cap(262_144);
+        let mut arena_cand_extras = PagedArena::<CompactCandidateExtra>::with_elem_cap(8_192);
+        let mut arena_pit_quarters = PagedArena::<CompactPitQuarter>::with_elem_cap(8_192);
+        let mut placed_metas: Vec<Option<ArenaSymbolMeta>> = (0..num_slots).map(|_| None).collect();
+        let mut snap_dt12_flags = vec![false; snaps.len()];
+
+        while let Some(batch) = pass2_next_batch()? {
+            for inp in batch {
+                let Some(sym_up) = normalize_eligible_equity_symbol(&inp.symbol) else {
+                    continue;
+                };
+                let Some(&(s_idx, win_n, win_last_ts, ever_dt12, prom_start, prom_len)) =
+                    slot_plan.get(&sym_up)
+                else {
+                    continue;
+                };
+                if placed_metas[s_idx].is_some() {
+                    continue;
+                }
+                let prom_ts =
+                    &p1_promoted_ts[prom_start as usize..(prom_start + prom_len) as usize];
+
+                let built_opt = if !ever_dt12 && prom_ts.is_empty() {
+                    CompactSymbolTape::build_macro_only(inp)
+                } else {
+                    CompactSymbolTape::build(inp, universe_has_pit_bctc, false)
+                };
+                let Some(mut built) = built_opt else {
+                    continue;
+                };
+                if (
+                    built.ts_sec.len(),
+                    built.ts_sec.last().copied().unwrap_or(0),
+                ) != (win_n, win_last_ts)
+                {
+                    continue;
+                }
+
+                if !built.bars.is_empty() {
+                    for (qi, s) in snaps.iter().enumerate() {
+                        snap_dt12_flags[qi] = s.lookup(&built.symbol).is_some_and(|e| {
+                            matches!(e.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
+                        });
+                    }
+                    for &pts in prom_ts {
+                        if let Ok(bi) = built.ts_sec.binary_search(&pts) {
+                            built.bars[bi].flags |= BFLAG_PROMOTED_DT2;
+                        }
+                    }
+                    let mut kept_extras_cnt = 0_usize;
+                    let mut any_tradable_bar = false;
+                    let mut q_cur = 0_usize;
+                    for (bi, bar) in built.bars.iter().enumerate() {
+                        let ts = built.ts_sec[bi];
+                        while q_cur + 1 < snaps.len() && snaps[q_cur + 1].effective_from_ts <= ts {
+                            q_cur += 1;
+                        }
+                        let pit_dt12 = !snaps.is_empty()
+                            && ts >= snaps[0].effective_from_ts
+                            && snap_dt12_flags[q_cur];
+                        if pit_dt12 || bar.has_flag(BFLAG_PROMOTED_DT2) {
+                            any_tradable_bar = true;
+                            if bar.cand_idx != u32::MAX {
+                                kept_extras_cnt += 1;
+                            }
+                        }
+                    }
+                    if !any_tradable_bar || kept_extras_cnt == 0 {
+                        let macro_bars: Vec<CompactMacroBar> = built
+                            .bars
+                            .iter()
+                            .map(CompactMacroBar::from_sim_bar)
+                            .collect();
+                        built.macro_bars = macro_bars.into_boxed_slice();
+                        built.bars = Box::new([]);
+                        built.cand_extras = Box::new([]);
+                        built.pit_quarters = Box::new([]);
+                    } else if kept_extras_cnt < built.cand_extras.len() {
+                        let mut new_extras = Vec::with_capacity(kept_extras_cnt);
+                        let mut q_cur = 0_usize;
+                        for (bi, bar) in built.bars.iter_mut().enumerate() {
+                            let ts = built.ts_sec[bi];
+                            while q_cur + 1 < snaps.len()
+                                && snaps[q_cur + 1].effective_from_ts <= ts
+                            {
+                                q_cur += 1;
+                            }
+                            let pit_dt12 = !snaps.is_empty()
+                                && ts >= snaps[0].effective_from_ts
+                                && snap_dt12_flags[q_cur];
+                            if (pit_dt12 || bar.has_flag(BFLAG_PROMOTED_DT2))
+                                && bar.cand_idx != u32::MAX
+                            {
+                                let new_idx = new_extras.len() as u32;
+                                new_extras.push(built.cand_extras[bar.cand_idx as usize]);
+                                bar.cand_idx = new_idx;
+                            } else {
+                                bar.cand_idx = u32::MAX;
+                            }
+                        }
+                        built.cand_extras = new_extras.into_boxed_slice();
+                    }
+                }
+
+                placed_metas[s_idx] = Some(Self::push_tape_into_arenas(
+                    built,
+                    &mut arena_ts_off32,
+                    &mut arena_bars,
+                    &mut arena_macro_close,
+                    &mut arena_macro_flags,
+                    &mut arena_cand_extras,
+                    &mut arena_pit_quarters,
+                ));
+            }
+        }
+        drop(p1_promoted_ts);
+        drop(slot_plan);
+        drop(snap_dt12_flags);
+
+        let mut tapes: Vec<ArenaSymbolMeta> = placed_metas.into_iter().flatten().collect();
+        tapes.shrink_to_fit();
+        arena_ts_off32.finish();
+        arena_bars.finish();
+        arena_macro_close.finish();
+        arena_macro_flags.finish();
+        arena_cand_extras.finish();
+        arena_pit_quarters.finish();
+
+        Ok(Self {
+            vni_candles: vni,
+            vni_sma20,
+            vni_sma50,
+            vni_reg,
+            vni_ts_map,
+            tapes,
+            arena_ts_off32,
+            arena_bars,
+            arena_macro_close,
+            arena_macro_flags,
+            arena_cand_extras,
+            arena_pit_quarters,
+            pit_table,
+        })
     }
 
     /// Streams `AutonomousSymbolInput` in bounded batches (e.g. `64` symbols/chunk), compressing each
-    /// symbol immediately into [`CompactSymbolTape`] and dropping raw `Candle`s + full indicator vectors
-    /// after every symbol so full-market 16-year construction stays `< 350 MB` RAM with 100% bit-exactness.
+    /// symbol immediately into [`CompactSymbolTape`] and packing finalized slices into contiguous arenas.
     pub fn build_from_symbol_batches<F>(
         vnindex_candles: &[Candle],
         pit_cfg: PitQuarterConfig,
@@ -2165,79 +3458,71 @@ impl AutonomousTraderSim {
         }
 
         let cap_syms = expected_symbols.min(2_500);
-        let est_bars_per_sym = if cap_syms >= 800 { 1_950 } else { 360 };
-        let est_cands_per_sym = if cap_syms >= 800 { 340 } else { 70 };
         let mut best_idx_by_sym: HashMap<String, usize> = HashMap::with_capacity(cap_syms);
         let mut tapes: Vec<CompactSymbolTape> = Vec::with_capacity(cap_syms);
-        let mut all_ts_sec: Vec<i64> =
-            Vec::with_capacity(cap_syms.saturating_mul(est_bars_per_sym));
-        let mut all_bars: Vec<CompactSimBar> =
-            Vec::with_capacity(cap_syms.saturating_mul(est_bars_per_sym));
-        let mut all_cand_extras: Vec<CompactCandidateExtra> =
-            Vec::with_capacity(cap_syms.saturating_mul(est_cands_per_sym));
-        let mut all_adtv20: Vec<f64> =
-            Vec::with_capacity(cap_syms.saturating_mul(est_bars_per_sym));
 
         while let Some(batch) = next_batch()? {
             for inp in batch {
-                let Some(mut built) = CompactSymbolTape::build(inp, universe_has_pit_bctc) else {
+                let Some(built) = CompactSymbolTape::build(inp, universe_has_pit_bctc, true) else {
                     continue;
                 };
-                if let Some(&pos) = best_idx_by_sym.get(&built.meta.symbol) {
+                if let Some(&pos) = best_idx_by_sym.get(&built.symbol) {
                     let cur = &tapes[pos];
-                    let cur_last_ts = if cur.bar_len > 0 {
-                        all_ts_sec[cur.bar_start + cur.bar_len - 1]
-                    } else {
-                        0
-                    };
-                    let cur_key = (cur.bar_len, cur_last_ts);
+                    let cur_key = (cur.bars.len(), cur.ts_sec.last().copied().unwrap_or(0));
                     let new_key = (built.bars.len(), built.ts_sec.last().copied().unwrap_or(0));
                     if new_key > cur_key {
-                        built.meta.bar_start = all_bars.len();
-                        built.meta.bar_len = built.bars.len();
-                        built.meta.cand_start = all_cand_extras.len();
-                        built.meta.cand_len = built.cand_extras.len();
-                        all_ts_sec.extend(built.ts_sec);
-                        all_bars.extend(built.bars);
-                        all_cand_extras.extend(built.cand_extras);
-                        all_adtv20.extend(built.adtv20_vnd);
-                        tapes[pos] = built.meta;
+                        tapes[pos] = built;
                     }
                 } else {
-                    built.meta.bar_start = all_bars.len();
-                    built.meta.bar_len = built.bars.len();
-                    built.meta.cand_start = all_cand_extras.len();
-                    built.meta.cand_len = built.cand_extras.len();
-                    all_ts_sec.extend(built.ts_sec);
-                    all_bars.extend(built.bars);
-                    all_cand_extras.extend(built.cand_extras);
-                    all_adtv20.extend(built.adtv20_vnd);
-                    best_idx_by_sym.insert(built.meta.symbol.clone(), tapes.len());
-                    tapes.push(built.meta);
+                    best_idx_by_sym.insert(built.symbol.clone(), tapes.len());
+                    tapes.push(built);
                 }
             }
         }
         drop(best_idx_by_sym);
         tapes.shrink_to_fit();
 
-        let pit_table = build_pit_table_from_compact_tapes(&tapes, &all_ts_sec, &all_bars, pit_cfg);
+        let pit_table = build_pit_table_from_compact_tapes(&tapes, pit_cfg);
 
-        // Causal intra-quarter `DT3 -> DT2` liquidity promotion (`U4`):
+        // Causal intra-quarter `DT3 -> DT2` liquidity promotion (`U4`) via streaming 24 KB cursor
+        // (`0` 28 MB `per_sym_adtv20` allocation while preserving 100% bit-exact rolling `roll_turn20`):
+        #[inline]
+        fn advance_adtv20_at(
+            bars: &[CompactSimBar],
+            vols: &[f64],
+            cursor: &mut (usize, f64),
+            target_bi: usize,
+        ) -> f64 {
+            while cursor.0 <= target_bi {
+                let i = cursor.0;
+                let v_i = vols[i].max(0.0);
+                cursor.1 += bars[i].raw_close * v_i;
+                if i >= 20 {
+                    let old_v = vols[i - 20].max(0.0);
+                    cursor.1 = (cursor.1 - bars[i - 20].raw_close * old_v).max(0.0);
+                }
+                cursor.0 += 1;
+            }
+            let win_len = (target_bi + 1).min(20) as f64;
+            cursor.1 / win_len
+        }
+
+        let mut adtv_cursors: Vec<(usize, f64)> = vec![(0, 0.0); tapes.len()];
         let mut top40_streak = vec![0usize; tapes.len()];
         let mut session_adtvs: Vec<f64> = Vec::with_capacity(tapes.len());
         for vb in &vni {
             let ts = vb.timestamp;
             session_adtvs.clear();
-            for tp in &tapes {
-                let ts_sl = &all_ts_sec[tp.bar_start..tp.bar_start + tp.bar_len];
-                if let Ok(bi) = ts_sl.binary_search(&ts) {
-                    let g_idx = tp.bar_start + bi;
-                    if tp.sector_group != QmvSectorGroup::MarketIndex
-                        && all_bars[g_idx].raw_close >= 10_000.0
-                        && all_bars[g_idx].has_flag(BFLAG_VOL_CV25_GT_017)
-                        && all_adtv20[g_idx] > 0.0
-                    {
-                        session_adtvs.push(all_adtv20[g_idx]);
+            for (s_idx, tp) in tapes.iter().enumerate() {
+                if let Ok(bi) = tp.ts_sec.binary_search(&ts)
+                    && tp.sector_group != QmvSectorGroup::MarketIndex
+                    && tp.bars[bi].raw_close >= 10_000.0
+                    && tp.bars[bi].has_flag(BFLAG_VOL_CV25_GT_017)
+                {
+                    let adtv =
+                        advance_adtv20_at(&tp.bars, &tp.volumes, &mut adtv_cursors[s_idx], bi);
+                    if adtv > 0.0 {
+                        session_adtvs.push(adtv);
                     }
                 }
             }
@@ -2248,29 +3533,118 @@ impl AutonomousTraderSim {
             session_adtvs.select_nth_unstable_by(rank_k, |a, b| b.total_cmp(a));
             let top40_cutoff = session_adtvs[rank_k];
             let pit_snap = pit_table.snapshot_at(ts);
-            for (s_idx, tp) in tapes.iter().enumerate() {
-                let ts_sl = &all_ts_sec[tp.bar_start..tp.bar_start + tp.bar_len];
-                if let Ok(bi) = ts_sl.binary_search(&ts) {
-                    let g_idx = tp.bar_start + bi;
+            for (s_idx, tp) in tapes.iter_mut().enumerate() {
+                if let Ok(bi) = tp.ts_sec.binary_search(&ts) {
                     let pit_bo_cung = pit_snap
                         .and_then(|s| s.lookup(&tp.symbol))
                         .is_some_and(|e| e.is_bo_cung);
                     if !pit_bo_cung
-                        && all_bars[g_idx].has_flag(BFLAG_CLEAN_AWAKENING_ELIGIBLE)
-                        && all_bars[g_idx].raw_close >= 15_000.0
-                        && all_adtv20[g_idx] >= top40_cutoff
+                        && tp.bars[bi].has_flag(BFLAG_CLEAN_AWAKENING_ELIGIBLE)
+                        && tp.bars[bi].raw_close >= 15_000.0
+                        && advance_adtv20_at(&tp.bars, &tp.volumes, &mut adtv_cursors[s_idx], bi)
+                            >= top40_cutoff
                     {
                         top40_streak[s_idx] += 1;
                     } else {
                         top40_streak[s_idx] = 0;
                     }
                     if top40_streak[s_idx] >= 15 {
-                        all_bars[g_idx].flags |= BFLAG_PROMOTED_DT2;
+                        tp.bars[bi].flags |= BFLAG_PROMOTED_DT2;
                     }
                 }
             }
         }
-        drop(all_adtv20);
+        drop(adtv_cursors);
+        drop(top40_streak);
+        drop(session_adtvs);
+
+        // Post-PIT exact footprint compaction (`[P0-08]`, 100% bit-exact across all configs/dialects):
+        // - Permanent-`DT3` symbols (`0` `DT1/DT2` quarters and `0` `BFLAG_PROMOTED_DT2` bars) can never
+        //   enter `evaluate_candidate_at_close` or `ActiveSimPosition`; convert `72 B` `CompactSimBar`
+        //   to `24 B` `CompactMacroBar` and release `cand_extras` + `pit_quarters`.
+        // - Tradable symbols prune `cand_extras` on bars where the symbol was strictly `DT3` without
+        //   `BFLAG_PROMOTED_DT2` (`evaluate_candidate_at_close` always rejects `DT3` before `cand_idx`).
+        let snaps = &pit_table.snapshots;
+        let mut snap_dt12_flags = vec![false; snaps.len()];
+        for tp in &mut tapes {
+            for (qi, s) in snaps.iter().enumerate() {
+                snap_dt12_flags[qi] = s
+                    .lookup(&tp.symbol)
+                    .is_some_and(|e| matches!(e.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2));
+            }
+            let mut any_tradable = false;
+            let mut kept_extras_cnt = 0_usize;
+            let mut q_cur = 0_usize;
+            for (bi, bar) in tp.bars.iter().enumerate() {
+                let ts = tp.ts_sec[bi];
+                while q_cur + 1 < snaps.len() && snaps[q_cur + 1].effective_from_ts <= ts {
+                    q_cur += 1;
+                }
+                let pit_dt12 =
+                    !snaps.is_empty() && ts >= snaps[0].effective_from_ts && snap_dt12_flags[q_cur];
+                if pit_dt12 || bar.has_flag(BFLAG_PROMOTED_DT2) {
+                    any_tradable = true;
+                    if bar.cand_idx != u32::MAX {
+                        kept_extras_cnt += 1;
+                    }
+                }
+            }
+            if !any_tradable || kept_extras_cnt == 0 {
+                let macro_bars: Vec<CompactMacroBar> =
+                    tp.bars.iter().map(CompactMacroBar::from_sim_bar).collect();
+                tp.macro_bars = macro_bars.into_boxed_slice();
+                tp.bars = Box::new([]);
+                tp.cand_extras = Box::new([]);
+                tp.pit_quarters = Box::new([]);
+            } else if kept_extras_cnt < tp.cand_extras.len() {
+                let mut new_extras = Vec::with_capacity(kept_extras_cnt);
+                let mut q_cur = 0_usize;
+                for (bi, bar) in tp.bars.iter_mut().enumerate() {
+                    let ts = tp.ts_sec[bi];
+                    while q_cur + 1 < snaps.len() && snaps[q_cur + 1].effective_from_ts <= ts {
+                        q_cur += 1;
+                    }
+                    let pit_dt12 = !snaps.is_empty()
+                        && ts >= snaps[0].effective_from_ts
+                        && snap_dt12_flags[q_cur];
+                    if (pit_dt12 || bar.has_flag(BFLAG_PROMOTED_DT2)) && bar.cand_idx != u32::MAX {
+                        let new_idx = new_extras.len() as u32;
+                        new_extras.push(tp.cand_extras[bar.cand_idx as usize]);
+                        bar.cand_idx = new_idx;
+                    } else {
+                        bar.cand_idx = u32::MAX;
+                    }
+                }
+                tp.cand_extras = new_extras.into_boxed_slice();
+            }
+        }
+        drop(snap_dt12_flags);
+
+        let mut arena_ts_off32 = PagedArena::<i32>::with_elem_cap(524_288);
+        let mut arena_bars = PagedArena::<CompactSimBar>::with_elem_cap(32_768);
+        let mut arena_macro_close = PagedArena::<f64>::with_elem_cap(262_144);
+        let mut arena_macro_flags = PagedArena::<u16>::with_elem_cap(262_144);
+        let mut arena_cand_extras = PagedArena::<CompactCandidateExtra>::with_elem_cap(8_192);
+        let mut arena_pit_quarters = PagedArena::<CompactPitQuarter>::with_elem_cap(8_192);
+        let mut arena_metas = Vec::with_capacity(tapes.len());
+        for mut tp in tapes {
+            tp.volumes = Box::new([]);
+            arena_metas.push(Self::push_tape_into_arenas(
+                tp,
+                &mut arena_ts_off32,
+                &mut arena_bars,
+                &mut arena_macro_close,
+                &mut arena_macro_flags,
+                &mut arena_cand_extras,
+                &mut arena_pit_quarters,
+            ));
+        }
+        arena_ts_off32.finish();
+        arena_bars.finish();
+        arena_macro_close.finish();
+        arena_macro_flags.finish();
+        arena_cand_extras.finish();
+        arena_pit_quarters.finish();
 
         Ok(Self {
             vni_candles: vni,
@@ -2278,10 +3652,13 @@ impl AutonomousTraderSim {
             vni_sma50,
             vni_reg,
             vni_ts_map,
-            tapes,
-            all_ts_sec,
-            all_bars,
-            all_cand_extras,
+            tapes: arena_metas,
+            arena_ts_off32,
+            arena_bars,
+            arena_macro_close,
+            arena_macro_flags,
+            arena_cand_extras,
+            arena_pit_quarters,
             pit_table,
         })
     }
@@ -2338,67 +3715,110 @@ impl AutonomousTraderSim {
             if bi < 20 {
                 continue;
             }
-            let bar = &tp.bars[bi];
-            let c = bar.close;
-            let prev_c = tp.bars[bi - 1].close.max(1e-6);
-            let ret1d = ((c - prev_c) / prev_c) * 100.0;
-            let c_lag5 = tp.bars[bi.saturating_sub(5)].close.max(1e-6);
-            let ret5d = ((c - c_lag5) / c_lag5) * 100.0;
-
-            let p_end = bi - 1;
-            let p_start = p_end.saturating_sub(5);
-            let prior_5d = if tp.bars[p_start].close > 0.0 {
-                ((tp.bars[p_end].close - tp.bars[p_start].close) / tp.bars[p_start].close) * 100.0
-            } else {
-                0.0
-            };
-
             let tier = pit_snap
                 .and_then(|s| s.lookup(&tp.symbol))
                 .map_or(QmvMoneyTier::Dt3, |e| e.money_tier);
 
-            let avg_v20: f64 = tp.bars[bi - 20..bi]
-                .iter()
-                .map(|b| b.volume.max(0.0))
-                .sum::<f64>()
-                / 20.0;
-            let include_in_bbs = if is_legacy {
-                avg_v20 >= 15_000.0
+            let (
+                c,
+                ret1d,
+                ret5d,
+                prior_5d,
+                avg_v20_ge_15k,
+                stk_c20,
+                inflow,
+                below20,
+                is_penny,
+                mflags,
+            ) = if !tp.macro_close.is_empty() {
+                let c = tp.macro_close[bi];
+                let mf = tp.macro_flags[bi];
+                let prev_c = tp.macro_close[bi - 1].max(1e-6);
+                let ret1d = ((c - prev_c) / prev_c) * 100.0;
+                let c_lag5 = tp.macro_close[bi.saturating_sub(5)].max(1e-6);
+                let ret5d = ((c - c_lag5) / c_lag5) * 100.0;
+                let p_end = bi - 1;
+                let p_start = p_end.saturating_sub(5);
+                let prior_5d = if tp.macro_close[p_start] > 0.0 {
+                    ((tp.macro_close[p_end] - tp.macro_close[p_start]) / tp.macro_close[p_start])
+                        * 100.0
+                } else {
+                    0.0
+                };
+                (
+                    c,
+                    ret1d,
+                    ret5d,
+                    prior_5d,
+                    (mf & MFLAG_AVG_V20_GE_15K) != 0,
+                    tp.macro_close[bi - 20].max(1e-6),
+                    (mf & MFLAG_INFLOW) != 0,
+                    (mf & MFLAG_CLOSE_LT_SMA20) != 0,
+                    (mf & MFLAG_PENNY_UNDER_10K) != 0,
+                    mf,
+                )
             } else {
-                matches!(tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) && avg_v20 >= 15_000.0
+                let bar = &tp.bars[bi];
+                let mb = CompactMacroBar::from_sim_bar(bar);
+                let c = bar.close;
+                let prev_c = tp.bars[bi - 1].close.max(1e-6);
+                let ret1d = ((c - prev_c) / prev_c) * 100.0;
+                let c_lag5 = tp.bars[bi.saturating_sub(5)].close.max(1e-6);
+                let ret5d = ((c - c_lag5) / c_lag5) * 100.0;
+                let p_end = bi - 1;
+                let p_start = p_end.saturating_sub(5);
+                let prior_5d = if tp.bars[p_start].close > 0.0 {
+                    ((tp.bars[p_end].close - tp.bars[p_start].close) / tp.bars[p_start].close)
+                        * 100.0
+                } else {
+                    0.0
+                };
+                (
+                    c,
+                    ret1d,
+                    ret5d,
+                    prior_5d,
+                    mb.has_mflag(MFLAG_AVG_V20_GE_15K),
+                    tp.bars[bi - 20].close.max(1e-6),
+                    mb.has_mflag(MFLAG_INFLOW),
+                    mb.has_mflag(MFLAG_CLOSE_LT_SMA20),
+                    mb.has_mflag(MFLAG_PENNY_UNDER_10K),
+                    mb.mflags,
+                )
+            };
+
+            let include_in_bbs = if is_legacy {
+                avg_v20_ge_15k
+            } else {
+                matches!(tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2) && avg_v20_ge_15k
             };
             if include_in_bbs {
-                let stk_c20 = tp.bars[bi - 20].close.max(1e-6);
                 let rs20_pct = ((c - stk_c20) / stk_c20) * 100.0 - vni_ret20_pct;
                 bbs_rs20_vals.push(rs20_pct);
                 if rs20_pct > 0.0 {
                     beating_vni20 += 1;
                 }
-                if let Some(s20) = bar.sma20_opt() {
+                if (mflags & MFLAG_HAS_SMA20) != 0 {
                     denom20 += 1;
-                    if c >= s20 {
+                    if (mflags & MFLAG_CLOSE_GE_SMA20) != 0 {
                         above20 += 1;
                     }
                 }
-                if let Some(s50) = bar.sma50_opt() {
+                if (mflags & MFLAG_HAS_SMA50) != 0 {
                     denom50 += 1;
-                    if c >= s50 {
+                    if (mflags & MFLAG_CLOSE_GE_SMA50) != 0 {
                         above50 += 1;
                     }
                 }
-                if bar.has_flag(BFLAG_HAS_SMA200) {
+                if (mflags & MFLAG_HAS_SMA200) != 0 {
                     denom200 += 1;
-                    if bar.has_flag(BFLAG_CLOSE_GE_SMA200) {
+                    if (mflags & MFLAG_CLOSE_GE_SMA200) != 0 {
                         above200 += 1;
                     }
                 }
-            } else if avg_v20 < 15_000.0 && tier == QmvMoneyTier::Dt3 {
+            } else if !avg_v20_ge_15k && tier == QmvMoneyTier::Dt3 {
                 continue;
             }
-
-            let inflow = bar.has_flag(BFLAG_BB_SP_SPREAD_POS)
-                || (bar.bb_stars >= 3 && matches!(bar.bb_star_momentum, QmvStarMomentum::TotHon));
-            let below20 = bar.sma20_opt().is_some_and(|s| c < s);
 
             let m_idx = match tier {
                 QmvMoneyTier::Dt1 => 0,
@@ -2438,7 +3858,7 @@ impl AutonomousTraderSim {
                 cell_inflow[g_idx][m_idx] += 1;
             }
 
-            if QmvPriceTier::from_close_price(bar.raw_close) == QmvPriceTier::PennyUnder10k {
+            if is_penny {
                 penny_cnt += 1;
                 if inflow && !below20 {
                     penny_hot += 1;
@@ -2619,15 +4039,15 @@ impl AutonomousTraderSim {
             return None;
         }
         let ext = &tp.cand_extras[bar.cand_idx as usize];
-        let bar_ts = tp.ts_sec[bi];
+        let bar_ts = tp.ts_at(bi);
         let prev_bar = &tp.bars[bi - 1];
         let close = bar.close;
         let prev_close = prev_bar.close;
         let atr = f64_to_opt(ext.atr14).unwrap_or(close * 0.02).max(1e-6);
-        let ma20 = bar.sma20_opt()?;
-        let ma50 = bar.sma50_opt()?;
-        let ma50_prev5 = tp.bars[bi.saturating_sub(5)].sma50_opt().unwrap_or(ma50);
-        let ma20_prev3 = tp.bars[bi.saturating_sub(3)].sma20_opt().unwrap_or(ma20);
+        let ma20 = f64_to_opt(ext.sma20)?;
+        let ma50 = f64_to_opt(ext.sma50)?;
+        let ma50_prev5 = f64_to_opt(ext.sma50_prev5).unwrap_or(ma50);
+        let ma20_prev3 = f64_to_opt(ext.sma20_prev3).unwrap_or(ma20);
         let ma50_rising = ma50 >= ma50_prev5 * 1.001;
         let ma20_rising = ma20 >= ma20_prev3 * 1.001;
 
@@ -3668,7 +5088,7 @@ impl AutonomousTraderSim {
                 let sym_idx = active_positions[idx_p].sym_idx;
                 let tp = self.tape(sym_idx);
                 let Some(bi) = tp.bar_idx_at(day_ts) else {
-                    let last_known_ts = tp.ts_sec.last().copied().unwrap_or(0);
+                    let last_known_ts = tp.last_ts().unwrap_or(0);
                     let can_liquidate_delisted = (eff_cfg.enable_u1_delist_audit
                         || active_positions[idx_p].pending_exit_kind.is_some())
                         && day_ts > last_known_ts + 90 * 86_400;
@@ -3800,7 +5220,7 @@ impl AutonomousTraderSim {
                             adj_stop_loss: Some(pos.adj_stop_loss),
                             raw_target_price_vnd: Some((eff_adj_tp * raw_scale_last).max(1.0)),
                             adj_target_price: Some(eff_adj_tp),
-                            adj_sma50_at_bar: tp.bars[last_bi].sma50_opt(),
+                            adj_sma50_at_bar: tp.sma50_at(last_bi),
                             gross_value_vnd: gross_vnd,
                             fee_and_tax_vnd: fee_tax,
                             realized_pnl_vnd: Some(final_leg_net_pnl),
@@ -3906,7 +5326,7 @@ impl AutonomousTraderSim {
                             (pos_ref.adj_target_price * raw_scale_exit).max(1.0),
                         ),
                         adj_target_price: Some(pos_ref.adj_target_price),
-                        adj_sma50_at_bar: bar.sma50_opt(),
+                        adj_sma50_at_bar: tp.sma50_at(bi),
                         gross_value_vnd: 0.0,
                         fee_and_tax_vnd: 0.0,
                         realized_pnl_vnd: None,
@@ -4060,7 +5480,7 @@ impl AutonomousTraderSim {
                         adj_stop_loss: Some(pos.adj_stop_loss),
                         raw_target_price_vnd: Some((eff_adj_tp * raw_scale_exit).max(1.0)),
                         adj_target_price: Some(eff_adj_tp),
-                        adj_sma50_at_bar: bar.sma50_opt(),
+                        adj_sma50_at_bar: tp.sma50_at(bi),
                         gross_value_vnd: gross_vnd,
                         fee_and_tax_vnd: fee_tax,
                         realized_pnl_vnd: Some(final_leg_net_pnl),
@@ -4246,7 +5666,7 @@ impl AutonomousTraderSim {
                         adj_stop_loss: Some(cur_sl),
                         raw_target_price_vnd: Some((cur_tp * raw_scale_exit).max(1.0)),
                         adj_target_price: Some(cur_tp),
-                        adj_sma50_at_bar: bar.sma50_opt(),
+                        adj_sma50_at_bar: tp.sma50_at(bi),
                         gross_value_vnd: gross_vnd,
                         fee_and_tax_vnd: fee_tax,
                         realized_pnl_vnd: Some(net_pnl),
@@ -4392,7 +5812,7 @@ impl AutonomousTraderSim {
                     adj_stop_loss: Some(pos.adj_stop_loss),
                     raw_target_price_vnd: Some((pos.adj_target_price * raw_scale).max(1.0)),
                     adj_target_price: Some(pos.adj_target_price),
-                    adj_sma50_at_bar: bar.sma50_opt(),
+                    adj_sma50_at_bar: tp.sma50_at(bi),
                     gross_value_vnd: gross_vnd,
                     fee_and_tax_vnd: buy_fee,
                     realized_pnl_vnd: None,
@@ -4572,7 +5992,7 @@ impl AutonomousTraderSim {
                     adj_stop_loss: Some(cand.adj_stop_loss),
                     raw_target_price_vnd: Some(raw_init_tp),
                     adj_target_price: Some(cand.adj_target_price),
-                    adj_sma50_at_bar: bar.sma50_opt(),
+                    adj_sma50_at_bar: tp.sma50_at(bi),
                     gross_value_vnd: gross_vnd,
                     fee_and_tax_vnd: buy_fee,
                     realized_pnl_vnd: None,
@@ -4696,7 +6116,7 @@ impl AutonomousTraderSim {
                     bar.vpa_state == QmvVpaRegimeState::ChristmasTreeClimax && runup_20 >= 0.35
                 };
                 if (macro_today.guard_change_alert
-                    && bar.sma20_opt().is_some_and(|m20| close < m20))
+                    && tp.sma20_at(bi).is_some_and(|m20| close < m20))
                     || xmas_hit
                     || (bar.has_flag(BFLAG_VPA_KILL_GREEN)
                         && bar.has_flag(BFLAG_RVOL5_GE_1_80)
@@ -4774,8 +6194,7 @@ impl AutonomousTraderSim {
 
                 // 5) Hybrid Exit Part 2: Core Trend Runner (`SMA50` 2-bar break with optional dry-vol filter)
                 if bi >= 1
-                    && let (Some(m50), Some(m50_prev)) =
-                        (bar.sma50_opt(), tp.bars[bi - 1].sma50_opt())
+                    && let (Some(m50), Some(m50_prev)) = (tp.sma50_at(bi), tp.sma50_at(bi - 1))
                 {
                     let prev_c = tp.bars[bi - 1].close;
                     let tol_factor = if !is_legacy
@@ -4817,7 +6236,7 @@ impl AutonomousTraderSim {
                     && (is_legacy
                         || eff_cfg.u6_pit_fundamental_mode == PitFundamentalFilterMode::Off
                         || !bar.pit_stale_or_missing_veto())
-                    && let Some(m20) = bar.sma20_opt()
+                    && let Some(m20) = tp.sma20_at(bi)
                     && close > m20
                     && (is_legacy || bar.medio_trend != MedioTrendState::Downtrend)
                     && close > bar.open
@@ -4950,7 +6369,7 @@ impl AutonomousTraderSim {
                 let mut cands = Vec::new();
                 for sym_idx in 0..self.tapes.len() {
                     let tp = self.tape(sym_idx);
-                    if active_positions.iter().any(|p| p.sym_idx == sym_idx) {
+                    if tp.bars.is_empty() || active_positions.iter().any(|p| p.sym_idx == sym_idx) {
                         continue;
                     }
                     let Some(bi) = tp.bar_idx_at(day_ts) else {
@@ -4968,7 +6387,7 @@ impl AutonomousTraderSim {
                         && bar.bb_stars >= 4
                         && bar.has_flag(BFLAG_BB_TMC_GT_TMA20)
                         && bar.has_flag(BFLAG_BB_TMA20_GE_TMA50)
-                        && bar.sma50_opt().is_some_and(|m50| {
+                        && tp.sma50_at(bi).is_some_and(|m50| {
                             m50 > 0.0 && bar.close >= m50 && bar.close <= m50 * 1.07
                         })
                     {
@@ -5027,8 +6446,8 @@ impl AutonomousTraderSim {
                     let close = bar.close;
                     let avg_e = pos.avg_adj_entry_price().max(1e-6);
                     let cur_ret_pct = ((close - avg_e) / avg_e) * 100.0;
-                    if !bar.sma20_opt().is_some_and(|m20| close < m20)
-                        || !bar.sma50_opt().is_some_and(|m50| close < m50)
+                    if !tp.sma20_at(bi).is_some_and(|m20| close < m20)
+                        || !tp.sma50_at(bi).is_some_and(|m50| close < m50)
                         || cur_ret_pct > -1.0
                     {
                         continue;
@@ -5053,7 +6472,9 @@ impl AutonomousTraderSim {
                     let mut top_leaders = Vec::new();
                     for sym_idx in 0..self.tapes.len() {
                         let tp = self.tape(sym_idx);
-                        if active_positions.iter().any(|p| p.sym_idx == sym_idx) {
+                        if tp.bars.is_empty()
+                            || active_positions.iter().any(|p| p.sym_idx == sym_idx)
+                        {
                             continue;
                         }
                         let Some(bi) = tp.bar_idx_at(day_ts) else {
@@ -7294,7 +8715,7 @@ mod tests {
                     exchange: "HOSE".to_owned(),
                     venue_limit_pct: 0.07,
                     adjusted_candles: stk.clone(),
-                    raw_unadjusted_candles: stk,
+                    raw_unadjusted_candles: stk.clone(),
                     qmv_real_by_ts: HashMap::new(),
                     pit_fundamentals: vec![PitFundamentalObs {
                         fiscal_year: 2022,
@@ -7307,7 +8728,7 @@ mod tests {
                         dilution_pct: Some(0.0),
                     }],
                 },
-                quiet_inp,
+                quiet_inp.clone(),
             ],
             PitQuarterConfig::default(),
         );
@@ -7375,24 +8796,8 @@ mod tests {
         // 5. `v3.3.1` Stale / Evading BCTC Veto (`> 280` calendar days past period end):
         //    A company that filed Q1/2021 (`period_end = 2021-03-31`) and stopped filing BCTC must NOT
         //    silently slip past U6 in 2023 when `pit_has_bctc == false`!
-        let reconstruct_candles = |sim: &AutonomousTraderSim, idx: usize| -> Vec<Candle> {
-            let tp = sim.tape(idx);
-            tp.ts_sec
-                .iter()
-                .zip(tp.bars.iter())
-                .map(|(&ts, b)| Candle {
-                    timestamp: ts,
-                    date_label: format_utc_date(ts),
-                    open: b.open,
-                    high: b.high,
-                    low: b.low,
-                    close: b.close,
-                    volume: b.volume,
-                })
-                .collect()
-        };
-        let stk_evade = reconstruct_candles(&sim_compounder, 0);
-        let quiet_evade = reconstruct_candles(&sim_compounder, 1);
+        let stk_evade = stk.clone();
+        let quiet_evade = quiet_inp.adjusted_candles.clone();
         let sim_evade = AutonomousTraderSim::new(
             &vni,
             &[

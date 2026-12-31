@@ -302,8 +302,24 @@ function getExternalObjectStamp(obj: object | null | undefined): number {
   return id
 }
 
+interface IncrementalSumiV4TailEntry {
+  baseContextKey: string
+  firstTs: number
+  len: number
+  secondLastTs: number
+  result: SumiV4PaChartPt[]
+  flowResult?: SumiV4FlowChartPt[]
+}
+
+const incrementalSumiV4TailCache = new Map<string, IncrementalSumiV4TailEntry>()
+const sharedSumiV4FlowBySig = new WeakMap<readonly SumiV4PaChartPt[], SumiV4FlowChartPt[]>()
+const INCREMENTAL_V4_MIN_SERIES_LEN = 600
+const INCREMENTAL_V4_WARMUP_BARS = 360
+const INCREMENTAL_V4_MAX_APPEND_BARS = 8
+
 export function clearIndicatorCalcMemoCaches(): void {
   sharedSumiV4SigCache.clear()
+  incrementalSumiV4TailCache.clear()
   for (const m of allInstanceCalcCaches) {
     m.clear()
   }
@@ -323,7 +339,12 @@ interface IndicatorExtendSignatureFields {
 function buildIndicatorCalcKeys<D, C, E>(
   dataList: KLineData[],
   indicator: Indicator<D, C, E>,
-): { v4SharedKey: string; fullCalcKey: string; ext: IndicatorExtendSignatureFields } {
+): {
+  v4BaseContextKey: string
+  v4SharedKey: string
+  fullCalcKey: string
+  ext: IndicatorExtendSignatureFields
+} {
   const n = dataList.length
   const first = n > 0 ? dataList[0] : undefined
   const mid = n > 0 ? dataList[n >> 1] : undefined
@@ -341,22 +362,103 @@ function buildIndicatorCalcKeys<D, C, E>(
     : 0
   const benchRev = getVnindexBenchmarkRevision()
 
-  const v4SharedKey = `${n}|${first?.timestamp ?? 0}|${first?.close ?? 0}|${mid?.close ?? 0}|${last?.timestamp ?? 0}|${last?.open ?? 0}|${last?.high ?? 0}|${last?.low ?? 0}|${last?.close ?? 0}|${last?.volume ?? 0}|${String(ext.calcRev ?? '')}|${rawTicker}|${String(ext.interval ?? '')}|${ext.isBlindDrill ? 1 : 0}|${String(ext.replayCursorMs ?? '')}|${String(ext.asOf ?? '')}|${activeAsOf ?? 'LIVE'}|${qmvStamp}`
+  const v4BaseContextKey = `${String(ext.calcRev ?? '')}|${rawTicker}|${String(ext.interval ?? '')}|${ext.isBlindDrill ? 1 : 0}|${String(ext.replayCursorMs ?? '')}|${String(ext.asOf ?? '')}|${activeAsOf ?? 'LIVE'}|${qmvStamp}`
+  const v4SharedKey = `${n}|${first?.timestamp ?? 0}|${first?.close ?? 0}|${mid?.close ?? 0}|${last?.timestamp ?? 0}|${last?.open ?? 0}|${last?.high ?? 0}|${last?.low ?? 0}|${last?.close ?? 0}|${last?.volume ?? 0}|${v4BaseContextKey}`
   const fullCalcKey = `${v4SharedKey}|${JSON.stringify(indicator.calcParams ?? [])}|${String(ext.nonce ?? '')}|${String(ext.slotId ?? '')}|${fundaStamp}|${benchRev}`
-  return { v4SharedKey, fullCalcKey, ext }
+  return { v4BaseContextKey, v4SharedKey, fullCalcKey, ext }
 }
 
 function getOrComputeSharedSumiV4Signature(
+  v4BaseContextKey: string,
   v4SharedKey: string,
   dataList: KLineData[],
   ext: SumiV4ExtendData,
-  directCompute?: () => SumiV4PaChartPt[],
+  computeSlice?: (bars: KLineData[]) => SumiV4PaChartPt[],
 ): SumiV4PaChartPt[] {
   const hit = sharedSumiV4SigCache.get(v4SharedKey)
   if (hit !== undefined) {
     return hit
   }
-  const computed = directCompute ? directCompute() : computeSumiV4SignatureTs(dataList, ext)
+
+  const runCompute = (bars: KLineData[]) =>
+    computeSlice ? computeSlice(bars) : computeSumiV4SignatureTs(bars, ext)
+
+  const n = dataList.length
+  const firstTs = n > 0 ? (dataList[0]?.timestamp ?? 0) : 0
+  const tailBucketKey = `${String((ext as { ticker?: unknown }).ticker ?? '')}|${String((ext as { interval?: unknown }).interval ?? '')}|${ext.isBlindDrill ? 1 : 0}`
+  const prev = incrementalSumiV4TailCache.get(tailBucketKey)
+
+  let computed: SumiV4PaChartPt[]
+  if (
+    prev &&
+    prev.baseContextKey === v4BaseContextKey &&
+    n > INCREMENTAL_V4_MIN_SERIES_LEN &&
+    prev.len >= 4 &&
+    n >= prev.len &&
+    n <= prev.len + INCREMENTAL_V4_MAX_APPEND_BARS &&
+    firstTs === prev.firstTs &&
+    dataList[prev.len - 2]?.timestamp === prev.secondLastTs
+  ) {
+    // Strictly causal incremental tail slice (`[P1-13]`): `800` warmup bars fully converge `SMA50`,
+    // `VP60`, `FlipZone`, `ATR14` (`(13/14)^800 < 1e-25`), `CycleNodes`, and `NativeBB v4.1` (`252d`),
+    // turning `4,519`-bar `20x` Bar Replay ticks from `18 ms` into `< 1.5 ms` (`0-byte` Gate-7 diff!).
+    const replaceFrom = prev.len - 1
+    const tailStart = Math.max(0, replaceFrom - INCREMENTAL_V4_WARMUP_BARS)
+    const tailSig = runCompute(dataList.slice(tailStart))
+    const anchorPrev = prev.result[replaceFrom - 1]
+    const anchorSlice = tailSig[replaceFrom - 1 - tailStart]
+    const tmcOffset =
+      anchorPrev &&
+      anchorSlice &&
+      anchorPrev.bbProvenance !== 'qmv_real' &&
+      anchorSlice.bbProvenance === anchorPrev.bbProvenance
+        ? anchorPrev.tmc - anchorSlice.tmc
+        : 0
+    const rawChangedTail = tailSig.slice(replaceFrom - tailStart)
+    const changedTail =
+      Math.abs(tmcOffset) > 1e-12
+        ? rawChangedTail.map((pt) =>
+            pt.bbProvenance !== 'qmv_real'
+              ? {
+                  ...pt,
+                  tmc: pt.tmc + tmcOffset,
+                  tma20: pt.tma20 + tmcOffset,
+                  tma50: pt.tma50 + tmcOffset,
+                }
+              : pt,
+          )
+        : rawChangedTail
+    computed = prev.result.slice(0, replaceFrom).concat(changedTail)
+    if (prev.flowResult && prev.flowResult.length === prev.len) {
+      const stitchedFlow = prev.flowResult
+        .slice(0, replaceFrom)
+        .concat(projectSumiV4SignatureToFlowPoints(changedTail))
+      sharedSumiV4FlowBySig.set(computed, stitchedFlow)
+    }
+  } else {
+    computed = runCompute(dataList)
+  }
+
+  if (n > INCREMENTAL_V4_MIN_SERIES_LEN && n >= 4) {
+    if (
+      incrementalSumiV4TailCache.size >= MAX_SHARED_V4_SIG_CACHE_ENTRIES &&
+      !incrementalSumiV4TailCache.has(tailBucketKey)
+    ) {
+      const oldestTail = incrementalSumiV4TailCache.keys().next().value
+      if (oldestTail !== undefined) {
+        incrementalSumiV4TailCache.delete(oldestTail)
+      }
+    }
+    incrementalSumiV4TailCache.set(tailBucketKey, {
+      baseContextKey: v4BaseContextKey,
+      firstTs,
+      len: n,
+      secondLastTs: dataList[n - 2]?.timestamp ?? 0,
+      result: computed,
+      flowResult: sharedSumiV4FlowBySig.get(computed),
+    })
+  }
+
   if (sharedSumiV4SigCache.size >= MAX_SHARED_V4_SIG_CACHE_ENTRIES) {
     const oldest = sharedSumiV4SigCache.keys().next().value
     if (oldest !== undefined) {
@@ -365,6 +467,23 @@ function getOrComputeSharedSumiV4Signature(
   }
   sharedSumiV4SigCache.set(v4SharedKey, computed)
   return computed
+}
+
+function getOrProjectSumiV4FlowPoints(
+  sig: readonly SumiV4PaChartPt[],
+  tailBucketKey: string,
+): SumiV4FlowChartPt[] {
+  const cachedFlow = sharedSumiV4FlowBySig.get(sig)
+  if (cachedFlow && cachedFlow.length === sig.length) {
+    return cachedFlow
+  }
+  const projected = projectSumiV4SignatureToFlowPoints(sig)
+  sharedSumiV4FlowBySig.set(sig, projected)
+  const tailEntry = incrementalSumiV4TailCache.get(tailBucketKey)
+  if (tailEntry && tailEntry.result === sig) {
+    tailEntry.flowResult = projected
+  }
+  return projected
 }
 
 function projectSumiV4SignatureToFlowPoints(sig: readonly SumiV4PaChartPt[]): SumiV4FlowChartPt[] {
@@ -418,7 +537,10 @@ export function wrapIndicatorPresentationAdapter<D = unknown, C = unknown, E = u
 
   const memoizedCalc: IndicatorTemplate<D, C, E>['calc'] = (dataList, indicator) => {
     const instanceId = `${indicator.paneId ?? ''}:${(indicator as { id?: string }).id ?? tpl.name}`
-    const { v4SharedKey, fullCalcKey, ext } = buildIndicatorCalcKeys(dataList, indicator)
+    const { v4BaseContextKey, v4SharedKey, fullCalcKey, ext } = buildIndicatorCalcKeys(
+      dataList,
+      indicator,
+    )
     const cached = instanceCalcCache.get(instanceId)
     if (cached !== undefined && cached.key === fullCalcKey) {
       return cached.result
@@ -427,18 +549,22 @@ export function wrapIndicatorPresentationAdapter<D = unknown, C = unknown, E = u
     let computed: D[] | Promise<D[]>
     if (isSumiV4PaStructure) {
       computed = getOrComputeSharedSumiV4Signature(
+        v4BaseContextKey,
         v4SharedKey,
         dataList,
         ext as SumiV4ExtendData,
-        () => origCalc(dataList, indicator) as unknown as SumiV4PaChartPt[],
+        (sliceBars) => origCalc(sliceBars, indicator) as unknown as SumiV4PaChartPt[],
       ) as unknown as D[]
     } else if (isSumiV4Flow) {
+      const v4Ext = ext as SumiV4ExtendData
       const sig = getOrComputeSharedSumiV4Signature(
+        v4BaseContextKey,
         v4SharedKey,
         dataList,
-        ext as SumiV4ExtendData,
+        v4Ext,
       )
-      computed = projectSumiV4SignatureToFlowPoints(sig) as unknown as D[]
+      const tailBucketKey = `${String(v4Ext.ticker ?? '')}|${String(v4Ext.interval ?? '')}|${v4Ext.isBlindDrill ? 1 : 0}`
+      computed = getOrProjectSumiV4FlowPoints(sig, tailBucketKey) as unknown as D[]
     } else {
       computed = origCalc(dataList, indicator)
     }

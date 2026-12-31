@@ -270,9 +270,11 @@ pub fn invalidate_rrg_caches() {
     LAST_SEEN_RRG_CACHE_EPOCH.store(cur, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut guard) = rrg_universe_base_cache().lock() {
         guard.clear();
+        guard.shrink_to_fit();
     }
     if let Ok(mut guard) = rrg_response_cache().lock() {
         guard.clear();
+        guard.shrink_to_fit();
     }
 }
 

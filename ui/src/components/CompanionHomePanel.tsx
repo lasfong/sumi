@@ -250,6 +250,7 @@ export { type EffectiveHoldingLiveMetrics, resolveEffectiveHoldingLiveMetrics }
 export const CompanionHomePanel: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
   const replay = useWorkspaceStore((s) => s.replay)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const rawCompanionCard = useWorkspaceStore((s) => s.companionCard)
   const companionCard: CompanionFocusCard = normalizeCompanionFocusCard(rawCompanionCard)
@@ -484,6 +485,7 @@ export const CompanionHomePanel: React.FC = () => {
       setPretradeGuard(null)
       return
     }
+    if (replay?.active && replayPlaying) return
     const effAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
     const macroOverrides = api.resolvePretradeRoutineMacroOverrides(
       companionRoutineStatus,
@@ -518,6 +520,7 @@ export const CompanionHomePanel: React.FC = () => {
     isBlindMasked,
     yumekoAsOf,
     replay?.active,
+    replayPlaying,
     replay?.cutoffTimestampMs,
     companionRoutineStatus,
   ])
@@ -525,6 +528,7 @@ export const CompanionHomePanel: React.FC = () => {
   // Warm `< 5ms` QMV High-Conviction Inflow Opportunities when visiting `🔭 Theo Dõi & Cơ Hội`
   useEffect(() => {
     if (isBlindMasked || companionCard !== 'opportunities') return
+    if (replay?.active && replayPlaying) return
     let cancelled = false
     setQmvLoading(true)
     void api
@@ -559,6 +563,7 @@ export const CompanionHomePanel: React.FC = () => {
     isBlindMasked,
     eodSyncCompletedNonce,
     replay?.active,
+    replayPlaying,
     replay?.cutoffTimestampMs,
   ])
 

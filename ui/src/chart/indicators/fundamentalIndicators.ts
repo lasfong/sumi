@@ -44,15 +44,79 @@ export function getCompareSeriesCache(slotId: string): CompareSeriesResponse | u
   return compareBySlot.get(slotId)
 }
 
+export interface FundamentalSplitPlaneContext {
+  ticker: string
+  adj1DBars?: ReadonlyArray<KLineData> | null
+  raw1DBars?: ReadonlyArray<KLineData> | null
+  corpEvents?: ReadonlyArray<CorporateEventDto> | null
+}
+
 export interface FundamentalExtendPayload {
   ticker?: string
+  expectedTicker?: string
   asOf?: string | null
   calcRev?: string
   interval?: string
   adjustmentMode?: 'splits' | 'none'
+  getSplitPlaneContext?: (() => FundamentalSplitPlaneContext) | null
+  adj1DBarsLen?: number
+  raw1DBarsLen?: number
+  corpEventsLen?: number
   adj1DBars?: ReadonlyArray<KLineData> | null
   raw1DBars?: ReadonlyArray<KLineData> | null
   corpEvents?: ReadonlyArray<CorporateEventDto> | null
+}
+
+function sliceToBoundedLen<T>(
+  arr: ReadonlyArray<T> | null | undefined,
+  expectedLen: number | undefined,
+): ReadonlyArray<T> | null {
+  if (!arr || arr.length === 0) return null
+  if (typeof expectedLen === 'number' && Number.isFinite(expectedLen)) {
+    const safeLen = Math.max(0, Math.floor(expectedLen))
+    if (safeLen === 0) return null
+    return arr.length === safeLen ? arr : arr.slice(0, safeLen)
+  }
+  return arr
+}
+
+/**
+ * Resolves `adj1DBars` / `raw1DBars` / `corpEvents` immune to `klinecharts@10.1.1` non-truncating
+ * array deep-merge contamination (`[NEW-P0-FIN-MERGE-01]`): prefers atomic `getSplitPlaneContext()`
+ * verified against `ext.ticker`, and bounds any direct array fallback via `adj1DBarsLen`.
+ */
+export function resolveSafeFundamentalSplitPlane(
+  ext: FundamentalExtendPayload | undefined,
+): {
+  adj1DBars: ReadonlyArray<KLineData> | null
+  raw1DBars: ReadonlyArray<KLineData> | null
+  corpEvents: ReadonlyArray<CorporateEventDto> | null
+} {
+  if (!ext) {
+    return { adj1DBars: null, raw1DBars: null, corpEvents: null }
+  }
+  const reqTicker = (ext.ticker ?? '').trim().toUpperCase()
+  if (typeof ext.getSplitPlaneContext === 'function') {
+    const ctx = ext.getSplitPlaneContext()
+    const ctxTicker = (ctx?.ticker ?? '').trim().toUpperCase()
+    if (reqTicker && ctxTicker && reqTicker !== ctxTicker) {
+      return { adj1DBars: null, raw1DBars: null, corpEvents: null }
+    }
+    return {
+      adj1DBars: sliceToBoundedLen(ctx?.adj1DBars, ext.adj1DBarsLen),
+      raw1DBars: sliceToBoundedLen(ctx?.raw1DBars, ext.raw1DBarsLen),
+      corpEvents: sliceToBoundedLen(ctx?.corpEvents, ext.corpEventsLen),
+    }
+  }
+  const expTicker = (ext.expectedTicker ?? '').trim().toUpperCase()
+  if (reqTicker && expTicker && reqTicker !== expTicker) {
+    return { adj1DBars: null, raw1DBars: null, corpEvents: null }
+  }
+  return {
+    adj1DBars: sliceToBoundedLen(ext.adj1DBars, ext.adj1DBarsLen),
+    raw1DBars: sliceToBoundedLen(ext.raw1DBars, ext.raw1DBarsLen),
+    corpEvents: sliceToBoundedLen(ext.corpEvents, ext.corpEventsLen),
+  }
 }
 
 export interface BuildQuarterlyStepSeriesOptions {
@@ -541,12 +605,13 @@ function createFundamentalIndicator(opts: {
         return dataList.map(() => ({ hasData: 0 }))
       }
 
+      const safePlane = resolveSafeFundamentalSplitPlane(ext)
       const series = buildQuarterlyStepSeries(dataList, cached.quarterlyValuations, opts.metric, {
         interval: ext?.interval,
         adjustmentMode: ext?.adjustmentMode,
-        adj1DBars: ext?.adj1DBars,
-        raw1DBars: ext?.raw1DBars,
-        corpEvents: ext?.corpEvents,
+        adj1DBars: safePlane.adj1DBars,
+        raw1DBars: safePlane.raw1DBars,
+        corpEvents: safePlane.corpEvents,
       })
       const anyVal = series.some((v) => v !== undefined)
       if (!anyVal) return dataList.map(() => ({ hasData: 0 }))

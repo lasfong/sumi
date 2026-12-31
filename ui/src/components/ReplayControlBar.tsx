@@ -59,6 +59,7 @@ export const ReplayControlBar: React.FC<{
   const [jumpDateVal, setJumpDateVal] = useState('')
   const [dojoTheme, setDojoTheme] = useState<string>('all_random')
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const floatingMenuRef = useRef<HTMLDivElement | null>(null)
 
   const handleQuickTagStaticSample = async () => {
     if (!replay?.active) return
@@ -80,7 +81,12 @@ export const ReplayControlBar: React.FC<{
 
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node
+      if (
+        menuRef.current &&
+        !menuRef.current.contains(target) &&
+        (!floatingMenuRef.current || !floatingMenuRef.current.contains(target))
+      ) {
         setSessionsMenuOpen(false)
       }
     }
@@ -124,17 +130,19 @@ export const ReplayControlBar: React.FC<{
   const isBottomStrip =
     dockPosition === 'bottom-strip' || dockPosition === 'bottom-overlay'
   const stripOuterClass =
-    '@container relative z-30 h-[32px] min-h-[32px] w-full shrink-0 flex items-center select-none px-[6px]'
+    '@container relative z-40 h-[32px] min-h-[32px] w-full shrink-0 flex items-center select-none px-[6px] overflow-visible'
   const popoverPositionClass = isBottomStrip
     ? 'bottom-[calc(100%+6px)]'
     : 'top-[calc(100%+6px)]'
 
-  const renderSavedSessionsPopover = (allowSave: boolean) => (
+  const renderSavedSessionsTrigger = (allowSave: boolean) => (
     <div ref={menuRef} className="relative shrink-0">
       <button
         type="button"
+        data-testid="replay-saved-sessions-btn"
         className="tv-btn min-w-[26px] min-h-[26px] h-[26px] px-[6px] text-[11px] rounded shrink-0"
         data-active={sessionsMenuOpen}
+        aria-expanded={sessionsMenuOpen}
         onClick={() => setSessionsMenuOpen((v) => !v)}
         title="Lưu hoặc mở lại phiên luyện tập Bar Replay (bảo toàn vị trí nến & sổ lệnh giấy)"
       >
@@ -143,97 +151,103 @@ export const ReplayControlBar: React.FC<{
           <span className="hidden @[1360px]:inline min-[1760px]:inline">{allowSave ? 'Lưu ' : 'Phiên '}</span>({replaySessions.length})
         </span>
       </button>
-      {sessionsMenuOpen && (
-        <div
-          className={`absolute right-0 ${popoverPositionClass} w-[320px] rounded-md p-2.5 shadow-2xl z-50 space-y-2`}
-          style={{
-            backgroundColor: 'var(--tv-bg-elevated)',
-            border: '1px solid var(--tv-border)',
-          }}
-        >
-          <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
-            Phiên Bar Replay đã lưu ({replaySessions.length})
-          </div>
-          {allowSave && (
-            <div className="flex gap-1">
-              <input
-                type="text"
-                aria-label="Tên phiên luyện tập Bar Replay"
-                value={sessionNameDraft}
-                onChange={(e) => setSessionNameDraft(e.target.value)}
-                placeholder={`${replay?.ticker ?? 'FPT'} (${(replay?.trackedIntervals ?? [replay?.interval ?? '1D']).join('+')})...`}
-                className="flex-1 min-h-[26px] px-2 py-1 rounded text-[11.5px]"
-                style={{
-                  backgroundColor: 'var(--tv-bg-input)',
-                  border: '1px solid var(--tv-border)',
-                  color: 'var(--tv-text-primary)',
-                }}
-              />
-              <button
-                type="button"
-                className="min-w-[26px] min-h-[26px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
-                onClick={() => {
-                  const defaultLabel = `${replay?.ticker ?? 'Replay'} (${(replay?.trackedIntervals ?? [replay?.interval ?? '1D']).join('+')})`
-                  void saveCurrentReplaySession(sessionNameDraft.trim() || defaultLabel)
-                  setSessionNameDraft('')
-                }}
-              >
-                Lưu
-              </button>
-            </div>
-          )}
-          <div className="max-h-56 overflow-y-auto tv-scroll space-y-1">
-            {replaySessions.length === 0 ? (
-              <div className="text-[11px] py-3 text-center" style={{ color: 'var(--tv-text-secondary)' }}>
-                Chưa có phiên luyện tập nào được lưu.
-              </div>
-            ) : (
-              replaySessions.map((sess) => {
-                const dt = new Date(sess.cursorTimestampMs).toLocaleString('vi-VN', {
-                  day: '2-digit',
-                  month: '2-digit',
-                  year: 'numeric',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                  timeZone: 'Asia/Ho_Chi_Minh',
-                })
-                return (
-                  <div
-                    key={sess.id}
-                    className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded hover:bg-[var(--tv-hover)]"
-                  >
-                    <button
-                      type="button"
-                      className="flex-1 min-w-0 min-h-[26px] text-left border-0 bg-transparent p-0 cursor-pointer"
-                      onClick={() => {
-                        void resumeSavedReplaySession(sess.id)
-                        setSessionsMenuOpen(false)
-                      }}
-                    >
-                      <div className="text-[11.5px] font-semibold truncate text-[var(--tv-text-primary)]">
-                        {sess.name}
-                      </div>
-                      <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
-                        {sess.ticker} · {sess.trackedIntervals.join(' + ')} · {dt}
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Xóa phiên ${sess.name}`}
-                      className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center border-0 bg-transparent p-1 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-down-text)]"
-                      onClick={() => void deleteSavedReplaySession(sess.id)}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )
-              })
-            )}
-          </div>
-        </div>
-      )}
     </div>
   )
+
+  // Rendered as a direct child of `stripOuterClass` (OUTSIDE the inner `overflow-x-auto` div!)
+  // so CSS Overflow Level 3 never forces `overflow-y: auto` clipping on upward/downward popovers (`[NEW-P1-REPLAY-POPOVER-CLIP-02]`).
+  const renderSavedSessionsFloatingPopover = (allowSave: boolean) =>
+    sessionsMenuOpen ? (
+      <div
+        ref={floatingMenuRef}
+        data-testid="replay-saved-sessions-popover"
+        className={`absolute right-[52px] max-w-[calc(100vw-24px)] ${popoverPositionClass} w-[320px] rounded-md p-2.5 shadow-2xl z-50 space-y-2`}
+        style={{
+          backgroundColor: 'var(--tv-bg-elevated)',
+          border: '1px solid var(--tv-border)',
+        }}
+      >
+        <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--tv-text-secondary)' }}>
+          Phiên Bar Replay đã lưu ({replaySessions.length})
+        </div>
+        {allowSave && (
+          <div className="flex gap-1">
+            <input
+              type="text"
+              aria-label="Tên phiên luyện tập Bar Replay"
+              value={sessionNameDraft}
+              onChange={(e) => setSessionNameDraft(e.target.value)}
+              placeholder={`${replay?.ticker ?? 'FPT'} (${(replay?.trackedIntervals ?? [replay?.interval ?? '1D']).join('+')})...`}
+              className="flex-1 min-h-[26px] px-2 py-1 rounded text-[11.5px]"
+              style={{
+                backgroundColor: 'var(--tv-bg-input)',
+                border: '1px solid var(--tv-border)',
+                color: 'var(--tv-text-primary)',
+              }}
+            />
+            <button
+              type="button"
+              className="min-w-[26px] min-h-[26px] px-2.5 py-1 rounded text-[11px] font-semibold bg-[#2962FF] text-white border-0 cursor-pointer"
+              onClick={() => {
+                const defaultLabel = `${replay?.ticker ?? 'Replay'} (${(replay?.trackedIntervals ?? [replay?.interval ?? '1D']).join('+')})`
+                void saveCurrentReplaySession(sessionNameDraft.trim() || defaultLabel)
+                setSessionNameDraft('')
+              }}
+            >
+              Lưu
+            </button>
+          </div>
+        )}
+        <div className="max-h-56 overflow-y-auto tv-scroll space-y-1">
+          {replaySessions.length === 0 ? (
+            <div className="text-[11px] py-3 text-center" style={{ color: 'var(--tv-text-secondary)' }}>
+              Chưa có phiên luyện tập nào được lưu.
+            </div>
+          ) : (
+            replaySessions.map((sess) => {
+              const dt = new Date(sess.cursorTimestampMs).toLocaleString('vi-VN', {
+                day: '2-digit',
+                month: '2-digit',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+                timeZone: 'Asia/Ho_Chi_Minh',
+              })
+              return (
+                <div
+                  key={sess.id}
+                  className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded hover:bg-[var(--tv-hover)]"
+                >
+                  <button
+                    type="button"
+                    className="flex-1 min-w-0 min-h-[26px] text-left border-0 bg-transparent p-0 cursor-pointer"
+                    onClick={() => {
+                      void resumeSavedReplaySession(sess.id)
+                      setSessionsMenuOpen(false)
+                    }}
+                  >
+                    <div className="text-[11.5px] font-semibold truncate text-[var(--tv-text-primary)]">
+                      {sess.name}
+                    </div>
+                    <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--tv-text-secondary)' }}>
+                      {sess.ticker} · {sess.trackedIntervals.join(' + ')} · {dt}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Xóa phiên ${sess.name}`}
+                    className="min-w-[26px] min-h-[26px] inline-flex items-center justify-center border-0 bg-transparent p-1 cursor-pointer text-[var(--tv-text-secondary)] hover:text-[var(--tv-down-text)]"
+                    onClick={() => void deleteSavedReplaySession(sess.id)}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )
+            })
+          )}
+        </div>
+      </div>
+    ) : null
 
   // Pre-cut interactive scissor selection strip (dedicated 32px row — zero canvas overlap)
   if (!replay?.active && replaySelectingCut) {
@@ -261,7 +275,7 @@ export const ReplayControlBar: React.FC<{
             </span>
           </div>
           <div className="flex items-center gap-[4px] shrink-0 whitespace-nowrap">
-            {renderSavedSessionsPopover(false)}
+            {renderSavedSessionsTrigger(false)}
             <select
               aria-label="Chủ đề đề thi Dojo lịch sử mù"
               value={dojoTheme}
@@ -310,6 +324,7 @@ export const ReplayControlBar: React.FC<{
             </button>
           </div>
         </div>
+        {renderSavedSessionsFloatingPopover(false)}
       </div>
     )
   }
@@ -466,7 +481,7 @@ export const ReplayControlBar: React.FC<{
             </>
           )}
 
-          {renderSavedSessionsPopover(!isBlindDrillUnrevealed)}
+          {renderSavedSessionsTrigger(!isBlindDrillUnrevealed)}
 
           <div className="tv-divider-v shrink-0" />
           <button
@@ -574,6 +589,7 @@ export const ReplayControlBar: React.FC<{
           </button>
         </div>
       </div>
+      {renderSavedSessionsFloatingPopover(!isBlindDrillUnrevealed)}
     </div>
   )
 }

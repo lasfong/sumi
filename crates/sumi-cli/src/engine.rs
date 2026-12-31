@@ -1023,6 +1023,7 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_market_db_path);
     let store = SqliteMarketStore::open_readonly(&db_path).map_err(|e| e.to_string())?;
+    store.set_streaming_scan_cache_size();
 
     let vni_key = SymbolKey::new("HOSE", "VNINDEX").map_err(|e| e.to_string())?;
     let vni_bars = store
@@ -1044,23 +1045,51 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
     let want_qmv_real = resolve_use_yumeko_qmv_real(use_yumeko_qmv_real);
     let bridge = YumekoReadOnlyBridge::discover_default();
     let bridge_ok = want_qmv_real && bridge.is_available();
-    let qmv_real_syms = if bridge_ok {
-        bridge.available_qmv_real_symbols().unwrap_or_default()
-    } else {
-        std::collections::HashSet::new()
-    };
-    let qmv_target_set: std::collections::BTreeSet<String> =
-        qmv_real_syms.iter().cloned().collect();
-    let preloaded_qmv = if bridge_ok && !qmv_target_set.is_empty() {
-        bridge
-            .preload_qmv_technical_metrics_series(&qmv_target_set, None)
+    let mut preloaded_qmv_map = if bridge_ok {
+        let qmv_targets: std::collections::BTreeSet<String> = bridge
+            .available_qmv_real_symbols()
             .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut map = if qmv_targets.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            bridge
+                .preload_qmv_technical_metrics_series(&qmv_targets, None)
+                .unwrap_or_default()
+        };
+        for pts in map.values_mut() {
+            pts.shrink_to_fit();
+        }
+        map.shrink_to_fit();
+        sumi_yumeko_bridge::clear_bridge_runtime_caches();
+        sumi_data::release_unused_allocator_pages();
+        map
     } else {
         std::collections::HashMap::new()
     };
-    let mut pit_funda_by_sym = store
-        .load_all_pit_quarterly_fundamentals()
+    drop(bridge);
+    let mut pit_funda_by_sym: std::collections::HashMap<
+        String,
+        Vec<sumi_core::backtest::PitFundamentalObs>,
+    > = store
+        .load_all_pit_quarterly_fundamentals_compact(
+            |fy, fq, vis_ms, eps_ttm, eps_yoy_pct, roe_pct, net_profit_yoy_pct, dilution_pct| {
+                sumi_core::backtest::PitFundamentalObs {
+                    fiscal_year: fy,
+                    fiscal_quarter: fq,
+                    public_visible_ts: vis_ms.div_euclid(1_000),
+                    eps_ttm,
+                    eps_yoy_pct,
+                    roe_pct,
+                    net_profit_yoy_pct,
+                    dilution_pct,
+                }
+            },
+        )
         .unwrap_or_default();
+    store.shrink_sqlite_memory();
+    sumi_data::release_unused_allocator_pages();
 
     let hits = store
         .search_local_symbols("", None, 2_500)
@@ -1094,17 +1123,85 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
         >= 50;
 
     let expected_symbols = candidate_hits.len();
-    let mut hit_chunks = candidate_hits.chunks(64);
-    let sim = sumi_core::backtest::AutonomousTraderSim::build_from_symbol_batches(
+    let mut pass1_chunks = candidate_hits.chunks(4);
+    let mut pass1_counter = 0_usize;
+    let mut pass2_chunks = candidate_hits.chunks(4);
+    let mut pass2_counter = 0_usize;
+
+    let sim = sumi_core::backtest::AutonomousTraderSim::build_from_two_pass_batches(
         &vni_candles,
         pit_cfg,
         universe_has_pit_bctc,
         expected_symbols,
         || {
-            let Some(chunk) = hit_chunks.next() else {
+            if pass1_counter > 0 {
                 store.shrink_sqlite_memory();
+                sumi_data::release_unused_allocator_pages();
+            }
+            let Some(chunk) = pass1_chunks.next() else {
+                store.shrink_sqlite_memory();
+                sumi_data::release_unused_allocator_pages();
                 return Ok(None);
             };
+            pass1_counter += 1;
+            let chunk_keys: Vec<SymbolKey> = chunk.iter().map(|(_, _, k)| k.clone()).collect();
+            let mut adj_map = store
+                .load_d1_bars_for_keys_chunk(&chunk_keys, Adjustment::Splits, None, 8_000)
+                .map_err(|e| e.to_string())?;
+            let mut raw_map = store
+                .load_d1_bars_for_keys_chunk(&chunk_keys, Adjustment::Unadjusted, None, 8_000)
+                .unwrap_or_default();
+
+            let mut batch_inputs = Vec::with_capacity(chunk.len());
+            for (_, _, sym_key) in chunk {
+                let tk_key = sym_key.ticker();
+                let Some(adj_bars) = adj_map.remove(&tk_key) else {
+                    continue;
+                };
+                if adj_bars.len() < 40 {
+                    continue;
+                }
+                let mut adj_candles: Vec<Candle> = adj_bars
+                    .into_iter()
+                    .map(|b| b.to_core_candle_unlabeled())
+                    .collect();
+                adj_candles.shrink_to_fit();
+                let mut raw_candles: Vec<Candle> = raw_map
+                    .remove(&tk_key)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| b.to_core_candle_unlabeled())
+                    .collect();
+                raw_candles.shrink_to_fit();
+                batch_inputs.push(sumi_core::backtest::AutonomousPitPassInput {
+                    symbol: sym_key.symbol.clone(),
+                    adjusted_candles: adj_candles,
+                    raw_unadjusted_candles: raw_candles,
+                });
+            }
+            drop(adj_map);
+            drop(raw_map);
+            Ok(Some(batch_inputs))
+        },
+        || {
+            if pass2_counter > 0 {
+                if pass2_counter.is_multiple_of(16) {
+                    pit_funda_by_sym.shrink_to_fit();
+                    preloaded_qmv_map.shrink_to_fit();
+                }
+                store.shrink_sqlite_memory();
+                sumi_data::release_unused_allocator_pages();
+            }
+            let Some(chunk) = pass2_chunks.next() else {
+                pit_funda_by_sym.clear();
+                pit_funda_by_sym.shrink_to_fit();
+                preloaded_qmv_map.clear();
+                preloaded_qmv_map.shrink_to_fit();
+                store.shrink_sqlite_memory();
+                sumi_data::release_unused_allocator_pages();
+                return Ok(None);
+            };
+            pass2_counter += 1;
             let chunk_keys: Vec<SymbolKey> = chunk.iter().map(|(_, _, k)| k.clone()).collect();
             let mut adj_map = store
                 .load_d1_bars_for_keys_chunk(&chunk_keys, Adjustment::Splits, None, 8_000)
@@ -1122,16 +1219,18 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
                 if adj_bars.len() < 40 {
                     continue;
                 }
-                let adj_candles: Vec<Candle> = adj_bars
+                let mut adj_candles: Vec<Candle> = adj_bars
                     .into_iter()
                     .map(|b| b.to_core_candle_unlabeled())
                     .collect();
-                let raw_candles: Vec<Candle> = raw_map
+                adj_candles.shrink_to_fit();
+                let mut raw_candles: Vec<Candle> = raw_map
                     .remove(&tk_key)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|b| b.to_core_candle_unlabeled())
                     .collect();
+                raw_candles.shrink_to_fit();
 
                 let venue_limit_pct = match exchange.as_str() {
                     "UPCOM" => 0.15,
@@ -1141,7 +1240,7 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
 
                 let sym_upper = sym_key.symbol.to_ascii_uppercase();
                 let mut qmv_real_by_ts = std::collections::HashMap::new();
-                if let Some(pts) = preloaded_qmv.get(&sym_upper) {
+                if let Some(pts) = preloaded_qmv_map.remove(&sym_upper) {
                     qmv_real_by_ts.reserve(pts.len());
                     for pt in pts {
                         let ts_sec = pt.timestamp_ms.div_euclid(1_000);
@@ -1179,26 +1278,11 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
                             },
                         );
                     }
+                    qmv_real_by_ts.shrink_to_fit();
                 }
 
                 let pit_fundamentals: Vec<sumi_core::backtest::PitFundamentalObs> =
-                    pit_funda_by_sym
-                        .remove(&sym_key.symbol)
-                        .map(|rows| {
-                            rows.into_iter()
-                                .map(|r| sumi_core::backtest::PitFundamentalObs {
-                                    fiscal_year: r.fiscal_year,
-                                    fiscal_quarter: r.fiscal_quarter,
-                                    public_visible_ts: r.public_visible_ts_ms.div_euclid(1_000),
-                                    eps_ttm: r.eps_ttm,
-                                    eps_yoy_pct: r.eps_yoy_pct,
-                                    roe_pct: r.roe_pct,
-                                    net_profit_yoy_pct: r.net_profit_yoy_pct,
-                                    dilution_pct: r.dilution_pct,
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    pit_funda_by_sym.remove(&sym_key.symbol).unwrap_or_default();
 
                 batch_inputs.push(sumi_core::backtest::AutonomousSymbolInput {
                     ticker: ticker.clone(),
@@ -1211,6 +1295,8 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
                     pit_fundamentals,
                 });
             }
+            drop(adj_map);
+            drop(raw_map);
             Ok(Some(batch_inputs))
         },
     )?;
@@ -1218,9 +1304,12 @@ pub fn build_autonomous_trader_sim_from_store_with_options(
     store.shrink_sqlite_memory();
     drop(store);
     drop(pit_funda_by_sym);
-    drop(preloaded_qmv);
+    drop(preloaded_qmv_map);
     drop(candidate_hits);
     drop(vni_candles);
+    if bridge_ok {
+        sumi_yumeko_bridge::clear_bridge_runtime_caches();
+    }
     sumi_data::release_unused_allocator_pages();
     Ok(sim)
 }

@@ -153,6 +153,19 @@ const EXACT_ENUM_BADGE_MAP_VI: Readonly<Record<string, string>> = {
   watch_m1_support: 'Nền M1 · Quan sát',
 
   // Macro & Price Adjustment Slugs
+  node6_breakdown: 'Gãy nền Nút 6',
+  node7_bear: 'Đè giá Nút 7',
+  node7_markdown: 'Đè giá Nút 7',
+  node8_capitulation: 'Hoảng loạn Nút 8',
+  bb15_dip2_buy: 'Điểm mua rũ nhịp 2',
+  tien_khoe: 'Tiền khỏe',
+  tienkhoe: 'Tiền khỏe',
+  tien_duy_tri: 'Tiền duy trì',
+  tienduytri: 'Tiền duy trì',
+  tien_bao_hoa: 'Tiền bão hòa',
+  tienbaohoa: 'Tiền bão hòa',
+  tien_yeu: 'Tiền yếu',
+  tienyeu: 'Tiền yếu',
   vnindex_below_sma50: 'VNINDEX dưới SMA50',
   vnindex_bear_defense: 'VNINDEX pha phòng thủ',
   vnindex_uptrend: 'VNINDEX xu hướng tăng',
@@ -349,6 +362,12 @@ const SNAKE_TOKEN_WORD_VI: Readonly<Record<string, string>> = {
   leader: 'dẫn dắt',
   sector: 'ngành',
   rotation: 'xoay ngành',
+  breakdown: 'gãy nền',
+  dip2: 'rũ nhịp 2',
+  dip: 'nhịp rũ',
+  stars: 'sao',
+  close: 'đóng cửa',
+  last: 'gần nhất',
 }
 
 function humanizeFallbackSnakeCodeVi(raw: string): string {
@@ -359,10 +378,15 @@ function humanizeFallbackSnakeCodeVi(raw: string): string {
     .filter(Boolean)
   if (parts.length === 0) return raw
 
-  // Special Wyckoff `..._stage_a..e` / `..._phase_1..5` suffix awareness
+  // Special Wyckoff `..._stage_a..e` / `..._phase_1..5` / `node0..8` awareness
   const translated: string[] = []
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i]!
+    const nodeMatch = /^node([0-8])$/.exec(p)
+    if (nodeMatch) {
+      translated.push(`Nút ${nodeMatch[1]}`)
+      continue
+    }
     if ((p === 'stage' || p === 'phase') && i + 1 < parts.length && /^[a-e1-5]$/.test(parts[i + 1]!)) {
       translated.push(`Pha ${parts[i + 1]!.toUpperCase()}`)
       i += 1
@@ -461,6 +485,14 @@ const INTERNAL_KEY_LABELS_VI: Readonly<Record<string, string>> = {
   borrowedFromYumekoVault: 'Đồng bộ kho phiên Yumeko',
   vpaState: 'Trạng thái VPA',
   vpa_state: 'Trạng thái VPA',
+  blackboxStars: 'Sao tín hiệu QMV',
+  blackbox_stars: 'Sao tín hiệu QMV',
+  bbStatus: 'Trạng thái dòng tiền',
+  bb_status: 'Trạng thái dòng tiền',
+  bb15Dip2Buy: 'Điểm mua rũ nhịp 2',
+  bb15_dip2_buy: 'Điểm mua rũ nhịp 2',
+  lastClose: 'Giá đóng cửa gần nhất',
+  last_close: 'Giá đóng cửa gần nhất',
 }
 
 function formatBooleanForKeyVi(rawKey: string, boolVal: boolean): string {
@@ -567,15 +599,15 @@ export function sanitizeAgentMarkdownForDisplay(raw: string): string {
     },
   )
 
-  // 6. Legacy UI & PIT phrasing polish (`Tại Dock Dưới` -> `Tại Phòng Lab`, `as_of:` / `as_of=` -> `Mốc PIT:`)
+  // 6. Legacy UI & PIT phrasing polish (`Tại Dock Dưới` -> `Tại Phòng Lab`, `as_of:` / `asOf:` -> `Mốc PIT:`)
   out = out.replace(/Tại Dock Dưới/gi, 'Tại Phòng Lab')
-  out = out.replace(/`?\bprior_as_of\b`?\s*[:=]\s*/gi, 'Mốc PIT trước: ')
-  out = out.replace(/`?\bas_of\b`?\s*[:=]\s*/gi, 'Mốc PIT: ')
+  out = out.replace(/`?\b(?:prior_as_of|priorAsOf)\b`?\s*[:=]\s*/gi, 'Mốc PIT trước: ')
+  out = out.replace(/`?\b(?:as_of|asOf)\b`?\s*[:=]\s*/gi, 'Mốc PIT: ')
 
-  // 7. Safe prose catch-all for any remaining lowercase `snake_case` identifier (`[a-z]{3,}_[a-z0-9_]{3,}`),
+  // 7. Safe prose catch-all for any remaining lowercase/digit-bearing `snake_case` identifier (`node6_breakdown`, `bb15_dip2_buy`, etc.),
   //    skipping URL paths (`/foo_bar`) and filenames with extensions (`sumi_market.db`, `*.sqlite`, `*.json`).
   out = out.replace(
-    /(^|[^A-Za-z0-9_./:-])`?([a-z]{3,}_[a-z0-9_]{3,})`?(?![A-Za-z0-9_]|(?:\.(?:db|sqlite|sqlite3|json|md|csv|rs|ts|tsx|js|html|png|pdf|toml|sh|ps1)\b))/g,
+    /(^|[^A-Za-z0-9_./:-])`?([a-z][a-z0-9]{1,}_[a-z0-9_]{2,})`?(?![A-Za-z0-9_]|(?:\.(?:db|sqlite|sqlite3|json|md|csv|rs|ts|tsx|js|html|png|pdf|toml|sh|ps1)\b))/g,
     (full, prefix: string, snakeToken: string) => {
       if (PRESERVED_UPPER_CODES.has(snakeToken.toUpperCase())) {
         return full

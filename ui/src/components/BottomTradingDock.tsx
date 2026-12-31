@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Briefcase, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Maximize2, Minimize2, Radar, ShieldCheck } from 'lucide-react'
-import { resolveEffectiveSplitBottomDockHeight } from '../store/layoutGeometryPersistence'
+import { computeRenderedSplitBottomDockHeight } from '../store/layoutGeometryPersistence'
 import { useWorkspaceStore } from '../store/workspaceStore'
 import type { BottomDockTab } from '../types/market'
 import { MarketBreadthRrgTab } from './dock/MarketBreadthRrgTab'
@@ -103,17 +103,19 @@ export const BottomTradingDock: React.FC = () => {
   }, [])
 
   const isDockMaximized = bottomDockOpen && (bottomDockMaximized || bottomDockFullTableMode)
-  const clampedSplitDockHeight = resolveEffectiveSplitBottomDockHeight({
+  const clampedSplitDockHeight = computeRenderedSplitBottomDockHeight({
     persistedOrCurrentHeight: bottomDockHeight,
     viewportH,
+    replayActive,
     userResizedInCurrentSession: bottomDockResizedInSession,
+    isSsr: typeof window === 'undefined',
   })
 
   const heightStyle: React.CSSProperties = !bottomDockOpen
     ? { height: 32 }
     : isDockMaximized
       ? {}
-      : { height: clampedSplitDockHeight, maxHeight: 'min(44vh, calc(100vh - 360px))' }
+      : { height: clampedSplitDockHeight }
 
   return (
     <section

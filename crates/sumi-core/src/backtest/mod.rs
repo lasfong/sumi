@@ -18,8 +18,8 @@ pub mod walk_forward;
 
 pub use autonomous_sim::{
     AblationLadderReport, AblationLadderStepRow, ArmedNextSessionOrder, AutonomousCampaignRecord,
-    AutonomousSimConfig, AutonomousSimReport, AutonomousSymbolInput, AutonomousTraderSim,
-    CampaignSlRatchetPoint, CandidateWfoSummaryRow, HistoricalCycleScore,
+    AutonomousPitPassInput, AutonomousSimConfig, AutonomousSimReport, AutonomousSymbolInput,
+    AutonomousTraderSim, CampaignSlRatchetPoint, CandidateWfoSummaryRow, HistoricalCycleScore,
     MultiCycleWalkForwardReport, MultiCycleWfoFoldResult, PitFundamentalFilterMode,
     PitFundamentalObs, PlaybookRoutingMode, QmvRealDailyObs, SimMethodologyDialect,
     StitchedWalkForwardOosSummary, TraderJournalEntry, VN_FIVE_HISTORICAL_CYCLES,

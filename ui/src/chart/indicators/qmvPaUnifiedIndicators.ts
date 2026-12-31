@@ -99,9 +99,28 @@ export function utcCivilDayTs(ts: number): number {
   return Math.floor(tsSec / 86_400)
 }
 
+const ICT_DAY_KEY_CACHE = new Map<number, string>()
+const MAX_ICT_DAY_KEY_CACHE = 32_768
+
 export function barDateKeyIctTs(timestampMs: number): string {
   const ms = Math.abs(timestampMs) > 100_000_000_000 ? timestampMs : timestampMs * 1000
-  const d = new Date(ms + 7 * 3_600_000)
+  const ictShiftedMs = ms + 7 * 3_600_000
+  if (Number.isFinite(ictShiftedMs)) {
+    const ictCivilDay = Math.floor(ictShiftedMs / 86_400_000)
+    const cached = ICT_DAY_KEY_CACHE.get(ictCivilDay)
+    if (cached !== undefined) return cached
+    const d = new Date(ictCivilDay * 86_400_000)
+    const y = d.getUTCFullYear()
+    const m = String(d.getUTCMonth() + 1).padStart(2, '0')
+    const day = String(d.getUTCDate()).padStart(2, '0')
+    const key = `${y}-${m}-${day}`
+    if (ICT_DAY_KEY_CACHE.size >= MAX_ICT_DAY_KEY_CACHE) {
+      ICT_DAY_KEY_CACHE.clear()
+    }
+    ICT_DAY_KEY_CACHE.set(ictCivilDay, key)
+    return key
+  }
+  const d = new Date(ictShiftedMs)
   const y = d.getUTCFullYear()
   const m = String(d.getUTCMonth() + 1).padStart(2, '0')
   const day = String(d.getUTCDate()).padStart(2, '0')
@@ -118,12 +137,20 @@ export function inferSeriesQuoteScaleTs(candles: KLineData[]): number {
   return 1
 }
 
+const MEDIAN_SCRATCH_A = new Float64Array(64)
+const MEDIAN_SCRATCH_B = new Float64Array(64)
+
 function medianOfSliceTs(arr: Float64Array, start: number, endInclusive: number): number {
   const len = endInclusive - start + 1
   if (len <= 0) return 0
-  const copy = Array.from(arr.subarray(start, endInclusive + 1)).sort((a, b) => a - b)
+  const buf = len <= MEDIAN_SCRATCH_A.length ? MEDIAN_SCRATCH_A : new Float64Array(len)
+  for (let i = 0; i < len; i++) {
+    buf[i] = arr[start + i]!
+  }
+  const view = buf.subarray(0, len)
+  view.sort()
   const mid = len >> 1
-  return len % 2 === 1 ? copy[mid] : 0.5 * (copy[mid - 1] + copy[mid])
+  return len % 2 === 1 ? view[mid]! : 0.5 * (view[mid - 1]! + view[mid]!)
 }
 
 function causalMedian50Ts(arr: Float64Array, t: number): number {
@@ -135,13 +162,14 @@ function causalMad50Ts(arr: Float64Array, t: number, floor: number): number {
   const start = Math.max(0, t + 1 - 50)
   const len = t + 1 - start
   const med = medianOfSliceTs(arr, start, t)
-  const dev = new Array<number>(len)
+  const devBuf = len <= MEDIAN_SCRATCH_B.length ? MEDIAN_SCRATCH_B : new Float64Array(len)
   for (let i = 0; i < len; i++) {
-    dev[i] = Math.abs(arr[start + i] - med)
+    devBuf[i] = Math.abs(arr[start + i]! - med)
   }
-  dev.sort((a, b) => a - b)
+  const devView = devBuf.subarray(0, len)
+  devView.sort()
   const mid = len >> 1
-  const medDev = len % 2 === 1 ? dev[mid] : 0.5 * (dev[mid - 1] + dev[mid])
+  const medDev = len % 2 === 1 ? devView[mid]! : 0.5 * (devView[mid - 1]! + devView[mid]!)
   return Math.max(floor, 1.4826 * medDev)
 }
 
@@ -222,6 +250,80 @@ export function computeDampedZ50SeriesTs(
  * Exact 1:1 TypeScript parity port of Rust `sumi_core::indicators::native_bb_v4::compute_sumi_native_bb_v41_with_benchmark`
  * (`30-Cut Bit-Exact` prefix-invariant, separating Demand Money Box `TMC` & Supply Share Box `TSC` via `MAD_50` co-scaling).
  */
+const VNI_DAY_CLOSES_CACHE = new WeakMap<
+  KLineData[],
+  { len: number; lastTs: number; lastClose: number; entries: Array<[number, number]> }
+>()
+const UNADJ_BY_DAY_CACHE = new WeakMap<
+  KLineData[],
+  { len: number; lastTs: number; lastClose: number; map: Map<number, [number, number]> }
+>()
+
+function getCachedVniDayCloses(vnindexCandles?: KLineData[] | null): Array<[number, number]> {
+  if (!vnindexCandles || vnindexCandles.length === 0) return []
+  const last = vnindexCandles[vnindexCandles.length - 1]
+  const hit = VNI_DAY_CLOSES_CACHE.get(vnindexCandles)
+  if (
+    hit &&
+    hit.len === vnindexCandles.length &&
+    hit.lastTs === (last?.timestamp ?? 0) &&
+    hit.lastClose === (last?.close ?? 0)
+  ) {
+    return hit.entries
+  }
+  const vniDayMap = new Map<number, number>()
+  for (let i = 0; i < vnindexCandles.length; i++) {
+    const vc = vnindexCandles[i]
+    if (Number.isFinite(vc.close) && vc.close > 0) {
+      vniDayMap.set(utcCivilDayTs(vc.timestamp), vc.close)
+    }
+  }
+  const entries = Array.from(vniDayMap.entries()).sort((a, b) => a[0] - b[0])
+  VNI_DAY_CLOSES_CACHE.set(vnindexCandles, {
+    len: vnindexCandles.length,
+    lastTs: last?.timestamp ?? 0,
+    lastClose: last?.close ?? 0,
+    entries,
+  })
+  return entries
+}
+
+function getCachedUnadjByDay(
+  rawUnadjustedCandles?: KLineData[] | null,
+): Map<number, [number, number]> {
+  if (!rawUnadjustedCandles || rawUnadjustedCandles.length === 0) return new Map()
+  const last = rawUnadjustedCandles[rawUnadjustedCandles.length - 1]
+  const hit = UNADJ_BY_DAY_CACHE.get(rawUnadjustedCandles)
+  if (
+    hit &&
+    hit.len === rawUnadjustedCandles.length &&
+    hit.lastTs === (last?.timestamp ?? 0) &&
+    hit.lastClose === (last?.close ?? 0)
+  ) {
+    return hit.map
+  }
+  const map = new Map<number, [number, number]>()
+  const uScale = inferSeriesQuoteScaleTs(rawUnadjustedCandles)
+  for (let i = 0; i < rawUnadjustedCandles.length; i++) {
+    const rc = rawUnadjustedCandles[i]
+    const vol = rc.volume ?? 0
+    if (Number.isFinite(rc.close) && rc.close > 0 && Number.isFinite(vol) && vol >= 0) {
+      const o = Number.isFinite(rc.open) && rc.open > 0 ? rc.open : rc.close
+      const h = Number.isFinite(rc.high) ? Math.max(rc.high, o, rc.close) : rc.close
+      const l = Number.isFinite(rc.low) ? Math.min(rc.low, o, rc.close) : rc.close
+      const typVnd = Math.max(0, (h + l + rc.close) / 3) * uScale
+      map.set(utcCivilDayTs(rc.timestamp), [typVnd, Math.max(0, vol)])
+    }
+  }
+  UNADJ_BY_DAY_CACHE.set(rawUnadjustedCandles, {
+    len: rawUnadjustedCandles.length,
+    lastTs: last?.timestamp ?? 0,
+    lastClose: last?.close ?? 0,
+    map,
+  })
+  return map
+}
+
 export function computeSumiNativeBbV41Ts(
   adjustedCandles: KLineData[],
   rawUnadjustedCandles?: KLineData[] | null,
@@ -245,17 +347,7 @@ export function computeSumiNativeBbV41Ts(
   }
 
   const fallbackQuoteScale = inferSeriesQuoteScaleTs(adjustedCandles)
-
-  const vniDayMap = new Map<number, number>()
-  if (vnindexCandles && vnindexCandles.length > 0) {
-    for (let i = 0; i < vnindexCandles.length; i++) {
-      const vc = vnindexCandles[i]
-      if (Number.isFinite(vc.close) && vc.close > 0) {
-        vniDayMap.set(utcCivilDayTs(vc.timestamp), vc.close)
-      }
-    }
-  }
-  const vniDayCloses = Array.from(vniDayMap.entries()).sort((a, b) => a[0] - b[0])
+  const vniDayCloses = getCachedVniDayCloses(vnindexCandles)
 
   const lookupVniCloseOnOrBefore = (targetDay: number): number | null => {
     if (vniDayCloses.length === 0) return null
@@ -272,21 +364,7 @@ export function computeSumiNativeBbV41Ts(
     return targetDay - dFound <= 7 && px > 0 ? px : null
   }
 
-  const unadjByDay = new Map<number, [number, number]>()
-  if (rawUnadjustedCandles && rawUnadjustedCandles.length > 0) {
-    const uScale = inferSeriesQuoteScaleTs(rawUnadjustedCandles)
-    for (let i = 0; i < rawUnadjustedCandles.length; i++) {
-      const rc = rawUnadjustedCandles[i]
-      const vol = rc.volume ?? 0
-      if (Number.isFinite(rc.close) && rc.close > 0 && Number.isFinite(vol) && vol >= 0) {
-        const o = Number.isFinite(rc.open) && rc.open > 0 ? rc.open : rc.close
-        const h = Number.isFinite(rc.high) ? Math.max(rc.high, o, rc.close) : rc.close
-        const l = Number.isFinite(rc.low) ? Math.min(rc.low, o, rc.close) : rc.close
-        const typVnd = Math.max(0, (h + l + rc.close) / 3) * uScale
-        unadjByDay.set(utcCivilDayTs(rc.timestamp), [typVnd, Math.max(0, vol)])
-      }
-    }
-  }
+  const unadjByDay = getCachedUnadjByDay(rawUnadjustedCandles)
 
   const valArr = new Float64Array(n)
   const volArr = new Float64Array(n)

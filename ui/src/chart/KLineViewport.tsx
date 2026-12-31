@@ -497,11 +497,28 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     replay?.active && replay.ticker.toUpperCase() === pane.ticker.toUpperCase(),
   )
   const effectiveActiveSlotId = resolveEffectiveActiveSlotId({ uiMode, activeSlotId, replay })
-  const workspaceEffectiveCausalAsOf = useMemo(
+  const rawWorkspaceEffectiveCausalAsOf = useMemo(
     () => resolveEffectiveCausalAsOf(yumekoAsOf, replay),
     [yumekoAsOf, replay?.active, replay?.cutoffTimestampMs, replay?.cutoffBar?.timestamp],
   )
-  const effectiveCausalAsOf = useMemo(
+  const latchedWorkspaceCausalAsOfRef = useRef<string | null | undefined>(undefined)
+  const latchedWorkspaceReplayTickerRef = useRef<string>('')
+  const curReplayTickerUpper = replay?.ticker?.toUpperCase() ?? ''
+  if (
+    !replay?.active ||
+    !replayPlaying ||
+    latchedWorkspaceCausalAsOfRef.current === undefined ||
+    latchedWorkspaceReplayTickerRef.current !== curReplayTickerUpper
+  ) {
+    latchedWorkspaceCausalAsOfRef.current = rawWorkspaceEffectiveCausalAsOf
+    latchedWorkspaceReplayTickerRef.current = curReplayTickerUpper
+  }
+  const workspaceEffectiveCausalAsOf =
+    replay?.active && replayPlaying
+      ? (latchedWorkspaceCausalAsOfRef.current ?? null)
+      : rawWorkspaceEffectiveCausalAsOf
+
+  const rawEffectiveCausalAsOf = useMemo(
     () => resolveEffectiveCausalAsOf(yumekoAsOf, isThisPaneReplaying ? replay : null),
     [
       yumekoAsOf,
@@ -511,8 +528,28 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       replay?.cutoffBar?.timestamp,
     ],
   )
+  const latchedPlayingCausalAsOfRef = useRef<string | null | undefined>(undefined)
+  const latchedPlayingPaneTickerRef = useRef<string>('')
+  const curPaneTickerUpper = pane.ticker.toUpperCase()
+  if (
+    !isThisPaneReplaying ||
+    !replayPlaying ||
+    latchedPlayingCausalAsOfRef.current === undefined ||
+    latchedPlayingPaneTickerRef.current !== curPaneTickerUpper
+  ) {
+    latchedPlayingCausalAsOfRef.current = rawEffectiveCausalAsOf
+    latchedPlayingPaneTickerRef.current = curPaneTickerUpper
+  }
+  const effectiveCausalAsOf =
+    isThisPaneReplaying && replayPlaying
+      ? (latchedPlayingCausalAsOfRef.current ?? null)
+      : rawEffectiveCausalAsOf
+
   const effectiveCausalAsOfRef = useRef<string | null>(effectiveCausalAsOf)
   effectiveCausalAsOfRef.current = effectiveCausalAsOf
+  // Synchronously keep `getActiveCausalAsOf()` latched during `20x` `replayPlaying === true` (`[P1-13]`)
+  // so `subscribeCallbackRef(bar)` indicator `calc` calls hit `incrementalSumiV4TailCache` `100%` of ticks!
+  setActiveCausalAsOf(workspaceEffectiveCausalAsOf)
   useEffect(() => {
     setActiveCausalAsOf(workspaceEffectiveCausalAsOf)
   }, [workspaceEffectiveCausalAsOf])
@@ -1972,15 +2009,59 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     [companionRoutineStatus, yumekoContext, effectiveCausalAsOf],
   )
 
+  // Latch `replayCursorMs` during active auto-play (`[P1-13]`, matching `latchedPlayingCausalAsOfRef`) so `20x`
+  // Replay ticks never trigger `overrideIndicator` / full `4,519`-bar recalculation on every 50ms step,
+  // while syncing immediately on cut, pause, or manual step!
+  const rawReplayCursorMs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
+  const latchedReplayCursorMsRef = useRef<number | null>(rawReplayCursorMs)
+  if (!isThisPaneReplaying || !replayPlaying || latchedReplayCursorMsRef.current === null) {
+    latchedReplayCursorMsRef.current = rawReplayCursorMs
+  }
+  const effectiveReplayCursorMs =
+    isThisPaneReplaying && replayPlaying ? latchedReplayCursorMsRef.current : rawReplayCursorMs
+
+  const isBlindPaneForIndicators = Boolean(
+    (isThisPaneReplaying && replay?.blindDrill?.enabled && !replay.blindDrill.revealed) ||
+      pane.ticker.startsWith('MÃ ẨN'),
+  )
+  const paneBareSymForIndicators = (
+    pane.ticker.includes(':') ? pane.ticker.split(':').pop()! : pane.ticker
+  )
+    .trim()
+    .toUpperCase()
+  const isHistoricalPitBeforeWorkspace = Boolean(
+    yumekoAsOf &&
+      realPortfolioOverview?.workspace?.asOf &&
+      yumekoAsOf < realPortfolioOverview.workspace.asOf,
+  )
+  const hasBrokerPosOrPendingOrder = Boolean(
+    replay?.active &&
+      broker &&
+      broker.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
+      (Boolean(broker.openPosition) ||
+        broker.orders.some((o) => o.order.status === 'Pending')),
+  )
+  const hasRealHolding = Boolean(
+    !isBlindPaneForIndicators &&
+      !isHistoricalPitBeforeWorkspace &&
+      realPortfolioOverview?.shield.holdings.some(
+        (h) => h.symbol.toUpperCase() === paneBareSymForIndicators && h.quantity > 0,
+      ),
+  )
+  const hasOpenTradePlan = Boolean(
+    tradePlannerOpen &&
+      tradePlannerDraft?.ticker &&
+      tradePlannerDraft.ticker.toUpperCase() === pane.ticker.toUpperCase(),
+  )
+  const hasActivePositionOrPlan =
+    hasBrokerPosOrPendingOrder || hasRealHolding || hasOpenTradePlan
+
   // 5. Reconcile active indicators & sub-pane window lifecycle on this chart pane
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
 
-    const isBlindPane = Boolean(
-      (isThisPaneReplaying && replay?.blindDrill?.enabled && !replay.blindDrill.revealed) ||
-        pane.ticker.startsWith('MÃ ẨN'),
-    )
+    const isBlindPane = isBlindPaneForIndicators
 
     if (!isBlindPane && pane.ticker && isVietnamTicker(pane.ticker)) {
       ensureQmvFallbackSlotGearbox(pane.ticker, fallbackSlotGearbox, effectiveCausalAsOf)
@@ -2020,36 +2101,7 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       }
     }
 
-    const paneBareSym = (pane.ticker.includes(':') ? pane.ticker.split(':').pop()! : pane.ticker)
-      .trim()
-      .toUpperCase()
-    const isHistoricalPitBeforeWorkspace = Boolean(
-      yumekoAsOf &&
-        realPortfolioOverview?.workspace?.asOf &&
-        yumekoAsOf < realPortfolioOverview.workspace.asOf,
-    )
-    const hasBrokerPosOrPendingOrder = Boolean(
-      replay?.active &&
-        broker &&
-        broker.ticker.toUpperCase() === pane.ticker.toUpperCase() &&
-        (Boolean(broker.openPosition) ||
-          broker.orders.some((o) => o.order.status === 'Pending')),
-    )
-    const hasRealHolding = Boolean(
-      !isBlindPane &&
-        !isHistoricalPitBeforeWorkspace &&
-        realPortfolioOverview?.shield.holdings.some(
-          (h) => h.symbol.toUpperCase() === paneBareSym && h.quantity > 0,
-        ),
-    )
-    const hasOpenTradePlan = Boolean(
-      tradePlannerOpen &&
-        tradePlannerDraft?.ticker &&
-        tradePlannerDraft.ticker.toUpperCase() === pane.ticker.toUpperCase(),
-    )
-    const hasActivePositionOrPlan =
-      hasBrokerPosOrPendingOrder || hasRealHolding || hasOpenTradePlan
-    const replayCursorMs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
+    const replayCursorMs = effectiveReplayCursorMs
 
     // Compute proportional height & auto-collapse budget BEFORE creating/overriding indicators so
     // `22px` collapsed sub-panes (`collapsed: true`) suppress built-in curves/bars & legends cleanly!
@@ -2068,7 +2120,14 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
       drawingSplitPairCacheRef.current.key === activePairKey
         ? drawingSplitPairCacheRef.current
         : null
-    const liveChartBars = chart.getDataList()
+    const expectedLoadedPrefix = `${pane.ticker.toUpperCase()}|${pane.interval.toUpperCase()}|`
+    const loadedParts = loadedBarState?.key ? loadedBarState.key.split('|') : null
+    const liveBarsBelongToCurrentPane = Boolean(
+      loadedBarState?.key &&
+        loadedBarState.key.toUpperCase().startsWith(expectedLoadedPrefix) &&
+        normalizeDrawingAdjustment(loadedParts?.[2]) === normalizedAdjMode,
+    )
+    const liveChartBars = liveBarsBelongToCurrentPane ? chart.getDataList() : []
     const finAdj1DBars =
       cachedSplitPairForFin?.adjBars ??
       (pane.interval === '1D' &&
@@ -2348,19 +2407,17 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     containerHeightPx,
     theme,
     yumekoAsOf,
+    effectiveCausalAsOf,
     yumekoSeriesVersion,
     paneQmvNonce,
     fundamentalsVersion,
     fallbackSlotGearbox,
     isThisPaneReplaying,
     replay?.active,
-    replay?.cutoffTimestampMs,
-    replay?.blindDrill?.enabled,
-    replay?.blindDrill?.revealed,
-    broker,
-    realPortfolioOverview,
-    tradePlannerOpen,
-    tradePlannerDraft,
+    effectiveReplayCursorMs,
+    loadedBarState?.key,
+    isBlindPaneForIndicators,
+    hasActivePositionOrPlan,
   ])
 
   // 5a1a. Listen for background `1D Unadjusted` tail-desync self-heal (`Upg-2`, 4-Grid ticker-isolated)
@@ -2963,15 +3020,27 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     }
   }, [pane.ticker, pane.interval, dataStatusTotalBars])
 
+  const appliedCorpEventsSigRef = useRef<string>('')
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
-    chart.removeOverlay({ groupId: 'corp_events' })
-    if (!['1D', '1W', '1M'].includes(pane.interval) || corpEvents.length === 0) return
+    if (!['1D', '1W', '1M'].includes(pane.interval) || corpEvents.length === 0) {
+      if (appliedCorpEventsSigRef.current !== '') {
+        chart.removeOverlay({ groupId: 'corp_events' })
+        appliedCorpEventsSigRef.current = ''
+      }
+      return
+    }
 
     const cutoffTs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
     const getEvTs = (e: CorporateEventMarker) => e.timestampMs ?? e.timestamp_ms ?? 0
     const visible = (cutoffTs !== null ? corpEvents.filter((e) => getEvTs(e) <= cutoffTs) : corpEvents).slice(-40)
+    const nextSig = `${pane.slotId}|${pane.interval}|${dataReadyNonce}|${visible
+      .map((e) => `${getEvTs(e)}:${e.kind}:${e.label}`)
+      .join(',')}`
+    if (nextSig === appliedCorpEventsSigRef.current) return
+    appliedCorpEventsSigRef.current = nextSig
+    chart.removeOverlay({ groupId: 'corp_events' })
     for (let i = 0; i < visible.length; i++) {
       const ev = visible[i]
       chart.createOverlay({
@@ -3002,9 +3071,25 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
 
   // 11. Render Replay / Dojo `[Giả lập]` Paper Broker open position & interactive Drag-to-Modify SL / TP / Pending LO lines
   // Strictly hidden on live charts whenever `!replay?.active`!
+  const hadBrokerOrdersOverlayRef = useRef<boolean>(false)
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
+    const hasActiveBrokerLines = Boolean(
+      replay?.active &&
+        isThisPaneReplaying &&
+        broker &&
+        broker.ticker === pane.ticker &&
+        (broker.openPosition || broker.orders.some((o) => o.order.status === 'Pending')),
+    )
+    if (!hasActiveBrokerLines) {
+      if (hadBrokerOrdersOverlayRef.current) {
+        chart.removeOverlay({ groupId: 'broker_orders' })
+        hadBrokerOrdersOverlayRef.current = false
+      }
+      return
+    }
+    hadBrokerOrdersOverlayRef.current = true
     chart.removeOverlay({ groupId: 'broker_orders' })
     if (!replay?.active || !isThisPaneReplaying || !broker || broker.ticker !== pane.ticker) return
 
@@ -3193,18 +3278,24 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
   ])
 
   // 11b. Plot Strategy Backtest Buy (▲) & Sell (▼) Markers directly on candlesticks (fixes BUG-018!)
+  const hadBacktestSignalsOverlayRef = useRef<boolean>(false)
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
-    chart.removeOverlay({ groupId: 'backtest_signals' })
     if (
       !backtestOverlay ||
       !backtestOverlay.visible ||
       backtestOverlay.ticker !== pane.ticker ||
       backtestOverlay.interval !== pane.interval
     ) {
+      if (hadBacktestSignalsOverlayRef.current) {
+        chart.removeOverlay({ groupId: 'backtest_signals' })
+        hadBacktestSignalsOverlayRef.current = false
+      }
       return
     }
+    hadBacktestSignalsOverlayRef.current = true
+    chart.removeOverlay({ groupId: 'backtest_signals' })
 
     const cutoffTs = isThisPaneReplaying ? (replay?.cutoffTimestampMs ?? null) : null
     for (const markerSpec of buildBacktestSignalMarkerOverlaySpecs({
@@ -3352,18 +3443,24 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     inspectorRawBarsState.key === inspectorRawKey ? inspectorRawBarsState.bars : null
 
   // 13b. 16-Year Autonomous Trade Inspector Visual Overlays (`autonomous_inspector` group, dual ADJ / RAW!)
+  const hadAutonomousInspectorOverlayRef = useRef<boolean>(false)
   useEffect(() => {
     const chart = chartRef.current
     if (!chart) return
-    chart.removeOverlay({ groupId: 'autonomous_inspector' })
 
     if (
       !inspectedAutonomousCampaign ||
       inspectedAutonomousCampaign.campaign.ticker.toUpperCase() !== pane.ticker.toUpperCase() ||
       pane.interval !== '1D'
     ) {
+      if (hadAutonomousInspectorOverlayRef.current) {
+        chart.removeOverlay({ groupId: 'autonomous_inspector' })
+        hadAutonomousInspectorOverlayRef.current = false
+      }
       return
     }
+    hadAutonomousInspectorOverlayRef.current = true
+    chart.removeOverlay({ groupId: 'autonomous_inspector' })
 
     const dataList = chart.getDataList()
     if (dataList.length === 0) return
@@ -3543,7 +3640,8 @@ export const KLineViewport: React.FC<KLineViewportProps> = ({
     dataReadyNonce,
     isThisPaneReplaying,
     replay?.active,
-    replay?.cutoffTimestampMs,
+    effectiveReplayCursorMs,
+    loadedBarState?.key,
     replay?.blindDrill?.enabled,
     replay?.blindDrill?.revealed,
     yumekoAsOf,

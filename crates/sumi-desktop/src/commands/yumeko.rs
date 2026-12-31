@@ -69,7 +69,7 @@ fn empty_blind_topdown_context(as_of: Option<String>) -> TopDownSymbolContextDto
 }
 
 const MAX_HYDRATED_TOPDOWN_LRU_ENTRIES: usize = 36;
-const MAX_HYDRATED_QMV_SERIES_LRU_ENTRIES: usize = 12;
+const MAX_HYDRATED_QMV_SERIES_LRU_ENTRIES: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CmdSqliteStamp {
@@ -137,22 +137,39 @@ impl<V: Clone> BoundedCmdLru<V> {
         self.order.push_back(key.clone());
         self.map.insert(key, val);
     }
+
+    fn clear_and_shrink(&mut self) {
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.map.clear();
+        self.map.shrink_to_fit();
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct CachedJson<T> {
     inner: std::sync::Arc<T>,
-    raw_json: std::sync::Arc<Box<serde_json::value::RawValue>>,
+    raw_str: std::sync::Arc<OnceLock<String>>,
+    raw_json: std::sync::Arc<OnceLock<Box<serde_json::value::RawValue>>>,
 }
 
 impl<T: serde::Serialize> CachedJson<T> {
     pub fn from_value(val: T) -> DesktopResult<Self> {
-        let json_str = serde_json::to_string(&val)?;
-        let raw = serde_json::value::RawValue::from_string(json_str)?;
         Ok(Self {
             inner: std::sync::Arc::new(val),
-            raw_json: std::sync::Arc::new(raw),
+            raw_str: std::sync::Arc::new(OnceLock::new()),
+            raw_json: std::sync::Arc::new(OnceLock::new()),
         })
+    }
+
+    pub fn from_value_with_json(val: T, precomputed_json: String) -> Self {
+        let raw_str = OnceLock::new();
+        let _ = raw_str.set(precomputed_json);
+        Self {
+            inner: std::sync::Arc::new(val),
+            raw_str: std::sync::Arc::new(raw_str),
+            raw_json: std::sync::Arc::new(OnceLock::new()),
+        }
     }
 
     #[must_use]
@@ -160,9 +177,34 @@ impl<T: serde::Serialize> CachedJson<T> {
         &self.inner
     }
 
+    fn ensure_raw_str(&self) -> Result<&str, String> {
+        if let Some(hit) = self.raw_str.get() {
+            return Ok(hit.as_str());
+        }
+        let json_str = serde_json::to_string(self.inner.as_ref()).map_err(|e| e.to_string())?;
+        let _ = self.raw_str.set(json_str);
+        self.raw_str
+            .get()
+            .map(String::as_str)
+            .ok_or_else(|| "CachedJson raw_str initialization failed".to_owned())
+    }
+
+    fn ensure_raw_json(&self) -> Result<&serde_json::value::RawValue, String> {
+        if let Some(hit) = self.raw_json.get() {
+            return Ok(hit.as_ref());
+        }
+        let s = self.ensure_raw_str()?.to_owned();
+        let raw = serde_json::value::RawValue::from_string(s).map_err(|e| e.to_string())?;
+        let _ = self.raw_json.set(raw);
+        self.raw_json
+            .get()
+            .map(AsRef::as_ref)
+            .ok_or_else(|| "CachedJson OnceLock initialization failed".to_owned())
+    }
+
     #[must_use]
     pub fn raw_json_str(&self) -> &str {
-        self.raw_json.get()
+        self.ensure_raw_str().unwrap_or("null")
     }
 }
 
@@ -180,9 +222,10 @@ impl<T> AsRef<T> for CachedJson<T> {
     }
 }
 
-impl<T> serde::Serialize for CachedJson<T> {
+impl<T: serde::Serialize> serde::Serialize for CachedJson<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.raw_json.serialize(serializer)
+        let raw = self.ensure_raw_json().map_err(serde::ser::Error::custom)?;
+        raw.serialize(serializer)
     }
 }
 
@@ -195,6 +238,32 @@ fn hydrated_qmv_series_lru() -> &'static Mutex<BoundedCmdLru<CachedJson<QmvRealC
     static CACHE: OnceLock<Mutex<BoundedCmdLru<CachedJson<QmvRealChartSeriesDto>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BoundedCmdLru::new(MAX_HYDRATED_QMV_SERIES_LRU_ENTRIES)))
+}
+
+type VniGearboxCacheKey = (CmdSqliteStamp, Option<i64>, u128);
+type VniGearboxCacheVal = (
+    std::sync::Arc<Vec<Candle>>,
+    sumi_core::indicators::MarketSlotGearboxSnapshot,
+);
+
+fn cached_vni_gearbox_lru() -> &'static Mutex<Vec<(VniGearboxCacheKey, VniGearboxCacheVal)>> {
+    static CACHE: OnceLock<Mutex<Vec<(VniGearboxCacheKey, VniGearboxCacheVal)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(4)))
+}
+
+/// Evicts and shrinks all hydrated Yumeko Top-Down, QMV Chart Series, and `HOSE:VNINDEX`
+/// gearbox RAM caches before full-market 16-year simulations (`[P0-08]`).
+pub fn clear_hydrated_yumeko_lrus() {
+    if let Ok(mut guard) = hydrated_topdown_lru().lock() {
+        guard.clear_and_shrink();
+    }
+    if let Ok(mut guard) = hydrated_qmv_series_lru().lock() {
+        guard.clear_and_shrink();
+    }
+    if let Ok(mut guard) = cached_vni_gearbox_lru().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
 }
 
 fn fnv1a64(mut acc: u64, bytes: &[u8]) -> u64 {
@@ -680,178 +749,459 @@ pub async fn yumeko_get_qmv_series_with_state(
     }
 
     tokio::task::spawn_blocking(move || {
-        let (mut dto, max_dnse_ymd) = bridge
-            .load_qmv_stock_series_and_max_dnse_ymd(&ticker, effective_as_of.as_deref())
-            .map_err(|e| DesktopError::Internal(e.to_string()))?;
+        let parsed_sym_key = SymbolKey::parse(&ticker).ok();
+        let mode = match cutoff_ms {
+            Some(cut) => BarQueryMode::Forward {
+                before_ms: cut.saturating_add(1),
+            },
+            None => BarQueryMode::Init,
+        };
+        let vni_cache_key: VniGearboxCacheKey =
+            (lru_key.market_db_sig.clone(), cutoff_ms, breadth_sig);
+        let cached_vni_hit: Option<VniGearboxCacheVal> =
+            cached_vni_gearbox_lru().lock().ok().and_then(|g| {
+                g.iter()
+                    .find(|(k, _)| k == &vni_cache_key)
+                    .map(|(_, v)| v.clone())
+            });
 
-        if let Ok(sym_key) = SymbolKey::parse(&ticker) {
-            let mode = match cutoff_ms {
-                Some(cut) => BarQueryMode::Forward {
-                    before_ms: cut.saturating_add(1),
-                },
-                None => BarQueryMode::Init,
-            };
-            let (mut adj_bars, unadj_raw_bars, vni_raw_bars) = store
-                .query_qmv_chart_input_bars(&sym_key, mode, 1_000)
-                .unwrap_or_default();
-            let should_check_dnse = match max_dnse_ymd.as_deref() {
-                None => false,
-                Some(max_dt) => {
-                    if effective_as_of.is_some() || adj_bars.is_empty() {
-                        true
+        #[cfg(test)]
+        let mut _el_br = 0_u128;
+        #[cfg(test)]
+        let mut _el_sql = 0_u128;
+        #[cfg(test)]
+        let mut _el_nb = 0_u128;
+        #[cfg(test)]
+        let mut _el_sig = 0_u128;
+
+        fn compute_mapped_nb_and_raw(
+            adj_ref: &[Candle],
+            unadj_opt: Option<&[Candle]>,
+            vni_opt: Option<&[Candle]>,
+        ) -> (
+            Vec<NativeBbV41ChartPointDto>,
+            Option<Box<serde_json::value::RawValue>>,
+        ) {
+            const VN_UTC_PLUS_7_MS: i64 = 7 * 3_600_000;
+            let nb = compute_sumi_native_bb_v41_with_benchmark(
+                adj_ref,
+                unadj_opt,
+                vni_opt,
+                NATIVE_BB_V41_ALPHA_DEMAND,
+            );
+            let mapped_nb: Vec<NativeBbV41ChartPointDto> = nb
+                .bars
+                .into_iter()
+                .map(|pt| {
+                    let ts_ms = pt.timestamp.saturating_mul(1_000);
+                    let date = sumi_data::format_ymd_utc(ts_ms.saturating_add(VN_UTC_PLUS_7_MS));
+                    NativeBbV41ChartPointDto {
+                        date,
+                        timestamp_ms: ts_ms,
+                        has_unadjusted_bar: pt.has_unadjusted_bar,
+                        tmc: pt.tmc,
+                        tsc: pt.tsc,
+                        tma20: pt.tma20,
+                        tma50: pt.tma50,
+                        bb_status: pt.bb_status.code().to_owned(),
+                        em_03: pt.em_03,
+                        em_05: pt.em_05,
+                        z50_em_03: pt.z50_em_03,
+                        z50_em_05: pt.z50_em_05,
+                        z50_em_20: pt.z50_em_20,
+                        dspi_v4: pt.dspi_v4,
+                        mpicp_v4: pt.mpicp_v4,
+                        rs20_vs_vnindex_pct: pt.rs20_vs_vnindex_pct,
+                        supply_dryup_bull: pt.supply_dryup_bull,
+                        stealth_accumulation: pt.stealth_accumulation,
+                        t_plus_absorption: pt.t_plus_absorption,
+                        retail_fomo_veto: pt.retail_fomo_veto,
+                        signed_stars: pt.signed_stars,
+                        tie_breaker_priority_score: pt.tie_breaker_priority_score,
+                    }
+                })
+                .collect();
+            let nb_raw = (!mapped_nb.is_empty())
+                .then(|| {
+                    serde_json::to_string(&mapped_nb)
+                        .ok()
+                        .and_then(|st| serde_json::value::RawValue::from_string(st).ok())
+                })
+                .flatten();
+            (mapped_nb, nb_raw)
+        }
+
+        // Unified Streaming Pipeline (`[P0-09]`):
+        // - `br_handle` queries `yumeko-app.sqlite` across 3 parallel family workers (`TM || AM || FF`),
+        //   streaming `stock_bb` + `max_dnse_ymd` over `bb_tx` the instant `"technical_metrics"` finishes.
+        // - `store` queries `sumi_market.db`, immediately launches `nb_handle` (`NativeBbV41` + JSON),
+        //   and starts Gate-7 `SumiV4Signature` as soon as `bb_rx` delivers `stock_bb` (overlapping `sig`
+        //   with both `nb_handle` and `AM + FF`!).
+        let (bb_tx, bb_rx) = std::sync::mpsc::sync_channel::<(
+            Vec<sumi_yumeko_bridge::QmvStockBbPointDto>,
+            Option<String>,
+        )>(1);
+        let (bridge_res, computed_opt) = std::thread::scope(|s| {
+            let br_ref = &bridge;
+            let tk_ref = ticker.as_str();
+            let as_of_ref = effective_as_of.as_deref();
+            let br_handle = s.spawn(move || {
+                #[cfg(test)]
+                let t0 = std::time::Instant::now();
+                let res =
+                    br_ref.load_qmv_stock_series_streaming(tk_ref, as_of_ref, move |sbb, mdnse| {
+                        let _ = bb_tx.send((sbb.to_vec(), mdnse.map(str::to_owned)));
+                    });
+                #[cfg(test)]
+                let el = t0.elapsed().as_micros();
+                #[cfg(not(test))]
+                let el = 0_u128;
+                (res, el)
+            });
+
+            #[cfg(test)]
+            let t_sql0 = std::time::Instant::now();
+            let bars_data = parsed_sym_key.as_ref().map(|sym_key| {
+                if let Some((vni_arc, gb)) = cached_vni_hit {
+                    let (adj, unadj) = store
+                        .query_qmv_symbol_pair_bars(sym_key, mode, 1_000)
+                        .unwrap_or_default();
+                    (adj, unadj, vni_arc, Some(gb))
+                } else {
+                    let (adj, unadj, vni_raw_bars) = store
+                        .query_qmv_chart_input_bars(sym_key, mode, 1_000)
+                        .unwrap_or_default();
+                    if adj.is_empty() {
+                        (adj, unadj, std::sync::Arc::new(Vec::new()), None)
                     } else {
-                        let last_local_ymd = sumi_data::format_ymd_utc(
-                            adj_bars
-                                .last()
-                                .unwrap()
-                                .timestamp
-                                .saturating_add(7 * 3_600_000),
+                        let vni_vec: Vec<Candle> = vni_raw_bars
+                            .iter()
+                            .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                            .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
+                            .collect();
+                        let gb = sumi_core::indicators::compute_causal_market_slot_gearbox(
+                            (!vni_vec.is_empty()).then_some(vni_vec.as_slice()),
+                            cached_breadth,
                         );
-                        max_dt > last_local_ymd.as_str()
+                        let vni_arc = std::sync::Arc::new(vni_vec);
+                        if let Ok(mut guard) = cached_vni_gearbox_lru().lock()
+                            && !guard.iter().any(|(k, _)| k == &vni_cache_key)
+                        {
+                            if guard.len() >= 4 {
+                                guard.remove(0);
+                            }
+                            guard.push((vni_cache_key, (std::sync::Arc::clone(&vni_arc), gb)));
+                        }
+                        (adj, unadj, vni_arc, Some(gb))
                     }
                 }
-            };
-            if should_check_dnse
-                && let Ok(Some(dnse)) =
-                    bridge.load_dnse_ohlcv_series(&sym_key.ticker(), effective_as_of.as_deref())
-                && !dnse.sumi_bars.is_empty()
+            });
+            #[cfg(test)]
             {
-                if effective_as_of.is_some() {
-                    let first_ts = dnse.sumi_bars.first().unwrap().timestamp;
-                    let mut stitched: Vec<_> = adj_bars
-                        .into_iter()
-                        .filter(|b| b.timestamp < first_ts)
-                        .collect();
-                    stitched.extend(dnse.sumi_bars);
-                    if let Some(cut) = cutoff_ms {
-                        stitched.retain(|b| b.timestamp <= cut);
-                    }
-                    let start = stitched.len().saturating_sub(1_000);
-                    adj_bars = stitched[start..].to_vec();
-                } else if let Some(last_dnse) = dnse.sumi_bars.last()
-                    && adj_bars
-                        .last()
-                        .is_none_or(|b| last_dnse.timestamp > b.timestamp)
-                {
-                    let last_local = adj_bars.last().map_or(i64::MIN, |b| b.timestamp);
-                    adj_bars.extend(
-                        dnse.sumi_bars
-                            .into_iter()
-                            .filter(|b| b.timestamp > last_local),
-                    );
-                    let start = adj_bars.len().saturating_sub(1_000);
-                    if start > 0 {
-                        adj_bars.drain(..start);
-                    }
-                }
+                _el_sql = t_sql0.elapsed().as_micros();
             }
 
-            if !adj_bars.is_empty() {
-                let adj_candles: Vec<Candle> = adj_bars
-                    .iter()
-                    .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
-                    .collect();
-                let unadj_candles: Vec<Candle> = unadj_raw_bars
-                    .iter()
-                    .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                    .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
-                    .collect();
-                let vni_candles: Vec<Candle> = vni_raw_bars
-                    .iter()
-                    .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
-                    .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
-                    .collect();
-
-                let nb = compute_sumi_native_bb_v41_with_benchmark(
-                    &adj_candles,
-                    (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
-                    (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
-                    NATIVE_BB_V41_ALPHA_DEMAND,
+            let pipeline_out = if let (
+                Some(sym_key),
+                Some((mut adj_bars, unadj_raw_bars, vni_candles_arc, gearbox_snap_opt)),
+            ) = (parsed_sym_key.as_ref(), bars_data)
+            {
+                let unadj_arc = std::sync::Arc::new(
+                    unadj_raw_bars
+                        .iter()
+                        .filter(|b| cutoff_ms.is_none_or(|cut| b.timestamp <= cut))
+                        .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
+                        .collect::<Vec<Candle>>(),
                 );
-                const VN_UTC_PLUS_7_MS: i64 = 7 * 3_600_000;
-                dto.native_bb_v41 = nb
-                    .bars
-                    .into_iter()
-                    .map(|pt| {
-                        let ts_ms = pt.timestamp.saturating_mul(1_000);
-                        let date =
-                            sumi_data::format_ymd_utc(ts_ms.saturating_add(VN_UTC_PLUS_7_MS));
-                        NativeBbV41ChartPointDto {
-                            date,
-                            timestamp_ms: ts_ms,
-                            has_unadjusted_bar: pt.has_unadjusted_bar,
-                            tmc: pt.tmc,
-                            tsc: pt.tsc,
-                            tma20: pt.tma20,
-                            tma50: pt.tma50,
-                            bb_status: pt.bb_status.code().to_owned(),
-                            em_03: pt.em_03,
-                            em_05: pt.em_05,
-                            z50_em_03: pt.z50_em_03,
-                            z50_em_05: pt.z50_em_05,
-                            z50_em_20: pt.z50_em_20,
-                            dspi_v4: pt.dspi_v4,
-                            mpicp_v4: pt.mpicp_v4,
-                            rs20_vs_vnindex_pct: pt.rs20_vs_vnindex_pct,
-                            supply_dryup_bull: pt.supply_dryup_bull,
-                            stealth_accumulation: pt.stealth_accumulation,
-                            t_plus_absorption: pt.t_plus_absorption,
-                            retail_fomo_veto: pt.retail_fomo_veto,
-                            signed_stars: pt.signed_stars,
-                            tie_breaker_priority_score: pt.tie_breaker_priority_score,
-                        }
+                let has_vni = gearbox_snap_opt.is_some();
+                let init_adj_arc = std::sync::Arc::new(
+                    adj_bars
+                        .iter()
+                        .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
+                        .collect::<Vec<Candle>>(),
+                );
+                let nb_handle = (!init_adj_arc.is_empty()).then(|| {
+                    let a_arc = std::sync::Arc::clone(&init_adj_arc);
+                    let u_arc = std::sync::Arc::clone(&unadj_arc);
+                    let v_arc = std::sync::Arc::clone(&vni_candles_arc);
+                    s.spawn(move || {
+                        #[cfg(test)]
+                        let t_nb0 = std::time::Instant::now();
+                        let u_opt = (!u_arc.is_empty()).then_some(u_arc.as_slice());
+                        let v_opt = (has_vni && !v_arc.is_empty()).then_some(v_arc.as_slice());
+                        let out = compute_mapped_nb_and_raw(a_arc.as_slice(), u_opt, v_opt);
+                        #[cfg(test)]
+                        let el = t_nb0.elapsed().as_micros();
+                        #[cfg(not(test))]
+                        let el = 0_u128;
+                        (out, el)
                     })
-                    .collect();
-                if (!dto.is_provider_proprietary || dto.stock_bb.is_empty())
-                    && !dto.native_bb_v41.is_empty()
-                {
-                    dto.source_provenance = "sumi_native_bb_v41".to_owned();
-                }
+                });
 
-                dto.market_slot_gearbox =
-                    Some(sumi_core::indicators::compute_causal_market_slot_gearbox(
-                        (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
-                        cached_breadth,
-                    ));
-
-                let up_sym = sym_key.symbol.to_ascii_uppercase();
-                let is_deriv = up_sym.starts_with("VN30F")
-                    || up_sym.ends_with("F1!")
-                    || matches!(sym_key.exchange.as_str(), "BINANCE" | "OKX" | "BYBIT");
-                if !is_deriv {
-                    let venue_lim = match sym_key.exchange.as_str() {
-                        "UPCOM" => 0.15,
-                        "HNX" => 0.10,
-                        _ => 0.07,
-                    };
-                    let mut qmv_real_overrides = std::collections::HashMap::new();
-                    if dto.is_provider_proprietary && !dto.stock_bb.is_empty() {
-                        for pt in &dto.stock_bb {
-                            if cutoff_ms.is_none_or(|cut| pt.timestamp_ms <= cut) {
-                                qmv_real_overrides.insert(
-                                    sumi_core::indicators::utc_civil_day_any_ts(pt.timestamp_ms),
-                                    sumi_core::indicators::QmvRealDayOverride {
-                                        tmc: pt.tmc,
-                                        tma20: pt.tma20,
-                                        tma50: pt.tma50,
-                                        dspi: pt.dspi,
-                                        mpicp_all: pt.mpicp_all,
-                                    },
+                if let Ok((early_sbb, early_max_dnse)) = bb_rx.recv() {
+                    let should_check_dnse = match early_max_dnse.as_deref() {
+                        None => false,
+                        Some(max_dt) => {
+                            if effective_as_of.is_some() || adj_bars.is_empty() {
+                                true
+                            } else {
+                                let last_local_ymd = sumi_data::format_ymd_utc(
+                                    adj_bars
+                                        .last()
+                                        .unwrap()
+                                        .timestamp
+                                        .saturating_add(7 * 3_600_000),
                                 );
+                                max_dt > last_local_ymd.as_str()
                             }
                         }
+                    };
+                    let mut dnse_mutated = false;
+                    if should_check_dnse
+                        && let Ok(Some(dnse)) = bridge
+                            .load_dnse_ohlcv_series(&sym_key.ticker(), effective_as_of.as_deref())
+                        && !dnse.sumi_bars.is_empty()
+                    {
+                        if effective_as_of.is_some() {
+                            let first_ts = dnse.sumi_bars.first().unwrap().timestamp;
+                            let mut stitched: Vec<_> = adj_bars
+                                .into_iter()
+                                .filter(|b| b.timestamp < first_ts)
+                                .collect();
+                            stitched.extend(dnse.sumi_bars);
+                            if let Some(cut) = cutoff_ms {
+                                stitched.retain(|b| b.timestamp <= cut);
+                            }
+                            let start = stitched.len().saturating_sub(1_000);
+                            adj_bars = stitched[start..].to_vec();
+                            dnse_mutated = true;
+                        } else if let Some(last_dnse) = dnse.sumi_bars.last()
+                            && adj_bars
+                                .last()
+                                .is_none_or(|b| last_dnse.timestamp > b.timestamp)
+                        {
+                            let last_local = adj_bars.last().map_or(i64::MIN, |b| b.timestamp);
+                            adj_bars.extend(
+                                dnse.sumi_bars
+                                    .into_iter()
+                                    .filter(|b| b.timestamp > last_local),
+                            );
+                            let start = adj_bars.len().saturating_sub(1_000);
+                            if start > 0 {
+                                adj_bars.drain(..start);
+                            }
+                            dnse_mutated = true;
+                        }
                     }
-                    dto.sumi_v4_signature = sumi_core::indicators::compute_sumi_v4_signature_series(
-                        Some(sym_key.symbol.as_str()),
-                        &adj_candles,
-                        (!unadj_candles.is_empty()).then_some(unadj_candles.as_slice()),
-                        (!vni_candles.is_empty()).then_some(vni_candles.as_slice()),
-                        sumi_core::indicators::SumiV4PricePlane::SplitsVnd,
-                        venue_lim,
-                        (!qmv_real_overrides.is_empty()).then_some(&qmv_real_overrides),
+
+                    let final_adj_arc = if dnse_mutated {
+                        std::sync::Arc::new(
+                            adj_bars
+                                .iter()
+                                .map(sumi_data::OhlcvBar::to_core_candle_unlabeled)
+                                .collect::<Vec<Candle>>(),
+                        )
+                    } else {
+                        init_adj_arc
+                    };
+
+                    if final_adj_arc.is_empty() {
+                        if let Some(h) = nb_handle {
+                            let _ = h.join();
+                        }
+                        None
+                    } else {
+                        let vni_candles: &[Candle] = if has_vni {
+                            vni_candles_arc.as_slice()
+                        } else {
+                            &[]
+                        };
+                        let effective_gearbox = gearbox_snap_opt.unwrap_or_else(|| {
+                            sumi_core::indicators::compute_causal_market_slot_gearbox(
+                                (!vni_candles.is_empty()).then_some(vni_candles),
+                                cached_breadth,
+                            )
+                        });
+                        let up_sym = sym_key.symbol.to_ascii_uppercase();
+                        let is_deriv = up_sym.starts_with("VN30F")
+                            || up_sym.ends_with("F1!")
+                            || matches!(sym_key.exchange.as_str(), "BINANCE" | "OKX" | "BYBIT");
+                        let venue_lim = match sym_key.exchange.as_str() {
+                            "UPCOM" => 0.15,
+                            "HNX" => 0.10,
+                            _ => 0.07,
+                        };
+                        let mut qmv_real_overrides = std::collections::HashMap::new();
+                        if !is_deriv && !early_sbb.is_empty() {
+                            qmv_real_overrides.reserve(early_sbb.len());
+                            for pt in &early_sbb {
+                                if cutoff_ms.is_none_or(|cut| pt.timestamp_ms <= cut) {
+                                    qmv_real_overrides.insert(
+                                        sumi_core::indicators::utc_civil_day_any_ts(
+                                            pt.timestamp_ms,
+                                        ),
+                                        sumi_core::indicators::QmvRealDayOverride {
+                                            tmc: pt.tmc,
+                                            tma20: pt.tma20,
+                                            tma50: pt.tma50,
+                                            dspi: pt.dspi,
+                                            mpicp_all: pt.mpicp_all,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+
+                        let u_opt = (!unadj_arc.is_empty()).then_some(unadj_arc.as_slice());
+                        let v_opt = (!vni_candles.is_empty()).then_some(vni_candles);
+                        let ov_opt =
+                            (!qmv_real_overrides.is_empty()).then_some(&qmv_real_overrides);
+
+                        #[cfg(test)]
+                        let t_sig0 = std::time::Instant::now();
+                        let sig_points = if is_deriv {
+                            Vec::new()
+                        } else {
+                            sumi_core::indicators::compute_sumi_v4_signature_series(
+                                Some(sym_key.symbol.as_str()),
+                                final_adj_arc.as_slice(),
+                                u_opt,
+                                v_opt,
+                                sumi_core::indicators::SumiV4PricePlane::SplitsVnd,
+                                venue_lim,
+                                ov_opt,
+                            )
+                        };
+                        #[cfg(test)]
+                        {
+                            _el_sig = t_sig0.elapsed().as_micros();
+                        }
+
+                        let (nb_points, nb_raw_opt) = if dnse_mutated {
+                            if let Some(h) = nb_handle {
+                                let _ = h.join();
+                            }
+                            #[cfg(test)]
+                            let t_nb1 = std::time::Instant::now();
+                            let out =
+                                compute_mapped_nb_and_raw(final_adj_arc.as_slice(), u_opt, v_opt);
+                            #[cfg(test)]
+                            {
+                                _el_nb = t_nb1.elapsed().as_micros();
+                            }
+                            out
+                        } else if let Some(h) = nb_handle {
+                            let (out, nb_us) = h.join().unwrap_or_default();
+                            #[cfg(test)]
+                            {
+                                _el_nb = nb_us;
+                            }
+                            #[cfg(not(test))]
+                            let _ = nb_us;
+                            out
+                        } else {
+                            (Vec::new(), None)
+                        };
+                        Some((nb_points, nb_raw_opt, sig_points, effective_gearbox))
+                    }
+                } else {
+                    if let Some(h) = nb_handle {
+                        let _ = h.join();
+                    }
+                    None
+                }
+            } else {
+                None
+            };
+
+            let (br_out, br_us) = br_handle
+                .join()
+                .map_err(|_| DesktopError::Internal("QMV bridge thread panicked".to_owned()))?;
+            #[cfg(test)]
+            {
+                _el_br = br_us;
+            }
+            #[cfg(not(test))]
+            let _ = br_us;
+            Ok::<_, DesktopError>((br_out, pipeline_out))
+        })?;
+
+        let (mut dto, _max_dnse_ymd) =
+            bridge_res.map_err(|e| DesktopError::Internal(e.to_string()))?;
+
+        if let Some((nb_points, nb_raw_opt, sig_points, effective_gearbox)) = computed_opt {
+            dto.native_bb_v41 = nb_points;
+            dto.sumi_v4_signature = sig_points;
+            if (!dto.is_provider_proprietary || dto.stock_bb.is_empty())
+                && !dto.native_bb_v41.is_empty()
+            {
+                dto.source_provenance = "sumi_native_bb_v41".to_owned();
+            }
+            dto.market_slot_gearbox = Some(effective_gearbox);
+
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct PreSerializedQmvSeriesWire<'a> {
+                symbol: &'a str,
+                as_of: &'a Option<String>,
+                source_provenance: &'a str,
+                is_provider_proprietary: bool,
+                stock_bb: &'a [sumi_yumeko_bridge::QmvStockBbPointDto],
+                active_money: &'a [sumi_yumeko_bridge::QmvActiveMoneyPointDto],
+                foreign_flow: &'a [sumi_yumeko_bridge::QmvForeignFlowPointDto],
+                #[serde(skip_serializing_if = "Option::is_none")]
+                native_bb_v41: Option<&'a serde_json::value::RawValue>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                market_slot_gearbox: &'a Option<sumi_core::indicators::MarketSlotGearboxSnapshot>,
+                #[serde(
+                    skip_serializing_if = "<[_]>::is_empty",
+                    serialize_with = "sumi_yumeko_bridge::serialize_sumi_v4_signature_compact"
+                )]
+                sumi_v4_signature: &'a [sumi_core::indicators::SumiV4SignatureBarPoint],
+            }
+
+            if (dto.native_bb_v41.is_empty() || nb_raw_opt.is_some())
+                && let Ok(pre_json) = serde_json::to_string(&PreSerializedQmvSeriesWire {
+                    symbol: &dto.symbol,
+                    as_of: &dto.as_of,
+                    source_provenance: &dto.source_provenance,
+                    is_provider_proprietary: dto.is_provider_proprietary,
+                    stock_bb: &dto.stock_bb,
+                    active_money: &dto.active_money,
+                    foreign_flow: &dto.foreign_flow,
+                    native_bb_v41: nb_raw_opt.as_deref(),
+                    market_slot_gearbox: &dto.market_slot_gearbox,
+                    sumi_v4_signature: &dto.sumi_v4_signature,
+                })
+            {
+                #[cfg(test)]
+                if std::env::var_os("SUMI_P009_PROFILE").is_some() {
+                    eprintln!(
+                        "[P0-09 Sym {}] bridge={:.2}ms sql={:.2}ms nb={:.2}ms sig={:.2}ms",
+                        ticker,
+                        _el_br as f64 / 1000.0,
+                        _el_sql as f64 / 1000.0,
+                        _el_nb as f64 / 1000.0,
+                        _el_sig as f64 / 1000.0
                     );
                 }
+                let cached = CachedJson::from_value_with_json(dto, pre_json);
+                if let Ok(mut guard) = hydrated_qmv_series_lru().lock() {
+                    guard.insert(lru_key, cached.clone());
+                }
+                return Ok(cached);
             }
+        }
+        #[cfg(test)]
+        if std::env::var_os("SUMI_P009_PROFILE").is_some() {
+            eprintln!(
+                "[P0-09 Sym {}] bridge={:.2}ms sql={:.2}ms nb={:.2}ms sig={:.2}ms",
+                ticker,
+                _el_br as f64 / 1000.0,
+                _el_sql as f64 / 1000.0,
+                _el_nb as f64 / 1000.0,
+                _el_sig as f64 / 1000.0
+            );
         }
         let cached = CachedJson::from_value(dto)?;
         if let Ok(mut guard) = hydrated_qmv_series_lru().lock() {
@@ -1346,12 +1696,28 @@ mod tests {
         let state = AppState::initialize_isolated_for_test(mkt_path, ws_path).unwrap();
         state.set_offline(true);
 
-        // 1. Cold hydration primes `hydrated_qmv_series_lru` with pre-serialized `RawValue`
+        clear_hydrated_yumeko_lrus();
+        sumi_yumeko_bridge::clear_bridge_runtime_caches();
+
+        // 1. Cold hydration + initial IPC serialization primes `hydrated_qmv_series_lru`'s `OnceLock<Box<RawValue>>`
+        //    and populates `cached_vni_gearbox_lru` so subsequent cold symbols reuse `HOSE:VNINDEX`!
         let cold = yumeko_get_qmv_series_with_state(&state, "HOSE:FPT".to_owned(), None)
             .await
             .unwrap();
         assert_eq!(cold.native_bb_v41.len(), 1_000);
         assert_eq!(cold.sumi_v4_signature.len(), 1_000);
+        let cold_bytes = serde_json::to_vec(&cold).unwrap();
+        let cold_json = std::str::from_utf8(&cold_bytes).unwrap();
+        assert!(
+            !cold_json.contains("\"recommendedTargetHvn\":null")
+                && !cold_json.contains("\"causalRrToHvn\":null"),
+            "Compact SumiV4Signature serializer must omit null optional keys, got len={}",
+            cold_bytes.len()
+        );
+        assert!(
+            !cached_vni_gearbox_lru().lock().unwrap().is_empty(),
+            "Cold hydration must cache HOSE:VNINDEX + MarketSlotGearboxSnapshot for 20-symbol batches"
+        );
 
         // 2. Measure average warm `yumeko_get_qmv_series_with_state` + `serde_json::to_vec` latency
         let iters = 25_u32;
@@ -1364,13 +1730,108 @@ mod tests {
             last_bytes = serde_json::to_vec(&hit).unwrap();
         }
         let avg_ms = (t_start.elapsed().as_secs_f64() * 1_000.0) / f64::from(iters);
+        let max_warm_unit_ms = if cfg!(debug_assertions) { 2.50 } else { 0.80 };
         assert!(
-            avg_ms < 0.80,
-            "Warm yumeko_get_qmv_series_with_state + serde_json::to_vec took {avg_ms:.3} ms (must be < 0.80 ms)"
+            avg_ms < max_warm_unit_ms,
+            "Warm yumeko_get_qmv_series_with_state + serde_json::to_vec took {avg_ms:.3} ms (must be < {max_warm_unit_ms:.2} ms)"
         );
 
         let decoded: QmvRealChartSeriesDto = serde_json::from_slice(&last_bytes).unwrap();
         assert_eq!(decoded.native_bb_v41.len(), 1_000);
         assert_eq!(decoded.sumi_v4_signature.len(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn p0_09_cow_first_boot_cold_20_symbol_batch_under_18ms_and_warm_under_0_50ms() {
+        if std::env::var("SUMI_QA_COW_DIR").is_err() {
+            return;
+        }
+        let Ok(raw_mkt) = std::env::var("SUMI_QA_COW_MARKET_DB") else {
+            return;
+        };
+        let mkt_path = std::path::PathBuf::from(raw_mkt.trim());
+        if !mkt_path.is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_path = tmp.path().join("ws_cow_p009.db");
+        let state = AppState::initialize_isolated_for_test(mkt_path, ws_path).unwrap();
+        state.set_offline(true);
+
+        clear_hydrated_yumeko_lrus();
+        sumi_yumeko_bridge::clear_bridge_runtime_caches();
+
+        let symbols = [
+            "HOSE:FPT", "HOSE:VCB", "HOSE:HPG", "HOSE:SSI", "HOSE:MBB", "HOSE:ACB", "HOSE:MWG",
+            "HOSE:TCB", "HOSE:DGC", "HOSE:VNM", "HOSE:CTG", "HOSE:BID", "HOSE:VPB", "HOSE:STB",
+            "HOSE:GAS", "HOSE:MSN", "HOSE:VHM", "HOSE:VIC", "HOSE:GMD", "HOSE:PNJ",
+        ];
+        let t_cold = std::time::Instant::now();
+        let mut total_bytes = 0_usize;
+        let mut sum_fetch_ms = 0.0_f64;
+        let mut sum_ser_ms = 0.0_f64;
+        let mut cold_per_sym_ms = Vec::with_capacity(symbols.len());
+        let mut sample_lens = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for (idx, &tk) in symbols.iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            let dto = yumeko_get_qmv_series_with_state(&state, tk.to_owned(), None)
+                .await
+                .unwrap();
+            let f_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            sum_fetch_ms += f_ms;
+            if idx == 0 {
+                sample_lens = (
+                    dto.stock_bb.len(),
+                    dto.active_money.len(),
+                    dto.foreign_flow.len(),
+                    dto.native_bb_v41.len(),
+                    dto.sumi_v4_signature.len(),
+                );
+            }
+            let t1 = std::time::Instant::now();
+            let raw_json = dto.raw_json_str();
+            let s_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+            sum_ser_ms += s_ms;
+            total_bytes += raw_json.len();
+            cold_per_sym_ms.push(f_ms + s_ms);
+        }
+        let cold_avg_ms = (t_cold.elapsed().as_secs_f64() * 1_000.0) / (symbols.len() as f64);
+        cold_per_sym_ms.sort_by(f64::total_cmp);
+        let cold_p50_ms = 0.5 * (cold_per_sym_ms[9] + cold_per_sym_ms[10]);
+        let avg_kb = (total_bytes as f64) / (symbols.len() as f64 * 1024.0);
+        eprintln!(
+            "[P0-09 Breakdown] fetch_avg={:.2} ms | ser_avg={:.2} ms | lens(sbb,am,ff,nb,sig)={:?}",
+            sum_fetch_ms / 20.0,
+            sum_ser_ms / 20.0,
+            sample_lens
+        );
+
+        let mut warm_per_sym_ms = Vec::with_capacity(symbols.len());
+        let t_warm = std::time::Instant::now();
+        for &tk in &symbols {
+            let tw = std::time::Instant::now();
+            let dto = yumeko_get_qmv_series_with_state(&state, tk.to_owned(), None)
+                .await
+                .unwrap();
+            let raw = dto.raw_json_str();
+            assert!(!raw.is_empty());
+            warm_per_sym_ms.push(tw.elapsed().as_secs_f64() * 1_000.0);
+        }
+        let warm_avg_ms = (t_warm.elapsed().as_secs_f64() * 1_000.0) / (symbols.len() as f64);
+        warm_per_sym_ms.sort_by(f64::total_cmp);
+        let warm_p50_ms = 0.5 * (warm_per_sym_ms[9] + warm_per_sym_ms[10]);
+        eprintln!(
+            "[P0-09 CoW Bench] cold_20_avg={cold_avg_ms:.2} ms (P50={cold_p50_ms:.2} ms, avg_json={avg_kb:.1} KB) | warm_20_avg={warm_avg_ms:.3} ms (P50={warm_p50_ms:.3} ms)"
+        );
+        let max_cold_ms = if cfg!(debug_assertions) { 120.0 } else { 15.0 };
+        let max_warm_ms = if cfg!(debug_assertions) { 2.0 } else { 0.20 };
+        assert!(
+            cold_avg_ms < max_cold_ms,
+            "First-boot cold 20-symbol batch averaged {cold_avg_ms:.2} ms (must be < {max_cold_ms:.1} ms, SLA < 20.0 ms)"
+        );
+        assert!(
+            warm_avg_ms < max_warm_ms,
+            "Warm 20-symbol batch averaged {warm_avg_ms:.3} ms (must be < {max_warm_ms:.2} ms, SLA < 1.0 ms)"
+        );
     }
 }

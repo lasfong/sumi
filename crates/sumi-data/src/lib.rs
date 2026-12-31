@@ -84,7 +84,10 @@ pub use pit_bctc_importer::{
     splice_and_enrich_incremental_full_pit_bctc, splice_and_enrich_incremental_pit_bctc,
     sync_pit_bctc_online, write_full_pit_bctc_csv_and_manifest, write_pit_bctc_csv_and_manifest,
 };
-pub use pit_tier_cache::{PitUniverseTierCache, sector_group_for_sector, sqlite_family_mtime_ms};
+pub use pit_tier_cache::{
+    PitUniverseTierCache, clear_global_pit_tier_cache, sector_group_for_sector,
+    sqlite_family_mtime_ms,
+};
 pub use pit_valuation::{
     PitLiveValuationSnapshot, SourcedDailyBar, compute_clamped_ttm_minority_leakage_pct,
     compute_pit_split_adjusted_live_valuation, compute_pit_split_adjusted_live_valuations_batch,

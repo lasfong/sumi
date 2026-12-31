@@ -263,30 +263,69 @@ pub struct QmvForeignFlowPointDto {
     pub net_volume: Option<f64>,
 }
 
+#[inline]
+fn round_chart_f64_2(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn round_chart_f64_4(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 10_000.0).round() / 10_000.0
+    } else {
+        v
+    }
+}
+
+fn ser_round2<S: serde::Serializer>(val: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(round_chart_f64_2(*val))
+}
+
+fn ser_round4<S: serde::Serializer>(val: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(round_chart_f64_4(*val))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeBbV41ChartPointDto {
     pub date: String,
     pub timestamp_ms: i64,
     pub has_unadjusted_bar: bool,
+    #[serde(serialize_with = "ser_round2")]
     pub tmc: f64,
+    #[serde(serialize_with = "ser_round2")]
     pub tsc: f64,
+    #[serde(serialize_with = "ser_round2")]
     pub tma20: f64,
+    #[serde(serialize_with = "ser_round2")]
     pub tma50: f64,
     pub bb_status: String,
+    #[serde(serialize_with = "ser_round4")]
     pub em_03: f64,
+    #[serde(serialize_with = "ser_round4")]
     pub em_05: f64,
+    #[serde(serialize_with = "ser_round2")]
     pub z50_em_03: f64,
+    #[serde(serialize_with = "ser_round2")]
     pub z50_em_05: f64,
+    #[serde(serialize_with = "ser_round2")]
     pub z50_em_20: f64,
+    #[serde(serialize_with = "ser_round4")]
     pub dspi_v4: f64,
+    #[serde(serialize_with = "ser_round2")]
     pub mpicp_v4: f64,
+    #[serde(serialize_with = "ser_round2")]
     pub rs20_vs_vnindex_pct: f64,
     pub supply_dryup_bull: bool,
     pub stealth_accumulation: bool,
     pub t_plus_absorption: bool,
     pub retail_fomo_veto: bool,
     pub signed_stars: i8,
+    #[serde(serialize_with = "ser_round2")]
     pub tie_breaker_priority_score: f64,
 }
 
@@ -301,12 +340,220 @@ pub struct QmvRealChartSeriesDto {
     pub stock_bb: Vec<QmvStockBbPointDto>,
     pub active_money: Vec<QmvActiveMoneyPointDto>,
     pub foreign_flow: Vec<QmvForeignFlowPointDto>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_bb_v41: Vec<NativeBbV41ChartPointDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_slot_gearbox: Option<sumi_core::indicators::MarketSlotGearboxSnapshot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_sumi_v4_signature_compact",
+        deserialize_with = "deserialize_sumi_v4_signature_compact"
+    )]
     pub sumi_v4_signature: Vec<sumi_core::indicators::SumiV4SignatureBarPoint>,
+}
+
+fn is_buy_signal_none(v: &sumi_core::indicators::SumiV4BuySignalKind) -> bool {
+    *v == sumi_core::indicators::SumiV4BuySignalKind::None
+}
+
+fn is_exit_signal_none(v: &sumi_core::indicators::SumiV4ExitSignalKind) -> bool {
+    *v == sumi_core::indicators::SumiV4ExitSignalKind::None
+}
+
+pub fn serialize_sumi_v4_signature_compact<S: serde::Serializer>(
+    pts: &[sumi_core::indicators::SumiV4SignatureBarPoint],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SumiV4SignatureBarPointWire<'a> {
+        timestamp: i64,
+        bb_provenance: sumi_core::indicators::SumiV4BbProvenance,
+        bb_status: sumi_core::indicators::QmvBbStatus,
+        tmc: f64,
+        tma20: f64,
+        tma50: f64,
+        em_03: f64,
+        em_05: f64,
+        mpicp_v4: f64,
+        rs20_vs_vnindex_pct: f64,
+        priority_score: f64,
+        supply_dryup_bull: bool,
+        stealth_accumulation: bool,
+        retail_fomo_veto: bool,
+        tier1_flow_pass: bool,
+        #[serde(skip_serializing_if = "is_buy_signal_none")]
+        buy_signal: sumi_core::indicators::SumiV4BuySignalKind,
+        #[serde(skip_serializing_if = "is_exit_signal_none")]
+        exit_signal: sumi_core::indicators::SumiV4ExitSignalKind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        veto_reason: &'a Option<sumi_core::indicators::SumiV4VetoReason>,
+    }
+
+    let mut seq = serializer.serialize_seq(Some(pts.len()))?;
+    for p in pts {
+        seq.serialize_element(&SumiV4SignatureBarPointWire {
+            timestamp: p.timestamp,
+            bb_provenance: p.bb_provenance,
+            bb_status: p.bb_status,
+            tmc: round_chart_f64_4(p.tmc),
+            tma20: round_chart_f64_4(p.tma20),
+            tma50: round_chart_f64_4(p.tma50),
+            em_03: round_chart_f64_4(p.em_03),
+            em_05: round_chart_f64_4(p.em_05),
+            mpicp_v4: round_chart_f64_4(p.mpicp_v4),
+            rs20_vs_vnindex_pct: round_chart_f64_4(p.rs20_vs_vnindex_pct),
+            priority_score: round_chart_f64_4(p.priority_score),
+            supply_dryup_bull: p.supply_dryup_bull,
+            stealth_accumulation: p.stealth_accumulation,
+            retail_fomo_veto: p.retail_fomo_veto,
+            tier1_flow_pass: p.tier1_flow_pass,
+            buy_signal: p.buy_signal,
+            exit_signal: p.exit_signal,
+            veto_reason: &p.veto_reason,
+        })?;
+    }
+    seq.end()
+}
+
+fn deserialize_sumi_v4_signature_compact<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<sumi_core::indicators::SumiV4SignatureBarPoint>, D::Error> {
+    fn def_plane() -> sumi_core::indicators::SumiV4PricePlane {
+        sumi_core::indicators::SumiV4PricePlane::SplitsVnd
+    }
+    fn def_buy() -> sumi_core::indicators::SumiV4BuySignalKind {
+        sumi_core::indicators::SumiV4BuySignalKind::None
+    }
+    fn def_exit() -> sumi_core::indicators::SumiV4ExitSignalKind {
+        sumi_core::indicators::SumiV4ExitSignalKind::None
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SumiV4SignatureBarPointWireIn {
+        timestamp: i64,
+        #[serde(default = "def_plane")]
+        price_plane: sumi_core::indicators::SumiV4PricePlane,
+        bb_provenance: sumi_core::indicators::SumiV4BbProvenance,
+        bb_status: sumi_core::indicators::QmvBbStatus,
+        tmc: f64,
+        tma20: f64,
+        tma50: f64,
+        em_03: f64,
+        em_05: f64,
+        #[serde(default)]
+        dspi_v4: f64,
+        mpicp_v4: f64,
+        rs20_vs_vnindex_pct: f64,
+        priority_score: f64,
+        #[serde(default)]
+        supply_dryup_bull: bool,
+        #[serde(default)]
+        stealth_accumulation: bool,
+        #[serde(default)]
+        retail_fomo_veto: bool,
+        #[serde(default)]
+        tier1_flow_pass: bool,
+        #[serde(default)]
+        tier1_overall_pass: bool,
+        #[serde(default)]
+        sma50: Option<f64>,
+        #[serde(default)]
+        cycle_node: u8,
+        #[serde(default)]
+        flip_zone_price: Option<f64>,
+        #[serde(default)]
+        flip_zone_touches: u8,
+        #[serde(default)]
+        box20_support_low: Option<f64>,
+        #[serde(default)]
+        box55_resistance_high: Option<f64>,
+        #[serde(default)]
+        wave_two_thirds_stop: Option<f64>,
+        #[serde(default)]
+        vp60_valid: bool,
+        #[serde(default)]
+        vp60_val: Option<f64>,
+        #[serde(default)]
+        vp60_poc: Option<f64>,
+        #[serde(default)]
+        vp60_vah: Option<f64>,
+        #[serde(default)]
+        vp60_in_lvn_or_open_air: bool,
+        #[serde(default)]
+        vp60_next_hvn_above: Option<f64>,
+        #[serde(default)]
+        vp60_prior_touches_20d: u8,
+        #[serde(default = "def_buy")]
+        buy_signal: sumi_core::indicators::SumiV4BuySignalKind,
+        #[serde(default)]
+        qmv_webapp_signal_equiv: Option<u8>,
+        #[serde(default = "def_exit")]
+        exit_signal: sumi_core::indicators::SumiV4ExitSignalKind,
+        #[serde(default)]
+        veto_reason: Option<sumi_core::indicators::SumiV4VetoReason>,
+        #[serde(default)]
+        recommended_entry: f64,
+        #[serde(default)]
+        recommended_stop_loss: Option<f64>,
+        #[serde(default)]
+        recommended_target_hvn: Option<f64>,
+        #[serde(default)]
+        causal_rr_to_hvn: Option<f64>,
+    }
+
+    let wire: Vec<SumiV4SignatureBarPointWireIn> = Vec::deserialize(deserializer)?;
+    Ok(wire
+        .into_iter()
+        .map(|w| sumi_core::indicators::SumiV4SignatureBarPoint {
+            timestamp: w.timestamp,
+            price_plane: w.price_plane,
+            bb_provenance: w.bb_provenance,
+            bb_status: w.bb_status,
+            tmc: w.tmc,
+            tma20: w.tma20,
+            tma50: w.tma50,
+            em_03: w.em_03,
+            em_05: w.em_05,
+            dspi_v4: w.dspi_v4,
+            mpicp_v4: w.mpicp_v4,
+            rs20_vs_vnindex_pct: w.rs20_vs_vnindex_pct,
+            priority_score: w.priority_score,
+            supply_dryup_bull: w.supply_dryup_bull,
+            stealth_accumulation: w.stealth_accumulation,
+            retail_fomo_veto: w.retail_fomo_veto,
+            tier1_flow_pass: w.tier1_flow_pass,
+            tier1_overall_pass: w.tier1_overall_pass,
+            sma50: w.sma50,
+            cycle_node: w.cycle_node,
+            flip_zone_price: w.flip_zone_price,
+            flip_zone_touches: w.flip_zone_touches,
+            box20_support_low: w.box20_support_low,
+            box55_resistance_high: w.box55_resistance_high,
+            wave_two_thirds_stop: w.wave_two_thirds_stop,
+            vp60_valid: w.vp60_valid,
+            vp60_val: w.vp60_val,
+            vp60_poc: w.vp60_poc,
+            vp60_vah: w.vp60_vah,
+            vp60_in_lvn_or_open_air: w.vp60_in_lvn_or_open_air,
+            vp60_next_hvn_above: w.vp60_next_hvn_above,
+            vp60_prior_touches_20d: w.vp60_prior_touches_20d,
+            buy_signal: w.buy_signal,
+            qmv_webapp_signal_equiv: w
+                .qmv_webapp_signal_equiv
+                .or_else(|| w.buy_signal.qmv_webapp_signal_equiv()),
+            exit_signal: w.exit_signal,
+            veto_reason: w.veto_reason,
+            recommended_entry: w.recommended_entry,
+            recommended_stop_loss: w.recommended_stop_loss,
+            recommended_target_hvn: w.recommended_target_hvn,
+            causal_rr_to_hvn: w.causal_rr_to_hvn,
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,6 +714,13 @@ impl<V: Clone> BoundedBridgeLru<V> {
         self.order.push_back(key.clone());
         self.map.insert(key, val);
     }
+
+    fn clear_and_shrink(&mut self) {
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.map.clear();
+        self.map.shrink_to_fit();
+    }
 }
 
 fn topdown_context_lru() -> &'static Mutex<BoundedBridgeLru<TopDownSymbolContextDto>> {
@@ -481,6 +735,40 @@ fn qmv_series_lru() -> &'static Mutex<BoundedBridgeLru<CachedQmvSeriesEntry>> {
     CACHE.get_or_init(|| Mutex::new(BoundedBridgeLru::new(MAX_QMV_SERIES_LRU_ENTRIES)))
 }
 
+type BridgeWalStampCacheMap = HashMap<PathBuf, (std::time::Instant, SqliteFileWalStamp)>;
+
+fn bridge_wal_stamp_cache() -> &'static Mutex<BridgeWalStampCacheMap> {
+    static CACHE: OnceLock<Mutex<BridgeWalStampCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(8)))
+}
+
+/// Drops all pooled read-only `yumeko-app.sqlite` / `qmv-shared.sqlite` SQLite handles (freeing
+/// their SQLite page caches) and clears/shrinks all in-memory bridge LRUs before 16Y Sim (`[P0-08]`).
+pub fn clear_bridge_runtime_caches() {
+    if let Ok(mut guard) = readonly_conn_pool().lock() {
+        for (_, _, _, conn) in guard.iter() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    if let Ok(mut guard) = topdown_context_lru().lock() {
+        guard.clear_and_shrink();
+    }
+    if let Ok(mut guard) = qmv_series_lru().lock() {
+        guard.clear_and_shrink();
+    }
+    if let Ok(mut guard) = db_schema_catalog_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    if let Ok(mut guard) = bridge_wal_stamp_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    crate::corporate_safety::clear_corporate_safety_runtime_caches();
+}
+
 fn fnv1a_fold_bytes(mut acc: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         acc ^= u64::from(b);
@@ -490,6 +778,26 @@ fn fnv1a_fold_bytes(mut acc: u64, bytes: &[u8]) -> u64 {
 }
 
 fn compute_sqlite_file_wal_stamp(path: &Path) -> Option<SqliteFileWalStamp> {
+    if let Ok(guard) = bridge_wal_stamp_cache().lock()
+        && let Some((ts, cached)) = guard.get(path)
+        && ts.elapsed() <= std::time::Duration::from_millis(200)
+    {
+        return Some(cached.clone());
+    }
+    let computed = compute_sqlite_file_wal_stamp_uncached(path);
+    if let Some(ref st) = computed
+        && st.db_len >= MIN_POOLABLE_READONLY_DB_BYTES
+        && let Ok(mut guard) = bridge_wal_stamp_cache().lock()
+    {
+        if guard.len() >= 16 && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (std::time::Instant::now(), st.clone()));
+    }
+    computed
+}
+
+fn compute_sqlite_file_wal_stamp_uncached(path: &Path) -> Option<SqliteFileWalStamp> {
     let db_meta = fs::metadata(path).ok()?;
     if !db_meta.is_file() {
         return None;
@@ -598,7 +906,7 @@ struct DecodedRow {
 }
 
 const MIN_POOLABLE_READONLY_DB_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_POOLED_READONLY_CONNS: usize = 6;
+const MAX_POOLED_READONLY_CONNS: usize = 8;
 
 type PooledRoEntry = (PathBuf, u64, u64, Connection);
 
@@ -634,6 +942,36 @@ impl Drop for PooledReadOnlyConn {
 }
 
 fn checkout_pooled_readonly_sqlite(path: &Path) -> BridgeResult<Option<PooledReadOnlyConn>> {
+    if let Ok(guard) = bridge_wal_stamp_cache().lock()
+        && let Some((ts, st)) = guard.get(path)
+        && ts.elapsed() <= std::time::Duration::from_millis(200)
+    {
+        let canon = st.canonical_db_path.clone();
+        let db_len = st.db_len;
+        let wal_len = st.wal_len;
+        drop(guard);
+        if let Ok(mut pool_guard) = readonly_conn_pool().lock() {
+            if let Some(pos) = pool_guard
+                .iter()
+                .rposition(|(p, dl, wl, _)| *p == canon && *dl == db_len && *wl == wal_len)
+            {
+                let (_, _, _, conn) = pool_guard.swap_remove(pos);
+                return Ok(Some(PooledReadOnlyConn {
+                    conn: Some(conn),
+                    pool_meta: Some((canon, db_len, wal_len)),
+                }));
+            }
+            pool_guard.retain(|(p, dl, wl, _)| *p != canon || (*dl == db_len && *wl == wal_len));
+        }
+        let Some(conn) = open_strict_readonly_sqlite(path)? else {
+            return Ok(None);
+        };
+        return Ok(Some(PooledReadOnlyConn {
+            conn: Some(conn),
+            pool_meta: Some((canon, db_len, wal_len)),
+        }));
+    }
+
     let Ok(meta) = fs::metadata(path) else {
         return Ok(None);
     };
@@ -2156,14 +2494,199 @@ impl YumekoReadOnlyBridge {
         ticker_or_symbol: &str,
         as_of: Option<&str>,
     ) -> BridgeResult<(QmvRealChartSeriesDto, Option<String>)> {
+        self.load_qmv_stock_series_streaming(ticker_or_symbol, as_of, |_, _| {})
+    }
+
+    /// Streaming variant of [`Self::load_qmv_stock_series_and_max_dnse_ymd`] that invokes
+    /// `on_stock_bb_ready(&stock_bb, max_dnse_ymd)` as soon as `"technical_metrics"` finishes decoding
+    /// so `SumiV4Signature` can execute concurrently with `"active_money"` and `"foreign_flow"` (`[P0-09]`).
+    pub fn load_qmv_stock_series_streaming<F>(
+        &self,
+        ticker_or_symbol: &str,
+        as_of: Option<&str>,
+        on_stock_bb_ready: F,
+    ) -> BridgeResult<(QmvRealChartSeriesDto, Option<String>)>
+    where
+        F: FnOnce(&[QmvStockBbPointDto], Option<&str>),
+    {
+        let mut early_cb = Some(on_stock_bb_ready);
+        const MAX_COMPACT_NUMERIC_SLOTS: usize = 192;
+
+        struct JsonNumberSlot(f64);
+
+        impl<'de> serde::de::Deserialize<'de> for JsonNumberSlot {
+            fn deserialize<D: serde::de::Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
+                struct NumVisitor;
+                impl<'de> serde::de::Visitor<'de> for NumVisitor {
+                    type Value = JsonNumberSlot;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                        Ok(JsonNumberSlot(if v.is_finite() { v } else { f64::NAN }))
+                    }
+                    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                        Ok(JsonNumberSlot(v as f64))
+                    }
+                    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                        Ok(JsonNumberSlot(v as f64))
+                    }
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(JsonNumberSlot(f64::NAN))
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(JsonNumberSlot(f64::NAN))
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(JsonNumberSlot(f64::NAN))
+                    }
+                    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                        let t = s.trim().trim_end_matches('%').trim();
+                        if t.is_empty() {
+                            return Ok(JsonNumberSlot(f64::NAN));
+                        }
+                        if !t.contains(',') {
+                            return Ok(JsonNumberSlot(
+                                t.parse::<f64>()
+                                    .ok()
+                                    .filter(|n| n.is_finite())
+                                    .unwrap_or(f64::NAN),
+                            ));
+                        }
+                        let mut buf = [0u8; 48];
+                        let mut len = 0usize;
+                        for &b in t.as_bytes() {
+                            if b == b',' || b == b'%' {
+                                continue;
+                            }
+                            if len >= buf.len() {
+                                return Ok(JsonNumberSlot(f64::NAN));
+                            }
+                            buf[len] = b;
+                            len += 1;
+                        }
+                        let parsed = std::str::from_utf8(&buf[..len])
+                            .ok()
+                            .and_then(|clean| clean.parse::<f64>().ok())
+                            .filter(|n| n.is_finite())
+                            .unwrap_or(f64::NAN);
+                        Ok(JsonNumberSlot(parsed))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(JsonNumberSlot(f64::NAN))
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while map
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        Ok(JsonNumberSlot(f64::NAN))
+                    }
+                }
+                deserializer.deserialize_any(NumVisitor)
+            }
+        }
+
+        struct StackNumArray {
+            nums: [f64; MAX_COMPACT_NUMERIC_SLOTS],
+            len: usize,
+        }
+
+        impl Default for StackNumArray {
+            fn default() -> Self {
+                Self {
+                    nums: [f64::NAN; MAX_COMPACT_NUMERIC_SLOTS],
+                    len: 0,
+                }
+            }
+        }
+
+        impl<'de> serde::de::Deserialize<'de> for StackNumArray {
+            fn deserialize<D: serde::de::Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
+                struct ArrVisitor;
+                impl<'de> serde::de::Visitor<'de> for ArrVisitor {
+                    type Value = StackNumArray;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("JSON array of values")
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut out = StackNumArray::default();
+                        while out.len < MAX_COMPACT_NUMERIC_SLOTS {
+                            let Some(slot) = seq.next_element::<JsonNumberSlot>()? else {
+                                return Ok(out);
+                            };
+                            out.nums[out.len] = slot.0;
+                            out.len += 1;
+                        }
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(out)
+                    }
+                }
+                deserializer.deserialize_seq(ArrVisitor)
+            }
+        }
+
+        #[derive(Default)]
+        struct StackMissingMask([u64; 4]);
+
+        impl StackMissingMask {
+            #[inline]
+            fn contains(&self, idx: usize) -> bool {
+                let word = idx >> 6;
+                word < 4 && ((self.0[word] >> (idx & 63)) & 1) != 0
+            }
+        }
+
+        impl<'de> serde::de::Deserialize<'de> for StackMissingMask {
+            fn deserialize<D: serde::de::Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
+                struct MaskVisitor;
+                impl<'de> serde::de::Visitor<'de> for MaskVisitor {
+                    type Value = StackMissingMask;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("missing_fields index array")
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut mask = StackMissingMask::default();
+                        while let Some(idx) = seq.next_element::<usize>()? {
+                            let word = idx >> 6;
+                            if word < 4 {
+                                mask.0[word] |= 1_u64 << (idx & 63);
+                            }
+                        }
+                        Ok(mask)
+                    }
+                }
+                deserializer.deserialize_seq(MaskVisitor)
+            }
+        }
+
         #[derive(Deserialize)]
         struct RawCompactBody<'a> {
-            #[serde(default, borrow)]
-            content_date: Option<&'a str>,
             #[serde(default)]
-            values: Vec<Value>,
+            content_date: Option<std::borrow::Cow<'a, str>>,
             #[serde(default)]
-            missing_fields: Vec<usize>,
+            values: StackNumArray,
+            #[serde(default)]
+            missing_fields: StackMissingMask,
         }
 
         #[derive(Clone, Copy)]
@@ -2218,6 +2741,9 @@ impl YumekoReadOnlyBridge {
         if let Ok(mut guard) = qmv_series_lru().lock()
             && let Some(hit) = guard.get(&lru_key)
         {
+            if let Some(cb) = early_cb.take() {
+                cb(&hit.0.stock_bb, hit.1.as_deref());
+            }
             return Ok(hit);
         }
 
@@ -2239,39 +2765,15 @@ impl YumekoReadOnlyBridge {
             if let Ok(mut guard) = qmv_series_lru().lock() {
                 guard.insert(lru_key, pair.clone());
             }
+            if let Some(cb) = early_cb.take() {
+                cb(&[], None);
+            }
             return Ok(pair);
         }
 
-        let max_dnse_ymd: Option<String> = primary_conn.as_deref().and_then(|pconn| {
-            if !table_exists(pconn, "dnse_mcp_observations").unwrap_or(false) {
-                return None;
-            }
-            let sym_vars = canonical_symbol_sql_variants(&sym);
-            let mut max_stmt = pconn
-                .prepare_cached(
-                    "SELECT MAX(COALESCE(as_of, '9999-99-99'))
-                     FROM dnse_mcp_observations
-                     WHERE tool_name = 'price_get_history'
-                       AND symbol IN (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .ok()?;
-            max_stmt
-                .query_row(
-                    params![
-                        &sym_vars[0],
-                        &sym_vars[1],
-                        &sym_vars[2],
-                        &sym_vars[3],
-                        &sym_vars[4],
-                        &sym_vars[5],
-                    ],
-                    |r| r.get::<_, Option<String>>(0),
-                )
-                .ok()
-                .flatten()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        });
+        let max_dnse_ymd: Option<String> = primary_conn
+            .as_deref()
+            .and_then(|pconn| lookup_cached_max_dnse_ymd(pconn, &sym));
 
         let as_of_ref = as_of_clean.as_deref();
         let unit = if crate::contract::is_index_or_futures_symbol(&sym) {
@@ -2310,56 +2812,112 @@ impl YumekoReadOnlyBridge {
                         uniq_vars.push(ev.as_str());
                     }
                 }
+                let is_final_conn = shared_conn.is_none()
+                    || primary_conn
+                        .as_deref()
+                        .is_some_and(|pc| std::ptr::eq(conn, pc));
                 let rid_sql = if as_of_ref.is_some() {
-                    "SELECT MAX(rowid) FROM qmv_compact_rows
+                    "SELECT rowid, content_date FROM qmv_compact_rows
                      WHERE owner = ?1 AND family = ?2 AND entity = ?3
-                       AND (content_date IS NULL OR content_date <= ?4)
-                     GROUP BY content_date ORDER BY content_date DESC LIMIT 260"
+                       AND content_date IS NOT NULL AND content_date <= ?4
+                     ORDER BY content_date DESC, rowid DESC"
                 } else {
-                    "SELECT MAX(rowid) FROM qmv_compact_rows
+                    "SELECT rowid, content_date FROM qmv_compact_rows
                      WHERE owner = ?1 AND family = ?2 AND entity = ?3
-                     GROUP BY content_date ORDER BY content_date DESC LIMIT 260"
+                       AND content_date IS NOT NULL
+                     ORDER BY content_date DESC, rowid DESC"
                 };
-                let mut exists_stmt = conn.prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM qmv_compact_rows WHERE owner = ?1 AND family = ?2 AND entity = ?3 LIMIT 1)",
-                )?;
-                let mut rid_stmt = conn.prepare_cached(rid_sql)?;
-                let mut all_rids: Vec<i64> = Vec::with_capacity(512);
-                for fam in [
-                    "technical_metrics",
-                    "active_money",
-                    "foreign_flow",
-                    "symbol_foreign_flow_current",
-                ] {
+                const NULL_DATE_RID_SQL: &str = "SELECT rowid FROM qmv_compact_rows
+                     WHERE owner = ?1 AND family = ?2 AND entity = ?3
+                       AND content_date IS NULL
+                     ORDER BY rowid DESC LIMIT 260";
+                enum FfDateFilter<'a> {
+                    None,
+                    Record(&'a mut HashSet<String>),
+                    Skip(&'a HashSet<String>),
+                }
+                fn collect_top_260<F>(
+                    rows: rusqlite::MappedRows<'_, F>,
+                    dst: &mut Vec<i64>,
+                    mut ff_filter: FfDateFilter<'_>,
+                ) -> bool
+                where
+                    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<(i64, String)>,
+                {
+                    let mut prev_dt = String::new();
+                    let mut distinct = 0_usize;
+                    let mut matched_any = false;
+                    for (rid, cdate) in rows.flatten() {
+                        matched_any = true;
+                        if cdate == prev_dt {
+                            continue;
+                        }
+                        prev_dt = cdate.clone();
+                        distinct += 1;
+                        match ff_filter {
+                            FfDateFilter::None => dst.push(rid),
+                            FfDateFilter::Record(ref mut rec) => {
+                                rec.insert(cdate);
+                                dst.push(rid);
+                            }
+                            FfDateFilter::Skip(sk) => {
+                                if !sk.contains(&cdate) {
+                                    dst.push(rid);
+                                }
+                            }
+                        }
+                        if distinct >= 260 {
+                            break;
+                        }
+                    }
+                    matched_any
+                }
+                let collect_family_rids = |c: &Connection,
+                                           fam: &str,
+                                           mut sff_dates_rec: Option<&mut HashSet<String>>,
+                                           sff_dates_skip: Option<&HashSet<String>>,
+                                           dst: &mut Vec<i64>|
+                 -> BridgeResult<()> {
+                    let mut rid_stmt = c.prepare_cached(rid_sql)?;
+                    let mut null_date_stmt = c.prepare_cached(NULL_DATE_RID_SQL)?;
                     for own in &owners {
                         for &ev in &uniq_vars {
-                            if !exists_stmt
-                                .query_row(params![own, fam, ev], |r| r.get::<_, bool>(0))
-                                .unwrap_or(false)
-                            {
-                                continue;
-                            }
+                            let mode = if let Some(ref mut rec) = sff_dates_rec {
+                                FfDateFilter::Record(rec)
+                            } else if let Some(sk) = sff_dates_skip {
+                                FfDateFilter::Skip(sk)
+                            } else {
+                                FfDateFilter::None
+                            };
+                            let mut matched = false;
                             if let Some(cut) = as_of_ref {
                                 if let Ok(it) = rid_stmt
                                     .query_map(params![own, fam, ev, cut], |r| {
-                                        r.get::<_, Option<i64>>(0)
+                                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                                     })
                                 {
-                                    all_rids.extend(it.flatten().flatten());
+                                    matched = collect_top_260(it, dst, mode);
                                 }
-                            } else if let Ok(it) = rid_stmt
-                                .query_map(params![own, fam, ev], |r| r.get::<_, Option<i64>>(0))
+                            } else if let Ok(it) = rid_stmt.query_map(params![own, fam, ev], |r| {
+                                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                            }) {
+                                matched = collect_top_260(it, dst, mode);
+                            }
+                            if !matched
+                                && let Ok(null_it) = null_date_stmt
+                                    .query_map(params![own, fam, ev], |r| r.get::<_, i64>(0))
                             {
-                                all_rids.extend(it.flatten().flatten());
+                                let before_len = dst.len();
+                                dst.extend(null_it.flatten());
+                                matched = dst.len() > before_len;
+                            }
+                            if matched {
+                                break;
                             }
                         }
                     }
-                }
-                if all_rids.is_empty() {
-                    continue;
-                }
-                all_rids.sort_unstable();
-                all_rids.dedup();
+                    Ok(())
+                };
 
                 let mut schema_idx_cache: HashMap<String, CompactSchemaIndices> =
                     HashMap::with_capacity(8);
@@ -2397,142 +2955,164 @@ impl YumekoReadOnlyBridge {
                     }
                 };
 
-                let field_at =
-                    |vals: &[Value], missing: &[usize], idx_opt: Option<usize>| -> Option<f64> {
-                        let i = idx_opt?;
-                        if missing.contains(&i) {
-                            return None;
+                let field_at = |vals: &StackNumArray,
+                                missing: &StackMissingMask,
+                                idx_opt: Option<usize>|
+                 -> Option<f64> {
+                    let i = idx_opt?;
+                    if i >= vals.len || missing.contains(i) {
+                        return None;
+                    }
+                    let n = vals.nums[i];
+                    n.is_finite().then_some(n)
+                };
+
+                const RID_BATCH_64_SQL: &str = "SELECT rowid, family, content_date, schema_ref, body FROM qmv_compact_rows WHERE rowid IN (\
+                    ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,\
+                    ?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,\
+                    ?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,\
+                    ?49,?50,?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61,?62,?63,?64\
+                ) ORDER BY rowid ASC";
+                type RawQmvTuple = (String, Option<String>, String, String);
+                let fetch_rid_slice =
+                    |c: &Connection, rids: &[i64]| -> BridgeResult<Vec<RawQmvTuple>> {
+                        if rids.is_empty() {
+                            return Ok(Vec::new());
                         }
-                        let v = vals.get(i)?;
-                        if let Some(n) = v.as_f64() {
-                            return n.is_finite().then_some(n);
-                        }
-                        if let Some(s) = v.as_str() {
-                            let clean = s.trim().replace([',', '%'], "");
-                            if let Ok(n) = clean.parse::<f64>()
-                                && n.is_finite()
-                            {
-                                return Some(n);
+                        let mut stmt = c.prepare_cached(RID_BATCH_64_SQL)?;
+                        let mut padded_ids = [0_i64; 64];
+                        let mut prev_rid = i64::MIN;
+                        let mut out = Vec::with_capacity(rids.len());
+                        for chunk in rids.chunks(64) {
+                            let pad = *chunk.last().unwrap_or(&0);
+                            for (slot, src) in padded_ids.iter_mut().enumerate() {
+                                *src = chunk.get(slot).copied().unwrap_or(pad);
+                            }
+                            let bvals: [&dyn rusqlite::ToSql; 64] =
+                                std::array::from_fn(|i| &padded_ids[i] as &dyn rusqlite::ToSql);
+                            let rows = stmt.query_map(bvals.as_slice(), |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, Option<String>>(2)?,
+                                    r.get::<_, String>(3)?,
+                                    r.get::<_, String>(4)?,
+                                ))
+                            })?;
+                            for (rid, fam, cdate_opt, sref, body_str) in rows.flatten() {
+                                if rid == prev_rid {
+                                    continue;
+                                }
+                                prev_rid = rid;
+                                out.push((fam, cdate_opt, sref, body_str));
                             }
                         }
-                        None
+                        Ok(out)
                     };
 
-                for chunk in all_rids.chunks(180) {
-                    let ph = (1..=chunk.len())
-                        .map(|i| format!("?{i}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let f_sql = format!(
-                        "SELECT family, content_date, schema_ref, body FROM qmv_compact_rows WHERE rowid IN ({ph}) ORDER BY rowid ASC"
-                    );
-                    let bvals: Vec<&dyn rusqlite::ToSql> =
-                        chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-                    let mut f_stmt = conn.prepare(&f_sql)?;
-                    let rows = f_stmt.query_map(bvals.as_slice(), |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    })?;
-                    for (fam, cdate_opt, sref, body_str) in rows.flatten() {
-                        let sc = if let Some(&cached_sc) = schema_idx_cache.get(&sref) {
-                            cached_sc
-                        } else {
-                            let Some(fields) = cached_schemas.get(&sref) else {
+                let mut decode_batch_into_maps =
+                    |rows: Vec<RawQmvTuple>,
+                     sbb_map: &mut BTreeMap<String, QmvStockBbPointDto>,
+                     am_map: &mut BTreeMap<String, QmvActiveMoneyPointDto>,
+                     ff_map: &mut BTreeMap<String, QmvForeignFlowPointDto>| {
+                        for (fam, cdate_opt, sref, body_str) in rows {
+                            let sc = if let Some(&cached_sc) = schema_idx_cache.get(&sref) {
+                                cached_sc
+                            } else {
+                                let Some(fields) = cached_schemas.get(&sref) else {
+                                    continue;
+                                };
+                                let built_sc = build_schema_indices(fields);
+                                schema_idx_cache.insert(sref, built_sc);
+                                built_sc
+                            };
+                            let Ok(raw_body) =
+                                serde_json::from_str::<RawCompactBody<'_>>(&body_str)
+                            else {
                                 continue;
                             };
-                            let built_sc = build_schema_indices(fields);
-                            schema_idx_cache.insert(sref, built_sc);
-                            built_sc
-                        };
-                        let Ok(raw_body) = serde_json::from_str::<RawCompactBody<'_>>(&body_str)
-                        else {
-                            continue;
-                        };
-                        let date_raw = cdate_opt.as_deref().or(raw_body.content_date);
-                        let Some(date_str) = date_raw.and_then(normalize_iso_date) else {
-                            continue;
-                        };
-                        let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
-                            continue;
-                        };
-                        let vals = &raw_body.values;
-                        let missing = &raw_body.missing_fields;
-                        match fam.as_str() {
-                            "technical_metrics" => {
-                                let close_kvnd = field_at(vals, missing, sc.close);
-                                let sl_kvnd = field_at(vals, missing, sc.stop_loss);
-                                let tp1_kvnd = field_at(vals, missing, sc.tp1);
-                                let tp2_kvnd = field_at(vals, missing, sc.tp2);
-                                stock_bb_by_date.insert(
-                                    date_str.clone(),
-                                    QmvStockBbPointDto {
-                                        date: date_str,
-                                        timestamp_ms: ts_ms,
-                                        close_vnd: close_kvnd
-                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                                        tmc: field_at(vals, missing, sc.tmc),
-                                        tma20: field_at(vals, missing, sc.tma20),
-                                        tma50: field_at(vals, missing, sc.tma50),
-                                        dspi: field_at(vals, missing, sc.dspi),
-                                        dspi_ma5: field_at(vals, missing, sc.dspi_ma5),
-                                        dspi_ma20: field_at(vals, missing, sc.dspi_ma20),
-                                        mpicp_all: field_at(vals, missing, sc.mpicp_all),
-                                        mpicp_z: field_at(vals, missing, sc.mpicp_z),
-                                        dm: field_at(vals, missing, sc.dm),
-                                        ds: field_at(vals, missing, sc.ds),
-                                        stop_loss_vnd: sl_kvnd
-                                            .filter(|v| *v > 0.0)
-                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                                        tp1_vnd: tp1_kvnd
-                                            .filter(|v| *v > 0.0)
-                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                                        tp2_vnd: tp2_kvnd
-                                            .filter(|v| *v > 0.0)
-                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                                    },
-                                );
-                            }
-                            "active_money" => {
-                                let price_kvnd = field_at(vals, missing, sc.price);
-                                active_by_date.insert(
-                                    date_str.clone(),
-                                    QmvActiveMoneyPointDto {
-                                        date: date_str,
-                                        timestamp_ms: ts_ms,
-                                        price_vnd: price_kvnd
-                                            .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
-                                        shark: field_at(vals, missing, sc.shark),
-                                        wolf: field_at(vals, missing, sc.wolf),
-                                        sheep: field_at(vals, missing, sc.sheep),
-                                        trend_shark: field_at(vals, missing, sc.trend_shark),
-                                        trend_wolf: field_at(vals, missing, sc.trend_wolf),
-                                        trend_sheep: field_at(vals, missing, sc.trend_sheep),
-                                        volume: field_at(vals, missing, sc.vol),
-                                    },
-                                );
-                            }
-                            "foreign_flow" | "symbol_foreign_flow_current" => {
-                                let buy_val = field_at(vals, missing, sc.buy_val);
-                                let sell_val = field_at(vals, missing, sc.sell_val);
-                                let net_val = match (buy_val, sell_val) {
-                                    (Some(b), Some(s)) => Some(b - s),
-                                    _ => field_at(vals, missing, sc.tot_val),
-                                };
-                                let buy_vol = field_at(vals, missing, sc.buy_vol);
-                                let sell_vol = field_at(vals, missing, sc.sell_vol);
-                                let net_vol = match (buy_vol, sell_vol) {
-                                    (Some(b), Some(s)) => Some(b - s),
-                                    _ => field_at(vals, missing, sc.tot_vol),
-                                };
-                                let price_kvnd = field_at(vals, missing, sc.price);
-                                ff_by_date.insert(
-                                    date_str.clone(),
-                                    QmvForeignFlowPointDto {
-                                        date: date_str,
+                            let date_raw =
+                                cdate_opt.as_deref().or(raw_body.content_date.as_deref());
+                            let Some(date_str) = date_raw.and_then(normalize_iso_date) else {
+                                continue;
+                            };
+                            let Some(ts_ms) = iso_date_to_utc_ms(&date_str) else {
+                                continue;
+                            };
+                            let vals = &raw_body.values;
+                            let missing = &raw_body.missing_fields;
+                            match fam.as_str() {
+                                "technical_metrics" => {
+                                    let close_kvnd = field_at(vals, missing, sc.close);
+                                    let sl_kvnd = field_at(vals, missing, sc.stop_loss);
+                                    let tp1_kvnd = field_at(vals, missing, sc.tp1);
+                                    let tp2_kvnd = field_at(vals, missing, sc.tp2);
+                                    sbb_map.insert(
+                                        date_str.clone(),
+                                        QmvStockBbPointDto {
+                                            date: date_str,
+                                            timestamp_ms: ts_ms,
+                                            close_vnd: close_kvnd.map(|v| {
+                                                normalize_price_to_sumi_vnd(v, unit, &sym)
+                                            }),
+                                            tmc: field_at(vals, missing, sc.tmc),
+                                            tma20: field_at(vals, missing, sc.tma20),
+                                            tma50: field_at(vals, missing, sc.tma50),
+                                            dspi: field_at(vals, missing, sc.dspi),
+                                            dspi_ma5: field_at(vals, missing, sc.dspi_ma5),
+                                            dspi_ma20: field_at(vals, missing, sc.dspi_ma20),
+                                            mpicp_all: field_at(vals, missing, sc.mpicp_all),
+                                            mpicp_z: field_at(vals, missing, sc.mpicp_z),
+                                            dm: field_at(vals, missing, sc.dm),
+                                            ds: field_at(vals, missing, sc.ds),
+                                            stop_loss_vnd: sl_kvnd.filter(|v| *v > 0.0).map(|v| {
+                                                normalize_price_to_sumi_vnd(v, unit, &sym)
+                                            }),
+                                            tp1_vnd: tp1_kvnd.filter(|v| *v > 0.0).map(|v| {
+                                                normalize_price_to_sumi_vnd(v, unit, &sym)
+                                            }),
+                                            tp2_vnd: tp2_kvnd.filter(|v| *v > 0.0).map(|v| {
+                                                normalize_price_to_sumi_vnd(v, unit, &sym)
+                                            }),
+                                        },
+                                    );
+                                }
+                                "active_money" => {
+                                    let price_kvnd = field_at(vals, missing, sc.price);
+                                    am_map.insert(
+                                        date_str.clone(),
+                                        QmvActiveMoneyPointDto {
+                                            date: date_str,
+                                            timestamp_ms: ts_ms,
+                                            price_vnd: price_kvnd.map(|v| {
+                                                normalize_price_to_sumi_vnd(v, unit, &sym)
+                                            }),
+                                            shark: field_at(vals, missing, sc.shark),
+                                            wolf: field_at(vals, missing, sc.wolf),
+                                            sheep: field_at(vals, missing, sc.sheep),
+                                            trend_shark: field_at(vals, missing, sc.trend_shark),
+                                            trend_wolf: field_at(vals, missing, sc.trend_wolf),
+                                            trend_sheep: field_at(vals, missing, sc.trend_sheep),
+                                            volume: field_at(vals, missing, sc.vol),
+                                        },
+                                    );
+                                }
+                                "foreign_flow" | "symbol_foreign_flow_current" => {
+                                    let buy_val = field_at(vals, missing, sc.buy_val);
+                                    let sell_val = field_at(vals, missing, sc.sell_val);
+                                    let net_val = match (buy_val, sell_val) {
+                                        (Some(b), Some(s)) => Some(b - s),
+                                        _ => field_at(vals, missing, sc.tot_val),
+                                    };
+                                    let buy_vol = field_at(vals, missing, sc.buy_vol);
+                                    let sell_vol = field_at(vals, missing, sc.sell_vol);
+                                    let net_vol = match (buy_vol, sell_vol) {
+                                        (Some(b), Some(s)) => Some(b - s),
+                                        _ => field_at(vals, missing, sc.tot_vol),
+                                    };
+                                    let price_kvnd = field_at(vals, missing, sc.price);
+                                    let pt = QmvForeignFlowPointDto {
+                                        date: date_str.clone(),
                                         timestamp_ms: ts_ms,
                                         price_vnd: price_kvnd
                                             .map(|v| normalize_price_to_sumi_vnd(v, unit, &sym)),
@@ -2542,11 +3122,154 @@ impl YumekoReadOnlyBridge {
                                         buy_volume: buy_vol,
                                         sell_volume: sell_vol,
                                         net_volume: net_vol,
-                                    },
-                                );
+                                    };
+                                    if fam == "symbol_foreign_flow_current" {
+                                        ff_map.insert(date_str, pt);
+                                    } else {
+                                        ff_map.entry(date_str).or_insert(pt);
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
+                    };
+
+                let db_path_opt = conn
+                    .path()
+                    .filter(|s| !s.is_empty() && !s.starts_with(':'))
+                    .map(PathBuf::from);
+                if let Some(ref db_p_buf) = db_path_opt {
+                    let db_p = db_p_buf.as_path();
+                    let mut tm_rids = Vec::with_capacity(260);
+                    let (am_res, ff_res) = std::thread::scope(|sc| {
+                        let h_am = sc.spawn(|| -> BridgeResult<Vec<RawQmvTuple>> {
+                            let Some(c_am) = checkout_pooled_readonly_sqlite(db_p)? else {
+                                return Ok(Vec::new());
+                            };
+                            let mut am_rids = Vec::with_capacity(260);
+                            collect_family_rids(&c_am, "active_money", None, None, &mut am_rids)?;
+                            am_rids.sort_unstable();
+                            am_rids.dedup();
+                            fetch_rid_slice(&c_am, &am_rids)
+                        });
+                        let h_ff = sc.spawn(|| -> BridgeResult<Vec<RawQmvTuple>> {
+                            let Some(c_ff) = checkout_pooled_readonly_sqlite(db_p)? else {
+                                return Ok(Vec::new());
+                            };
+                            let mut ff_rids = Vec::with_capacity(320);
+                            let mut seen_sff = HashSet::with_capacity(128);
+                            collect_family_rids(
+                                &c_ff,
+                                "symbol_foreign_flow_current",
+                                Some(&mut seen_sff),
+                                None,
+                                &mut ff_rids,
+                            )?;
+                            collect_family_rids(
+                                &c_ff,
+                                "foreign_flow",
+                                None,
+                                Some(&seen_sff),
+                                &mut ff_rids,
+                            )?;
+                            ff_rids.sort_unstable();
+                            ff_rids.dedup();
+                            fetch_rid_slice(&c_ff, &ff_rids)
+                        });
+
+                        let tm_ok = collect_family_rids(
+                            conn,
+                            "technical_metrics",
+                            None,
+                            None,
+                            &mut tm_rids,
+                        );
+                        if tm_ok.is_ok() && !tm_rids.is_empty() {
+                            tm_rids.sort_unstable();
+                            tm_rids.dedup();
+                            let tm_rows = if tm_rids.len() > 96 {
+                                let mid = ((tm_rids.len() / 2 + 63) & !63).min(tm_rids.len());
+                                let (t0, t1) = tm_rids.split_at(mid);
+                                let h_tm2 = (!t1.is_empty()).then(|| {
+                                    sc.spawn(move || -> BridgeResult<Vec<RawQmvTuple>> {
+                                        let Some(c_tm2) = checkout_pooled_readonly_sqlite(db_p)?
+                                        else {
+                                            return Ok(Vec::new());
+                                        };
+                                        fetch_rid_slice(&c_tm2, t1)
+                                    })
+                                });
+                                let mut v0 = fetch_rid_slice(conn, t0).unwrap_or_default();
+                                if let Some(h2) = h_tm2
+                                    && let Ok(Ok(v1)) = h2.join()
+                                {
+                                    v0.extend(v1);
+                                }
+                                v0
+                            } else {
+                                fetch_rid_slice(conn, &tm_rids).unwrap_or_default()
+                            };
+                            decode_batch_into_maps(
+                                tm_rows,
+                                &mut stock_bb_by_date,
+                                &mut active_by_date,
+                                &mut ff_by_date,
+                            );
+                        }
+                        // Signal `stock_bb` readiness IMMEDIATELY while `h_am` and `h_ff` finish!
+                        if is_final_conn && let Some(cb) = early_cb.take() {
+                            let early_sbb: Vec<_> = stock_bb_by_date.values().cloned().collect();
+                            cb(&early_sbb, max_dnse_ymd.as_deref());
+                        }
+                        let r_am = h_am.join().ok().transpose();
+                        let r_ff = h_ff.join().ok().transpose();
+                        (r_am, r_ff)
+                    });
+                    if let Some(am_rows) = am_res? {
+                        decode_batch_into_maps(
+                            am_rows,
+                            &mut stock_bb_by_date,
+                            &mut active_by_date,
+                            &mut ff_by_date,
+                        );
+                    }
+                    if let Some(ff_rows) = ff_res? {
+                        decode_batch_into_maps(
+                            ff_rows,
+                            &mut stock_bb_by_date,
+                            &mut active_by_date,
+                            &mut ff_by_date,
+                        );
+                    }
+                } else {
+                    let mut all_rids = Vec::with_capacity(512);
+                    let mut seen_sff = HashSet::with_capacity(128);
+                    collect_family_rids(conn, "technical_metrics", None, None, &mut all_rids)?;
+                    collect_family_rids(conn, "active_money", None, None, &mut all_rids)?;
+                    collect_family_rids(
+                        conn,
+                        "symbol_foreign_flow_current",
+                        Some(&mut seen_sff),
+                        None,
+                        &mut all_rids,
+                    )?;
+                    collect_family_rids(
+                        conn,
+                        "foreign_flow",
+                        None,
+                        Some(&seen_sff),
+                        &mut all_rids,
+                    )?;
+                    if !all_rids.is_empty() {
+                        all_rids.sort_unstable();
+                        all_rids.dedup();
+                        let rows = fetch_rid_slice(conn, &all_rids)?;
+                        decode_batch_into_maps(
+                            rows,
+                            &mut stock_bb_by_date,
+                            &mut active_by_date,
+                            &mut ff_by_date,
+                        );
                     }
                 }
                 continue;
@@ -2777,6 +3500,9 @@ impl YumekoReadOnlyBridge {
             market_slot_gearbox: None,
             sumi_v4_signature: Vec::new(),
         };
+        if let Some(cb) = early_cb.take() {
+            cb(&built.stock_bb, max_dnse_ymd.as_deref());
+        }
         let built_pair = (built, max_dnse_ymd);
         if let Ok(mut guard) = qmv_series_lru().lock() {
             guard.insert(lru_key, built_pair.clone());
@@ -3501,6 +4227,74 @@ type DbMetaStamp = SqliteFileWalStamp;
 struct CachedDbSchemaCatalog {
     tables: Option<HashSet<String>>,
     columns_by_table: HashMap<String, HashSet<String>>,
+    legacy_qmv_signals_migrated: Option<bool>,
+    dnse_price_history_max_ymd_by_sym: HashMap<String, Option<String>>,
+}
+
+fn lookup_cached_max_dnse_ymd(conn: &Connection, sym: &str) -> Option<String> {
+    if !table_exists(conn, "dnse_mcp_observations").unwrap_or(false) {
+        return None;
+    }
+    let stamp_opt = conn_meta_stamp(conn);
+    if let Some(ref stamp) = stamp_opt
+        && let Ok(guard) = db_schema_catalog_cache().lock()
+        && let Some(cached) = guard
+            .get(stamp)
+            .and_then(|cat| cat.dnse_price_history_max_ymd_by_sym.get(sym))
+    {
+        return cached.clone();
+    }
+    let sym_vars = canonical_symbol_sql_variants(sym);
+    let mut null_stmt = conn
+        .prepare_cached(
+            "SELECT 1 FROM dnse_mcp_observations
+             WHERE tool_name = 'price_get_history' AND symbol = ?1 AND as_of IS NULL
+             LIMIT 1",
+        )
+        .ok();
+    let mut top_stmt = conn
+        .prepare_cached(
+            "SELECT as_of FROM dnse_mcp_observations
+             WHERE tool_name = 'price_get_history' AND symbol = ?1 AND as_of IS NOT NULL
+             ORDER BY as_of DESC LIMIT 1",
+        )
+        .ok();
+    let mut best: Option<String> = None;
+    for v in &sym_vars {
+        if v.is_empty() {
+            continue;
+        }
+        if let Some(ref mut ns) = null_stmt
+            && ns.query_row(params![v], |r| r.get::<_, i32>(0)).is_ok()
+        {
+            best = Some("9999-99-99".to_owned());
+            break;
+        }
+        if let Some(ref mut ts) = top_stmt
+            && let Ok(dt) = ts.query_row(params![v], |r| r.get::<_, String>(0))
+        {
+            let clean = dt.trim().to_owned();
+            if !clean.is_empty() && best.as_ref().is_none_or(|cur| clean > *cur) {
+                best = Some(clean);
+            }
+        }
+    }
+    if let Some(stamp) = stamp_opt
+        && let Ok(mut guard) = db_schema_catalog_cache().lock()
+    {
+        if !guard.contains_key(&stamp) && guard.len() >= 24 {
+            guard.clear();
+        }
+        let map = &mut guard
+            .entry(stamp)
+            .or_default()
+            .dnse_price_history_max_ymd_by_sym;
+        if map.len() >= 2_048 {
+            map.clear();
+        }
+        map.insert(sym.to_owned(), best.clone());
+    }
+    best
 }
 
 fn db_schema_catalog_cache() -> &'static Mutex<HashMap<DbMetaStamp, CachedDbSchemaCatalog>> {
@@ -4757,19 +5551,38 @@ fn parse_json_f64_or_decimal_str(v: Option<&Value>) -> Option<f64> {
 }
 
 fn conn_has_legacy_qmv_signals_migrated(conn: &Connection) -> bool {
-    if !table_exists(conn, "yr_knowledge_meta").unwrap_or(false) {
-        return false;
+    let stamp_opt = conn_meta_stamp(conn);
+    if let Some(ref stamp) = stamp_opt
+        && let Ok(guard) = db_schema_catalog_cache().lock()
+        && let Some(cached) = guard
+            .get(stamp)
+            .and_then(|cat| cat.legacy_qmv_signals_migrated)
+    {
+        return cached;
     }
-    conn.query_row(
-        "SELECT meta_value FROM yr_knowledge_meta WHERE meta_key = 'legacy_qmv_signals_migrated_v1'",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .is_some_and(|v| {
-        let t = v.trim();
-        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
-    })
+    let migrated = if !table_exists(conn, "yr_knowledge_meta").unwrap_or(false) {
+        false
+    } else {
+        conn.query_row(
+            "SELECT meta_value FROM yr_knowledge_meta WHERE meta_key = 'legacy_qmv_signals_migrated_v1'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+    };
+    if let Some(stamp) = stamp_opt
+        && let Ok(mut guard) = db_schema_catalog_cache().lock()
+    {
+        if !guard.contains_key(&stamp) && guard.len() >= 24 {
+            guard.clear();
+        }
+        guard.entry(stamp).or_default().legacy_qmv_signals_migrated = Some(migrated);
+    }
+    migrated
 }
 
 fn ymd_to_utc_day_start_ms(ymd: &str) -> Option<i64> {

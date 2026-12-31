@@ -19,6 +19,7 @@ import * as api from '../api/tauri'
 import { webFallbackApi } from '../api/webFallback'
 import {
   KLineViewport,
+  buildPaneIndicatorExtendDataAndSignature,
   computeSubPaneHeightBudget,
   shouldSuppressChartViewportKeydown,
 } from '../chart/KLineViewport'
@@ -97,6 +98,7 @@ import {
 } from '../components/modals/TradePlannerModal'
 import { BUILTIN_SUMI_V4_INDICATOR_TEMPLATES } from '../store/indicatorTemplatesCatalog'
 import {
+  computeRenderedSplitBottomDockHeight,
   defaultSplitBottomDockHeight,
   resolveEffectiveSplitBottomDockHeight,
 } from '../store/layoutGeometryPersistence'
@@ -2827,17 +2829,26 @@ describe('Sumi v4.6.0 Wave F — 0.0000% Split-Invariant FIN_PE/FIN_PB + priceEv
     expect(rescaledToRaw.points?.[0]?.value).toBeCloseTo(80_000, 6)
     expect(rescaledToRaw.points?.[1]?.value).toBeCloseTo(93_280 * (93_280 / 74_624), 6)
 
-    // 3. Responsive Split-Dock height (`<= 800px` screen height -> default & persisted non-resized clamped `208px`) + `>= 256px` (`> 20.1%` occupancy) `candle_pane` with 4 active sub-panes at `1280×760`
-    expect(defaultSplitBottomDockHeight(760)).toBe(208)
-    expect(defaultSplitBottomDockHeight(800)).toBe(208)
-    expect(defaultSplitBottomDockHeight(900)).toBe(276)
+    // 3. Responsive Split-Dock height (`[P1-04 + P1-01]`: `308px` Live `1280×760` for `>= 7` full `28px` Screener rows, `260px` Replay `1280×760`, `312px` Browser desktop, `276px` SSR) + `>= 256px` (`> 20.1%` occupancy) `candle_pane` with 4 active sub-panes at `1280×760`
+    expect(defaultSplitBottomDockHeight(760, false)).toBe(308)
+    expect(defaultSplitBottomDockHeight(760, true)).toBe(260)
+    expect(defaultSplitBottomDockHeight(900)).toBe(312)
     expect(
       resolveEffectiveSplitBottomDockHeight({
-        persistedOrCurrentHeight: 334,
+        persistedOrCurrentHeight: 312,
         viewportH: 760,
+        replayActive: false,
         userResizedInCurrentSession: false,
       }),
-    ).toBe(208)
+    ).toBe(312)
+    expect(
+      resolveEffectiveSplitBottomDockHeight({
+        persistedOrCurrentHeight: 312,
+        viewportH: 760,
+        replayActive: true,
+        userResizedInCurrentSession: false,
+      }),
+    ).toBe(260)
     expect(
       resolveEffectiveSplitBottomDockHeight({
         persistedOrCurrentHeight: 300,
@@ -2846,20 +2857,22 @@ describe('Sumi v4.6.0 Wave F — 0.0000% Split-Invariant FIN_PE/FIN_PB + priceEv
       }),
     ).toBe(300)
 
-    const splitReplay1280Budget = computeSubPaneHeightBudget({
-      containerHeight: 456,
-      isMultiPane: false,
-      subSpecs: [
-        { id: 'vol', visible: true, collapsed: false, paneHeightPx: 84 },
-        { id: 'flow', visible: true, collapsed: false, paneHeightPx: 84 },
-        { id: 'am', visible: true, collapsed: false, paneHeightPx: 84 },
-        { id: 'ff', visible: true, collapsed: false, paneHeightPx: 84 },
-      ],
-    })
-    expect(splitReplay1280Budget.estimatedCandleHeightPx).toBeGreaterThanOrEqual(256)
-    expect((777 * splitReplay1280Budget.estimatedCandleHeightPx) / (1280 * 760)).toBeGreaterThan(
-      0.204,
-    )
+    for (const containerH of [388, 404, 456]) {
+      const split1280Budget = computeSubPaneHeightBudget({
+        containerHeight: containerH,
+        isMultiPane: false,
+        subSpecs: [
+          { id: 'vol', visible: true, collapsed: false, paneHeightPx: 84 },
+          { id: 'flow', visible: true, collapsed: false, paneHeightPx: 84 },
+          { id: 'am', visible: true, collapsed: false, paneHeightPx: 84 },
+          { id: 'ff', visible: true, collapsed: false, paneHeightPx: 84 },
+        ],
+      })
+      expect(split1280Budget.estimatedCandleHeightPx).toBeGreaterThanOrEqual(256)
+      expect((777 * split1280Budget.estimatedCandleHeightPx) / (1280 * 760)).toBeGreaterThan(
+        0.204,
+      )
+    }
 
     // 4. `[NEW-P2-DOJO-02]` 100-lot `[100, 500]` quick-qty steps in Blind Dojo (`0` odd-lot `125 CP` errors!)
     expect(
@@ -2911,5 +2924,404 @@ describe('Sumi v4.6.0 Wave F — 0.0000% Split-Invariant FIN_PE/FIN_PB + priceEv
     expect(blindDojoBrokerHtml).toContain('>+100</button>')
     expect(blindDojoBrokerHtml).toContain('>+500</button>')
     expect(blindDojoBrokerHtml).not.toContain('>+25</button>')
+  })
+
+  it('[Wave G / All 7 Final Sign-Off Items] eliminates klinecharts FIN_PE array deep-merge tail bleed (SSI 4704 -> FPT 4699 -> VHM 2145), unclips Replay popover, accelerates 20x Replay incremental Sumi v4 calc, preserves >= 7 Screener rows & 640x380->1440x900 dock restore, and closes last sanitizer/toast/contrast edges', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const { sanitizeAgentMarkdownForDisplay } = await import(
+      '../utils/vietnameseDisplaySanitizer'
+    )
+
+    // 1. `[NEW-P0-FIN-MERGE-01]` Simulate `klinecharts@10.1.1` non-truncating recursive array merge across
+    //    `HOSE:SSI (4,704 bars) -> HOSE:FPT (4,699 bars) -> HOSE:VHM (2,145 bars)`
+    const klineNonTruncatingMerge = (
+      target: Record<string, unknown>,
+      source: Record<string, unknown>,
+    ): Record<string, unknown> => {
+      for (const [k, v] of Object.entries(source)) {
+        if (Array.isArray(v) && Array.isArray(target[k])) {
+          const dstArr = target[k] as unknown[]
+          for (let i = 0; i < v.length; i++) {
+            dstArr[i] = v[i]
+          }
+        } else if (
+          v &&
+          typeof v === 'object' &&
+          !Array.isArray(v) &&
+          target[k] &&
+          typeof target[k] === 'object' &&
+          !Array.isArray(target[k])
+        ) {
+          klineNonTruncatingMerge(target[k] as Record<string, unknown>, v as Record<string, unknown>)
+        } else {
+          target[k] = v
+        }
+      }
+      return target
+    }
+
+    const baseDayMs = Date.parse('2008-01-02T02:00:00Z')
+    const makeDailyBars = (len: number, endDateIndex: number, px: number) => {
+      const startIdx = endDateIndex - len + 1
+      return Array.from({ length: len }, (_, i) => ({
+        timestamp: baseDayMs + (startIdx + i) * 86_400_000,
+        open: px,
+        high: px * 1.01,
+        low: px * 0.99,
+        close: px,
+        volume: 1_000_000,
+      }))
+    }
+
+    const endDayIdx = 4703
+    const ssiBars = makeDailyBars(4704, endDayIdx, 28_000)
+    const fptBars = makeDailyBars(4699, endDayIdx, 132_000)
+    const vhmBars = makeDailyBars(2145, endDayIdx, 42_000)
+    const latestYmd = new Date(ssiBars[ssiBars.length - 1]!.timestamp + 7 * 3_600_000)
+      .toISOString()
+      .slice(0, 10)
+
+    const mockQuarter = (pe: number) => [
+      {
+        period: '2026-Q3',
+        contentDate: latestYmd,
+        priceEvalDate: latestYmd,
+        sourceFamily: 'sumi_pit_bctc',
+        pe,
+        pb: 1.8,
+        ps: null,
+        evEbitda: null,
+        eps: null,
+        bvps: null,
+        roe: 20,
+        roa: 10,
+        epsYoy: 15,
+        netMargin: 16,
+        debtToEquity: null,
+      },
+    ]
+    const makeFundaResp = (tk: string, sym: string, pe: number) => ({
+      ticker: tk,
+      symbol: sym,
+      exchange: 'HOSE',
+      source: 'sumi_pit_bctc',
+      sector: null,
+      industry: null,
+      marketCapBasic: null,
+      pe,
+      pb: 1.8,
+      ps: null,
+      evEbitda: null,
+      roe: 20,
+      roa: 10,
+      eps: null,
+      bvps: null,
+      debtToEquity: null,
+      totalRevenue: null,
+      totalSharesOutstanding: null,
+      earningsReleaseDate: null,
+      businessDescription: null,
+      quarterlyValuations: mockQuarter(pe),
+    })
+    setFundamentalsCache('HOSE:SSI', makeFundaResp('HOSE:SSI', 'SSI', 14.2))
+    setFundamentalsCache('HOSE:FPT', makeFundaResp('HOSE:FPT', 'FPT', 9.66))
+    setFundamentalsCache('HOSE:VHM', makeFundaResp('HOSE:VHM', 'VHM', 5.05))
+
+    const finSpec = {
+      id: 'ind_fin_pe',
+      name: 'FIN_PE',
+      paneId: 'pane_fin_pe',
+      isMain: false,
+      calcParams: [],
+      visible: true,
+    }
+    const buildFinExt = (tk: string, adjBars: typeof ssiBars) =>
+      buildPaneIndicatorExtendDataAndSignature({
+        spec: finSpec,
+        ticker: tk,
+        interval: '1D',
+        curAdj: 'none',
+        theme: 'dark',
+        isMultiPane: false,
+        isBlindPane: false,
+        replayCursorMs: null,
+        effectiveAsOf: null,
+        hasActivePositionOrPlan: false,
+        fallbackSlotGearbox: {
+          maxSlots: 4,
+          slotNavPct: 12.5,
+          maxEquityExposurePct: 50,
+          vniAboveSma20: true,
+          vniAboveSma50: true,
+          vnindexRv20Pct: 14,
+          pitBreadthAboveSma50Pct: 55,
+          breadthIsEstimated: false,
+        },
+        yumekoSeriesVersion: 1,
+        paneQmvNonce: 1,
+        fundamentalsVersion: 1,
+        effectiveKlineVisible: true,
+        adjustmentMode: 'none',
+        finAdj1DBars: adjBars,
+        finRaw1DBars: adjBars,
+        corpEvents: null,
+      }).extendData!
+
+    const liveMergedExt: Record<string, unknown> = {}
+    klineNonTruncatingMerge(liveMergedExt, buildFinExt('HOSE:SSI', ssiBars))
+    const ssiPts = finPeIndicator.calc(ssiBars, {
+      name: 'FIN_PE',
+      calcParams: [],
+      extendData: liveMergedExt,
+    } as never) as Array<{ val?: number }>
+    expect(ssiPts[ssiPts.length - 1]?.val).toBeCloseTo(14.2, 6)
+
+    klineNonTruncatingMerge(liveMergedExt, buildFinExt('HOSE:FPT', fptBars))
+    const fptPts = finPeIndicator.calc(fptBars, {
+      name: 'FIN_PE',
+      calcParams: [],
+      extendData: liveMergedExt,
+    } as never) as Array<{ val?: number }>
+    expect(fptPts[fptPts.length - 1]?.val).toBeCloseTo(9.66, 6)
+
+    klineNonTruncatingMerge(liveMergedExt, buildFinExt('HOSE:VHM', vhmBars))
+    const vhmPts = finPeIndicator.calc(vhmBars, {
+      name: 'FIN_PE',
+      calcParams: [],
+      extendData: liveMergedExt,
+    } as never) as Array<{ val?: number }>
+    expect(vhmPts[vhmPts.length - 1]?.val).toBeCloseTo(5.05, 6)
+
+    // 2. `[NEW-P1-REPLAY-POPOVER-CLIP-02]` `ReplayControlBar.tsx` places `replay-saved-sessions-popover`
+    //    outside `replay-active-control-bar` (`overflow-x-auto`) inside `overflow-visible` `stripOuterClass`
+    const replaySrc = fs.readFileSync(
+      path.resolve(__dirname, '../components/ReplayControlBar.tsx'),
+      'utf8',
+    )
+    expect(replaySrc).toContain('overflow-visible')
+    expect(replaySrc).toContain('data-testid="replay-saved-sessions-popover"')
+    expect(replaySrc).toContain('{renderSavedSessionsFloatingPopover(!isBlindDrillUnrevealed)}')
+
+    // 3. `[P1-13]` Incremental `800`-bar warmup tail-append in `registerAll` matches full-series `SumiV4PaChartPt` `100.0000%`
+    clearIndicatorCalcMemoCaches()
+    const wrappedPa = wrapIndicatorPresentationAdapter(sumiV4PaStructureIndicator)
+    const wrappedFlow = wrapIndicatorPresentationAdapter(sumiV4FlowPulseIndicator)
+    const longSeries = Array.from({ length: 1600 }, (_, i) => {
+      const base = 30_000 + Math.sin(i / 17) * 2_400 + i * 12
+      return {
+        timestamp: baseDayMs + i * 86_400_000,
+        open: base - 120,
+        high: base + 360,
+        low: base - 310,
+        close: base + (i % 3 === 0 ? 180 : -90),
+        volume: 1_200_000 + (i % 11) * 150_000,
+      }
+    })
+    const v4MockInd = {
+      id: 'v4_pa_test',
+      paneId: 'candle_pane',
+      calcParams: [],
+      extendData: { ticker: 'HOSE:FPT', interval: '1D', calcRev: 'latched_replay_rev' },
+    }
+    const v4FlowMockInd = {
+      id: 'v4_flow_test',
+      paneId: 'pane_sumi_v4_flow',
+      calcParams: [],
+      extendData: { ticker: 'HOSE:FPT', interval: '1D', calcRev: 'latched_replay_rev' },
+    }
+    const step0Bars = longSeries.slice(0, 1598)
+    const step1Bars = longSeries.slice(0, 1599)
+    const step2Bars = longSeries.slice(0, 1600)
+    wrappedPa.calc(step0Bars, v4MockInd as never)
+    wrappedFlow.calc(step0Bars, v4FlowMockInd as never)
+    wrappedPa.calc(step1Bars, v4MockInd as never)
+    const incPa = wrappedPa.calc(step2Bars, v4MockInd as never) as Array<{
+      sma50?: number
+      tmc: number
+      priorityScore: number
+      buySignal: string
+    }>
+    const incFlow = wrappedFlow.calc(step2Bars, v4FlowMockInd as never) as Array<{
+      tmc: number
+      priorityScore: number
+    }>
+
+    clearIndicatorCalcMemoCaches()
+    const fullPa = wrappedPa.calc(step2Bars, v4MockInd as never) as typeof incPa
+    expect(incPa.length).toBe(fullPa.length)
+    for (let idx = fullPa.length - 25; idx < fullPa.length; idx++) {
+      expect(incPa[idx]!.sma50).toBeCloseTo(fullPa[idx]!.sma50 ?? 0, 9)
+      expect(incPa[idx]!.tmc).toBeCloseTo(fullPa[idx]!.tmc, 9)
+      expect(incPa[idx]!.priorityScore).toBeCloseTo(fullPa[idx]!.priorityScore, 9)
+      expect(incPa[idx]!.buySignal).toBe(fullPa[idx]!.buySignal)
+      expect(incFlow[idx]!.tmc).toBeCloseTo(fullPa[idx]!.tmc, 9)
+    }
+
+    // 3b. `[P1-13]` Verify `20 / 20` (`100%`) incremental tail cache hits across `4,500 -> 4,520` `1D` bars
+    //     with latched `asOf` (`getActiveCausalAsOf()` constant during `replayPlaying === true`) in `< 25 ms` total,
+    //     plus `KLineViewport.tsx` latches `effectiveCausalAsOf` & `workspaceEffectiveCausalAsOf` and removes `broker` object dep!
+    clearIndicatorCalcMemoCaches()
+    setActiveCausalAsOf('2025-11-18')
+    const sliceLengthsSeen: number[] = []
+    const instrumentedPa = wrapIndicatorPresentationAdapter({
+      ...sumiV4PaStructureIndicator,
+      calc: (bars, ind) => {
+        sliceLengthsSeen.push(bars.length)
+        return sumiV4PaStructureIndicator.calc(bars, ind)
+      },
+    })
+    const instrumentedFlow = wrapIndicatorPresentationAdapter(sumiV4FlowPulseIndicator)
+    const replay4520Series = Array.from({ length: 4520 }, (_, i) => {
+      const base = 24_000 + Math.sin(i / 21) * 3_100 + i * 8
+      return {
+        timestamp: baseDayMs + i * 86_400_000,
+        open: base - 100,
+        high: base + 340,
+        low: base - 290,
+        close: base + (i % 4 === 0 ? 170 : -80),
+        volume: 1_100_000 + (i % 9) * 140_000,
+      }
+    })
+    const latchedExt = {
+      ticker: 'HOSE:FPT',
+      interval: '1D',
+      asOf: '2025-11-18',
+      replayCursorMs: replay4520Series[4499]!.timestamp,
+      calcRev: 'HOSE:FPT:2025-11-18:1:1:4:1D:splits:0:latched',
+    }
+    const paReplayInd = {
+      id: 'v4_pa_4520',
+      paneId: 'candle_pane',
+      calcParams: [],
+      extendData: latchedExt,
+    }
+    const flowReplayInd = {
+      id: 'v4_flow_4520',
+      paneId: 'pane_sumi_v4_flow',
+      calcParams: [],
+      extendData: latchedExt,
+    }
+    // Initial cut at 4,500 bars (1 full pass)
+    const t0FullSingle = performance.now()
+    instrumentedPa.calc(replay4520Series.slice(0, 4500), paReplayInd as never)
+    instrumentedFlow.calc(replay4520Series.slice(0, 4500), flowReplayInd as never)
+    const fullSinglePassMs = Math.max(1, performance.now() - t0FullSingle)
+    expect(sliceLengthsSeen).toEqual([4500])
+    sliceLengthsSeen.length = 0
+
+    // 20 consecutive `20x` Replay steps (`4,501 .. 4,520` bars)
+    const t0Perf = performance.now()
+    for (let step = 1; step <= 20; step++) {
+      const prefix = replay4520Series.slice(0, 4500 + step)
+      instrumentedPa.calc(prefix, paReplayInd as never)
+      instrumentedFlow.calc(prefix, flowReplayInd as never)
+    }
+    const elapsed20StepsMs = performance.now() - t0Perf
+    setActiveCausalAsOf(null)
+    // All 20 steps MUST hit the `360`-bar warmup incremental slice (`362` bars = `360` warmup + `1` replaced last bar + `1` new bar; `0` full 4,500+ passes!)
+    expect(sliceLengthsSeen.length).toBe(20)
+    expect(sliceLengthsSeen.every((len) => len === 362)).toBe(true)
+    // 20 incremental steps (20 * 362 = 7,240 bars) take < 4x a single 4,500-bar full pass (vs 20x without incremental cache!)
+    expect(elapsed20StepsMs).toBeLessThan(Math.max(450, fullSinglePassMs * 4.5))
+
+    const viewportSrc = fs.readFileSync(
+      path.resolve(__dirname, '../chart/KLineViewport.tsx'),
+      'utf8',
+    )
+    expect(viewportSrc).toContain('latchedPlayingCausalAsOfRef')
+    expect(viewportSrc).toContain('latchedWorkspaceCausalAsOfRef')
+    expect(viewportSrc).toContain('isBlindPaneForIndicators,\n    hasActivePositionOrPlan,\n  ])')
+
+    // 4. `[P1-04]` `28px` Screener row height (`>= 7` full rows in `308px` `1280×760` Split-Dock) + zero `180px` resize corruption (`640×380 -> 1440×900`)
+    expect(SCREENER_ROW_HEIGHT_PX).toBe(28)
+    const live1280DockH = computeRenderedSplitBottomDockHeight({
+      persistedOrCurrentHeight: 312,
+      viewportH: 760,
+      replayActive: false,
+      userResizedInCurrentSession: false,
+    })
+    const live1280TbodyH = live1280DockH - (32 + 32 + 25 + 1)
+    expect(Math.floor(live1280TbodyH / SCREENER_ROW_HEIGHT_PX)).toBeGreaterThanOrEqual(7)
+    expect(resolveDefaultScreenerMacroDrawerOpen(900, 312, false)).toBe(false)
+    expect(resolveDefaultScreenerMacroDrawerOpen(900, 312, true)).toBe(true)
+
+    expect(
+      computeRenderedSplitBottomDockHeight({
+        persistedOrCurrentHeight: 312,
+        viewportH: 380,
+        userResizedInCurrentSession: false,
+      }),
+    ).toBe(167)
+    expect(
+      computeRenderedSplitBottomDockHeight({
+        persistedOrCurrentHeight: 180,
+        viewportH: 900,
+        userResizedInCurrentSession: false,
+      }),
+    ).toBe(312)
+
+    const prevDockH = useWorkspaceStore.getState().bottomDockHeight
+    try {
+      useWorkspaceStore.setState({ bottomDockHeight: 312, bottomDockResizedInSession: false })
+      useWorkspaceStore.getState().clampGeometryToViewport(640, 380)
+      expect(useWorkspaceStore.getState().bottomDockHeight).toBe(312)
+      useWorkspaceStore.getState().clampGeometryToViewport(1440, 900)
+      expect(useWorkspaceStore.getState().bottomDockHeight).toBe(312)
+    } finally {
+      useWorkspaceStore.setState({ bottomDockHeight: prevDockH })
+    }
+
+    // 5. `[P1-03]` Single remaining Dark Mode contrast node: no double-nested `rgba(242, 54, 69, 0.14)` on `screener-macro-diagnostics-strip` Slot Gearbox box
+    const screenerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../components/dock/StockScreenerTab.tsx'),
+      'utf8',
+    )
+    expect(screenerSrc).not.toContain(
+      "(result.recommendedMaxSlots ?? 0) === 0\n                  ? 'rgba(242, 54, 69, 0.14)'",
+    )
+
+    // 6. `[P0-05]` Last 6 historical SQLite tokens (`blackboxStars`, `bbStatus`, `bb15Dip2Buy`, `lastClose`, `asOf:`, `node6_breakdown`)
+    const waveGSanitized = sanitizeAgentMarkdownForDisplay(
+      'blackboxStars = 4, bbStatus: TienKhoe, bb15Dip2Buy = true, lastClose: 44600, node6_breakdown cảnh báo (asOf: 2026-12-30)',
+    )
+    expect(waveGSanitized).not.toContain('blackboxStars')
+    expect(waveGSanitized).not.toContain('bbStatus')
+    expect(waveGSanitized).not.toContain('bb15Dip2Buy')
+    expect(waveGSanitized).not.toContain('lastClose')
+    expect(waveGSanitized).not.toContain('node6_breakdown')
+    expect(waveGSanitized).not.toContain('asOf:')
+    expect(waveGSanitized).toContain('Sao tín hiệu QMV')
+    expect(waveGSanitized).toContain('Trạng thái dòng tiền')
+    expect(waveGSanitized).toContain('Điểm mua rũ nhịp 2')
+    expect(waveGSanitized).toContain('Giá đóng cửa gần nhất')
+    expect(waveGSanitized).toContain('Gãy nền Nút 6')
+    expect(waveGSanitized).toContain('Mốc PIT: 2026-12-30')
+
+    // 7. `[P2-03]` Toast positioning avoids `Sumi AI` drawer in `companion` and `[Xem Sổ Tiền Kiểm →]` / `lab-ai-skill-subtabs` in `ai_skill_lab`
+    expect(
+      resolveWorkstationToastPositionClasses({
+        uiMode: 'companion',
+        replayBarVisible: false,
+        companionZen: false,
+        sumiAgentOpen: true,
+      }),
+    ).toBe('top-[112px] left-[53.5%]')
+    expect(
+      resolveWorkstationToastPositionClasses({
+        uiMode: 'lab',
+        replayBarVisible: false,
+        activeLabTool: 'ai_skill_lab',
+        sumiAgentOpen: true,
+      }),
+    ).toBe('bottom-4 left-[36%]')
+    expect(
+      resolveWorkstationToastPositionClasses({
+        uiMode: 'lab',
+        replayBarVisible: false,
+        activeLabTool: 'ai_skill_lab',
+        sumiAgentOpen: false,
+      }),
+    ).toBe('bottom-4 left-[50%]')
   })
 })

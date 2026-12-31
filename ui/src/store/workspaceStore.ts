@@ -104,6 +104,8 @@ import {
   SCREENER_LAST_FILTER_STORAGE_KEY,
   UI_MODE_CACHE_STORAGE_KEY,
   VN_BOARD_LOT_SHARES,
+  DEFAULT_BROWSER_SPLIT_DOCK_HEIGHT,
+  DEFAULT_STANDARD_SPLIT_DOCK_HEIGHT,
   applyThemeToDocument,
   buildWorkspaceSettingsPayload,
   clampCompanionLeftWidth,
@@ -111,7 +113,6 @@ import {
   clampSumiAgentDrawerWidth,
   currentViewportSize,
   defaultCompanionLeftWidth,
-  defaultSplitBottomDockHeight,
   isCompactViewport,
   mergeIncomingLiveQuoteSnapshot,
   mergeWatchlistSnapshotPreservingLiveQuote,
@@ -123,7 +124,6 @@ import {
   readDeviceLayoutGeometry,
   readPersistedAutoSettleYmd,
   reconcileQuotesMapWithVnSessionClock,
-  resolveEffectiveSplitBottomDockHeight,
   sanitizeRrgScopeCode,
   sanitizeScreenerLastFilterRecord,
   sanitizeSettingsFieldUpdatedAtMs,
@@ -879,9 +879,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   bottomDockOpen: true,
   bottomDockMaximized: false,
   bottomDockFullTableMode: false,
-  bottomDockHeight: defaultSplitBottomDockHeight(
-    typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900,
-  ),
+  bottomDockHeight:
+    typeof window !== 'undefined'
+      ? DEFAULT_BROWSER_SPLIT_DOCK_HEIGHT
+      : DEFAULT_STANDARD_SPLIT_DOCK_HEIGHT,
   bottomDockResizedInSession: false,
   bottomDockTab: 'real_portfolio',
   userPickedDockTab: false,
@@ -1051,13 +1052,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         autoCollapsedRightPanelForZoom: zoomCompactBoot && rightPanelOpen,
         rightPanelWidth: typeof saved.rightPanelWidth === 'number' ? saved.rightPanelWidth : 288,
         bottomDockOpen,
-        bottomDockHeight: resolveEffectiveSplitBottomDockHeight({
-          persistedOrCurrentHeight:
-            typeof saved.bottomDockHeight === 'number' ? saved.bottomDockHeight : null,
-          viewportH:
-            typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900,
-          userResizedInCurrentSession: get().bottomDockResizedInSession,
-        }),
+        bottomDockHeight:
+          typeof saved.bottomDockHeight === 'number' &&
+          Number.isFinite(saved.bottomDockHeight) &&
+          saved.bottomDockHeight >= DEFAULT_STANDARD_SPLIT_DOCK_HEIGHT
+            ? Math.round(saved.bottomDockHeight)
+            : DEFAULT_BROWSER_SPLIT_DOCK_HEIGHT,
         bottomDockTab: (() => {
           const rawTab = saved.bottomDockTab as BottomDockTab | undefined
           if (rawTab === 'real_portfolio' || rawTab === 'screener' || rawTab === 'breadth') {
@@ -4602,16 +4602,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
             ? false
             : s.autoCollapsedRightPanelForZoom,
         userForcedRightPanelOnZoom: !zoomCompact ? false : s.userForcedRightPanelOnZoom,
-        bottomDockHeight:
-          viewportH > 0 && viewportH < 460
-            ? Math.min(s.bottomDockHeight, Math.max(150, Math.round(viewportH * 0.42)))
-            : viewportH > 0
-              ? resolveEffectiveSplitBottomDockHeight({
-                  persistedOrCurrentHeight: s.bottomDockHeight,
-                  viewportH,
-                  userResizedInCurrentSession: s.bottomDockResizedInSession,
-                })
-              : s.bottomDockHeight,
+        // Never mutate or persist `bottomDockHeight` on transient window/zoom resize (`640×380 -> 1440×900`, `[P1-04]`)!
       }
     })
   },

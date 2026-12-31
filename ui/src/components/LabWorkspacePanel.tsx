@@ -113,6 +113,7 @@ export const LabWorkspacePanel: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const replay = useWorkspaceStore((s) => s.replay)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
   const replaySelectingCut = useWorkspaceStore((s) => s.replaySelectingCut)
   const startRandomBlindDrill = useWorkspaceStore((s) => s.startRandomBlindDrill)
   const startReplay = useWorkspaceStore((s) => s.startReplay)
@@ -140,10 +141,11 @@ export const LabWorkspacePanel: React.FC = () => {
   }, [])
 
   useEffect(() => {
+    if (replay?.active && replayPlaying) return
     if (activeLabTool === 'dojo_t2') {
       void refreshStaticSamples()
     }
-  }, [activeLabTool, replay?.cursorIndex, refreshStaticSamples])
+  }, [activeLabTool, replay?.active, replay?.cursorIndex, replayPlaying, refreshStaticSamples])
 
   const handleReviewStaticSample = (sample: DojoStaticSampleTagDto) => {
     const rawAlias = sample.aliasOrTicker.trim()

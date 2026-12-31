@@ -280,13 +280,15 @@ impl SeriesRamCache {
         }
     }
 
-    /// Clears all cached series and symbols (e.g. after bulk CafeF import).
+    /// Clears all cached series and symbols (e.g. after bulk CafeF import or before 16Y Sim).
     pub fn clear(&self) {
         if let Ok(mut guard) = self.series.write() {
             guard.entries.clear();
+            guard.entries.shrink_to_fit();
         }
         if let Ok(mut guard) = self.symbols.write() {
             guard.entries.clear();
+            guard.entries.shrink_to_fit();
         }
     }
 

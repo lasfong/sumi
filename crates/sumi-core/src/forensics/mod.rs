@@ -906,11 +906,13 @@ pub fn run_personal_trade_forensics(
 ) -> PersonalForensicsFullReport {
     let (_, _, _, cutoff_days) = parse_iso_ymd_days(as_of).unwrap_or((2099, 12, 31, i64::MAX / 2));
 
-    // Precompute causal indicator planes (`<= cutoff_days`) per symbol
-    let mut series_map: BTreeMap<String, PrecomputedSymbolIndicators> = BTreeMap::new();
+    // Index raw `ForensicSymbolMarketSeries` by symbol and build/drop heavy `PrecomputedSymbolIndicators`
+    // (`Medio + Nukida + NativeBB + Cycle`, `~3.2 MB`/symbol) ONE symbol at a time (`3.2 MB` peak
+    // instead of `110 × 3.2 MB = 350 MB` simultaneous `Malloc Small` slabs, `[P0-08]`)!
+    let mut raw_series_map: BTreeMap<String, &ForensicSymbolMarketSeries> = BTreeMap::new();
     for ms in market_series {
         let sym = ms.symbol.trim().to_ascii_uppercase();
-        series_map.insert(sym, PrecomputedSymbolIndicators::build(ms, cutoff_days));
+        raw_series_map.insert(sym, ms);
     }
 
     // Filter transactions & dividends strictly `<= as_of` (`PIT` wall!)
@@ -947,17 +949,19 @@ pub fn run_personal_trade_forensics(
             return true;
         }
         let sym_up = tx.symbol.trim().to_ascii_uppercase();
-        if let Some(pre) = series_map.get(&sym_up)
+        if let Some(ms) = raw_series_map.get(&sym_up)
             && let Some((_, _, _, tx_d)) = parse_iso_ymd_days(&tx.trade_date)
-            && let Some(iu) = find_causal_bar_at_or_before(&pre.unadjusted, tx_d)
         {
-            let bar_u = &pre.unadjusted[iu];
-            if (tx_d - candle_civil_days(bar_u.timestamp)).abs() <= 5
-                && bar_u.low > 0.0
-                && tx.price_vnd > 0.0
-                && tx.price_vnd < bar_u.low * 0.90
-            {
-                return true;
+            let unadj = causal_candles_up_to(&ms.unadjusted_candles, cutoff_days);
+            if let Some(iu) = find_causal_bar_at_or_before(&unadj, tx_d) {
+                let bar_u = &unadj[iu];
+                if (tx_d - candle_civil_days(bar_u.timestamp)).abs() <= 5
+                    && bar_u.low > 0.0
+                    && tx.price_vnd > 0.0
+                    && tx.price_vnd < bar_u.low * 0.90
+                {
+                    return true;
+                }
             }
         }
         false
@@ -1053,7 +1057,6 @@ pub fn run_personal_trade_forensics(
     let default_ref_nav = policy.reference_nav_vnd.max(100_000_000.0);
 
     for sym in symbols_set {
-        let pre_opt = series_map.get(&sym);
         let sym_txs: Vec<&&ForensicTransactionInput> = pit_txs
             .iter()
             .filter(|t| {
@@ -1080,6 +1083,10 @@ pub fn run_personal_trade_forensics(
         if sym_txs.is_empty() && open_seed.is_none() {
             continue;
         }
+        let built_pre = raw_series_map
+            .get(&sym)
+            .map(|ms| PrecomputedSymbolIndicators::build(ms, cutoff_days));
+        let pre_opt = built_pre.as_ref();
 
         let canon_ticker = sym_txs
             .first()
@@ -2623,7 +2630,8 @@ pub fn run_personal_trade_forensics(
     let six_gap_attribution = Some(compute_six_gap_attribution(
         &campaigns,
         &open_partial_meta_tuples,
-        &series_map,
+        &raw_series_map,
+        cutoff_days,
         policy,
         total_rz_pnl,
         nukida_quarantine_stats.discipline_leak_cost_abs,
@@ -2660,17 +2668,43 @@ pub fn run_personal_trade_forensics(
 /// Decomposes the exact `VND` delta between `2021–2026` Real Realized Equity P&L (including
 /// realized partial profit-taking + cash dividends on multi-year `open` campaigns) and the
 /// frictionless disciplined `1/3 – 1/3 – 1/3` System Reference into 6 causal buckets (`G1..G6`).
+fn causal_candles_up_to(candles: &[Candle], cutoff_days: i64) -> std::borrow::Cow<'_, [Candle]> {
+    let is_sorted = candles
+        .windows(2)
+        .all(|w| candle_civil_days(w[0].timestamp) <= candle_civil_days(w[1].timestamp));
+    if is_sorted {
+        let end = candles.partition_point(|c| candle_civil_days(c.timestamp) <= cutoff_days);
+        std::borrow::Cow::Borrowed(&candles[..end])
+    } else {
+        std::borrow::Cow::Owned(
+            candles
+                .iter()
+                .filter(|c| candle_civil_days(c.timestamp) <= cutoff_days)
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn compute_six_gap_attribution(
     campaigns: &[RealTradeCampaign],
     open_partial_meta: &BTreeMap<String, (f64, f64, f64, f64, f64)>,
-    series_map: &BTreeMap<String, PrecomputedSymbolIndicators>,
+    raw_series_map: &BTreeMap<String, &ForensicSymbolMarketSeries>,
+    cutoff_days: i64,
     policy: &ForensicAdvisorPolicy,
     real_realized_net_pnl_vnd: f64,
     quarantined_leak_abs_vnd: f64,
     missed_upside_m05_abs_vnd: f64,
     end_year: i32,
 ) -> SixGapAttributionDto {
+    let close_unadj_at = |ms: &ForensicSymbolMarketSeries, trade_date: &str| -> Option<f64> {
+        let target_days = parse_iso_ymd_days(trade_date).map_or(i64::MAX, |(_, _, _, d)| d);
+        let unadj = causal_candles_up_to(&ms.unadjusted_candles, cutoff_days);
+        find_causal_bar_at_or_before(&unadj, target_days)
+            .map(|i| unadj[i].close)
+            .filter(|&px| px > 1.0)
+    };
     let ref_nav = policy.reference_nav_vnd.max(100_000_000.0);
     let max_alloc_vnd = ref_nav * (policy.max_symbol_allocation_pct / 100.0);
     let base_tranche_vnd =
@@ -2717,20 +2751,19 @@ fn compute_six_gap_attribution(
     for c in &closed_camps {
         // 1. G3: Direct fees + PIT sell tax + causal execution slippage vs session close reference
         let mut camp_slip_vnd = 0.0_f64;
-        let pre_opt = series_map.get(&c.symbol);
+        let ms_opt = raw_series_map.get(&c.symbol).copied();
         for leg in &c.legs {
-            if let Some(pre) = pre_opt {
-                let dp = pre.dual_plane_at(&leg.trade_date, leg.price_vnd);
-                if let Some(close_ref) = dp.close_unadjusted.filter(|&px| px > 1.0) {
-                    let raw_adverse = if leg.order_side == "BUY" {
-                        (leg.price_vnd - close_ref).max(0.0) * leg.quantity * 0.25
-                    } else if leg.order_side == "SELL" {
-                        (close_ref - leg.price_vnd).max(0.0) * leg.quantity * 0.25
-                    } else {
-                        0.0
-                    };
-                    camp_slip_vnd += raw_adverse.min(leg.gross_amount_vnd * 0.012);
-                }
+            if let Some(ms) = ms_opt
+                && let Some(close_ref) = close_unadj_at(ms, &leg.trade_date)
+            {
+                let raw_adverse = if leg.order_side == "BUY" {
+                    (leg.price_vnd - close_ref).max(0.0) * leg.quantity * 0.25
+                } else if leg.order_side == "SELL" {
+                    (close_ref - leg.price_vnd).max(0.0) * leg.quantity * 0.25
+                } else {
+                    0.0
+                };
+                camp_slip_vnd += raw_adverse.min(leg.gross_amount_vnd * 0.012);
             }
         }
         let camp_g3_abs = c.total_fee_tax_vnd.max(0.0) + camp_slip_vnd;
@@ -2743,48 +2776,50 @@ fn compute_six_gap_attribution(
         let mut camp_g4_abs = 0.0_f64;
         if !c.is_quarantined_rule_violation
             && c.realized_net_pnl_vnd < 0.0
-            && let Some(pre) = pre_opt
+            && let Some(ms) = ms_opt
             && let Some((_, _, _, entry_days)) = parse_iso_ymd_days(&c.entry_date)
-            && let Some(e_idx) = find_causal_bar_at_or_before(&pre.splits, entry_days)
         {
-            let lock_bars = if entry_days < cutover_2022_08_29 {
-                3_usize
-            } else {
-                2_usize
-            };
-            let unlock_idx = (e_idx + lock_bars).min(pre.splits.len().saturating_sub(1));
-            let stop_splits = c
-                .entry_medio_keylevel_splits
-                .filter(|&kl| kl > 0.0 && kl < c.avg_entry_price_splits)
-                .unwrap_or(c.avg_entry_price_splits * 0.94);
-            let broke_during_t25 = (e_idx + 1..=unlock_idx)
-                .any(|k| pre.splits.get(k).is_some_and(|b| b.close < stop_splits));
-            let lim_pct = match pre.exchange.as_str() {
-                "UPCOM" => 0.14,
-                "HNX" => 0.095,
-                _ => 0.067,
-            };
-            let hit_floor_lock =
-                (e_idx + 1..=unlock_idx + 1).any(|k| {
+            let splits = causal_candles_up_to(&ms.splits_candles, cutoff_days);
+            if let Some(e_idx) = find_causal_bar_at_or_before(&splits, entry_days) {
+                let lock_bars = if entry_days < cutover_2022_08_29 {
+                    3_usize
+                } else {
+                    2_usize
+                };
+                let unlock_idx = (e_idx + lock_bars).min(splits.len().saturating_sub(1));
+                let stop_splits = c
+                    .entry_medio_keylevel_splits
+                    .filter(|&kl| kl > 0.0 && kl < c.avg_entry_price_splits)
+                    .unwrap_or(c.avg_entry_price_splits * 0.94);
+                let broke_during_t25 = (e_idx + 1..=unlock_idx)
+                    .any(|k| splits.get(k).is_some_and(|b| b.close < stop_splits));
+                let lim_pct = match ms.exchange.as_str() {
+                    "UPCOM" => 0.14,
+                    "HNX" => 0.095,
+                    _ => 0.067,
+                };
+                let hit_floor_lock = (e_idx + 1..=unlock_idx + 1).any(|k| {
                     k > 0
-                        && pre.splits.get(k).zip(pre.splits.get(k - 1)).is_some_and(
-                            |(cur, prev)| {
+                        && splits
+                            .get(k)
+                            .zip(splits.get(k - 1))
+                            .is_some_and(|(cur, prev)| {
                                 prev.close > 0.0
                                     && (cur.close - prev.close) / prev.close <= -lim_pct
                                     && (cur.close - cur.low).abs() <= prev.close * 0.002
-                            },
-                        )
+                            })
                 });
-            if broke_during_t25 || hit_floor_lock {
-                let unlock_px = pre.splits[unlock_idx].close;
-                if unlock_px < stop_splits && c.avg_entry_price_splits > 1.0 {
-                    let extra_ratio =
-                        ((stop_splits - unlock_px) / c.avg_entry_price_splits).clamp(0.0, 0.25);
-                    camp_g4_abs =
-                        (c.total_buy_cost_vnd * extra_ratio).min(c.realized_net_pnl_vnd.abs());
-                    if camp_g4_abs > 1.0 {
-                        g4_t25_floor_drag_abs += camp_g4_abs;
-                        g4_affected += 1;
+                if broke_during_t25 || hit_floor_lock {
+                    let unlock_px = splits[unlock_idx].close;
+                    if unlock_px < stop_splits && c.avg_entry_price_splits > 1.0 {
+                        let extra_ratio =
+                            ((stop_splits - unlock_px) / c.avg_entry_price_splits).clamp(0.0, 0.25);
+                        camp_g4_abs =
+                            (c.total_buy_cost_vnd * extra_ratio).min(c.realized_net_pnl_vnd.abs());
+                        if camp_g4_abs > 1.0 {
+                            g4_t25_floor_drag_abs += camp_g4_abs;
+                            g4_affected += 1;
+                        }
                     }
                 }
             }
@@ -2868,15 +2903,13 @@ fn compute_six_gap_attribution(
                     }
                 });
         let mut sell_slip_vnd = 0.0_f64;
-        if let Some(pre) = series_map.get(&c.symbol) {
+        if let Some(&ms) = raw_series_map.get(&c.symbol) {
             for leg in &c.legs {
-                if leg.order_side == "SELL" {
-                    let dp = pre.dual_plane_at(&leg.trade_date, leg.price_vnd);
-                    if let Some(close_ref) = dp.close_unadjusted.filter(|&px| px > 1.0) {
-                        let raw_adverse =
-                            (close_ref - leg.price_vnd).max(0.0) * leg.quantity * 0.25;
-                        sell_slip_vnd += raw_adverse.min(leg.gross_amount_vnd * 0.012);
-                    }
+                if leg.order_side == "SELL"
+                    && let Some(close_ref) = close_unadj_at(ms, &leg.trade_date)
+                {
+                    let raw_adverse = (close_ref - leg.price_vnd).max(0.0) * leg.quantity * 0.25;
+                    sell_slip_vnd += raw_adverse.min(leg.gross_amount_vnd * 0.012);
                 }
             }
         }

@@ -8,7 +8,7 @@
 //! 2026 survivorship leakage.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -17,17 +17,19 @@ use std::time::{Instant, SystemTime};
 use sumi_core::data::{civil_from_days, days_from_civil};
 use sumi_core::model::Candle;
 use sumi_core::scanner::{
-    PitQuarterConfig, PitQuarterlyUniverseTable, PitUniverseFeedInput, QmvMoneyTier, QmvSector,
-    QmvSectorGroup, detect_bo_cung_manipulation, lookup_qmv_profile, map_icb_to_qmv_sector,
-    resolve_live_pit_dt1_dt2_tiers, resolve_vn_sector_and_group,
+    PitQuarterConfig, PitQuarterlyTierSnapshot, PitQuarterlyUniverseTable, PitSymbolTierEntry,
+    QmvMoneyTier, QmvSector, QmvSectorGroup, detect_bo_cung_manipulation, lookup_qmv_profile,
+    map_icb_to_qmv_sector, resolve_vn_sector_and_group,
 };
 
 use crate::cafef_importer::{is_vn_covered_warrant_ticker, is_vn_etf_or_fund_ticker};
 use crate::storage::{SqliteMarketStore, local_market_write_epoch};
-use crate::types::{Adjustment, BarQueryMode, Interval, ResolvedSymbol, SeriesKey, SymbolKey};
+use crate::types::{Adjustment, ResolvedSymbol, SymbolKey};
 
 const MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING: usize = 50;
 const QUARTER_WINDOW_BARS: usize = 280;
+const PIT_TIER_SYMBOL_CHUNK_SIZE: usize = 32;
+const U4_TAIL_MAX_BARS: usize = 48;
 const MAX_CACHED_DB_STATES: usize = 2;
 const DB_STATE_TTL_NS: u64 = 250_000_000;
 const MAX_CACHED_QUARTER_BUCKETS: usize = 2;
@@ -80,10 +82,447 @@ fn monotonic_ns() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
-struct CachedEquitySeries {
-    symbol: String,
-    candles: Vec<Candle>,
-    raw_candles: Vec<Candle>,
+#[derive(Clone, Copy)]
+struct CompactU4TailBar {
+    ts_sec: i64,
+    close: f64,
+    vol: f64,
+}
+
+struct CompactLiveEvalInput {
+    sym_up: String,
+    raw_last_vnd: f64,
+    last_adj_close: f64,
+    prefix_dropped_len: usize,
+    tail: Box<[CompactU4TailBar]>,
+}
+
+struct CompactLivePostPassInput {
+    sym_up: String,
+    live_raw_px: f64,
+    live_avg_vol20: f64,
+    live_bo_cung: bool,
+}
+
+#[inline]
+fn normalize_candle_ts_sec(ts: i64) -> i64 {
+    if ts > 100_000_000_000 {
+        ts.div_euclid(1_000)
+    } else {
+        ts
+    }
+}
+
+#[inline]
+fn normalize_nominal_vnd(px: f64) -> f64 {
+    if px > 0.0 && px < 500.0 {
+        px * 1_000.0
+    } else {
+        px
+    }
+}
+
+fn extract_pit_symbol_quarter_entry(
+    sym_upper: &str,
+    sector_group: QmvSectorGroup,
+    sector: QmvSector,
+    adjusted_candles: &[Candle],
+    raw_unadjusted_candles: Option<&[Candle]>,
+    q_start_ts: i64,
+    config: PitQuarterConfig,
+) -> Option<PitSymbolTierEntry> {
+    if sym_upper.is_empty() || sector_group == QmvSectorGroup::MarketIndex {
+        return None;
+    }
+    let lookback = config.lookback_sessions.max(5);
+    let min_active = config.min_active_sessions.max(1).min(lookback);
+    let active_floor_ts = q_start_ts - 95_i64 * 86_400;
+
+    let adj_end =
+        adjusted_candles.partition_point(|c| normalize_candle_ts_sec(c.timestamp) < q_start_ts);
+    if adj_end < min_active {
+        return None;
+    }
+    let adj_prefix = &adjusted_candles[..adj_end];
+    let last_adj_ts = normalize_candle_ts_sec(adj_prefix[adj_end - 1].timestamp);
+    if last_adj_ts < active_floor_ts {
+        return None;
+    }
+    let recent_active = adj_prefix
+        .iter()
+        .rev()
+        .take(lookback)
+        .filter(|c| normalize_candle_ts_sec(c.timestamp) >= active_floor_ts && c.volume > 0.0)
+        .count();
+    if recent_active < min_active {
+        return None;
+    }
+
+    let win_start = adj_end.saturating_sub(lookback);
+    let adj_win = &adj_prefix[win_start..adj_end];
+    let raw_prefix = raw_unadjusted_candles.map(|rc| {
+        let rend = rc.partition_point(|c| normalize_candle_ts_sec(c.timestamp) < q_start_ts);
+        &rc[..rend]
+    });
+
+    let mut turnover_sum = 0.0_f64;
+    let mut vol_sum = 0.0_f64;
+    let mut valid_bars = 0_usize;
+    let mut last_raw_close_vnd = 0.0_f64;
+
+    for bar in adj_win {
+        let b_ts = normalize_candle_ts_sec(bar.timestamp);
+        let raw_c = if let Some(rp) = raw_prefix
+            && !rp.is_empty()
+        {
+            let idx = rp.partition_point(|r| normalize_candle_ts_sec(r.timestamp) <= b_ts);
+            if idx > 0 {
+                let r_bar = &rp[idx - 1];
+                let r_ts = normalize_candle_ts_sec(r_bar.timestamp);
+                let base_raw = normalize_nominal_vnd(r_bar.close);
+                if r_ts == b_ts {
+                    base_raw
+                } else {
+                    let a_idx = adj_prefix
+                        .partition_point(|a| normalize_candle_ts_sec(a.timestamp) <= r_ts);
+                    let adj_ref = if a_idx > 0 {
+                        adj_prefix[a_idx - 1].close
+                    } else {
+                        bar.close
+                    };
+                    if adj_ref > 1e-6 && bar.close > 0.0 {
+                        base_raw * (bar.close / adj_ref).clamp(0.05, 20.0)
+                    } else {
+                        base_raw
+                    }
+                }
+            } else {
+                let r0 = &rp[0];
+                let r0_ts = normalize_candle_ts_sec(r0.timestamp);
+                let a_idx =
+                    adj_prefix.partition_point(|a| normalize_candle_ts_sec(a.timestamp) <= r0_ts);
+                let adj_ref = if a_idx > 0 {
+                    adj_prefix[a_idx - 1].close
+                } else {
+                    adj_prefix[0].close
+                };
+                let base_raw = normalize_nominal_vnd(r0.close);
+                if adj_ref > 1e-6 && bar.close > 0.0 {
+                    base_raw * (bar.close / adj_ref).clamp(0.05, 20.0)
+                } else {
+                    normalize_nominal_vnd(bar.close)
+                }
+            }
+        } else {
+            normalize_nominal_vnd(bar.close)
+        };
+        let vol = if bar.volume.is_finite() && bar.volume >= 0.0 {
+            bar.volume
+        } else {
+            0.0
+        };
+        if raw_c.is_finite() && raw_c > 0.0 {
+            turnover_sum += raw_c * vol;
+            vol_sum += vol;
+            last_raw_close_vnd = raw_c;
+            valid_bars += 1;
+        }
+    }
+
+    if valid_bars < min_active || last_raw_close_vnd <= 0.0 {
+        return None;
+    }
+
+    let adtv_60_vnd = turnover_sum / (valid_bars as f64);
+    let avg_vol_60 = vol_sum / (valid_bars as f64);
+    let dormant_pump_shell = if win_start >= 60 {
+        let prior_slice = &adj_prefix[win_start.saturating_sub(120)..win_start];
+        let prior_avg_vol = prior_slice.iter().map(|b| b.volume.max(0.0)).sum::<f64>()
+            / (prior_slice.len().max(1) as f64);
+        prior_avg_vol < 25_000.0 && avg_vol_60 >= prior_avg_vol.max(1_000.0) * 8.0
+    } else {
+        false
+    };
+    let pinned_bars = adj_win
+        .iter()
+        .filter(|b| b.close > 0.0 && (b.high - b.low).abs() <= b.close * 0.004)
+        .count();
+    let pinned_manipulation = pinned_bars * 100 >= adj_win.len().max(1) * 35;
+    let is_bo_cung = detect_bo_cung_manipulation(adj_prefix).is_bo_cung
+        || dormant_pump_shell
+        || pinned_manipulation;
+
+    Some(PitSymbolTierEntry {
+        symbol: sym_upper.to_owned(),
+        sector_group,
+        sector,
+        money_tier: QmvMoneyTier::Dt3,
+        liquidity_rank: None,
+        adtv_60_vnd,
+        avg_vol_60,
+        raw_close_vnd: last_raw_close_vnd,
+        is_bo_cung,
+    })
+}
+
+fn finalize_pit_quarterly_table(
+    min_ts: i64,
+    max_ts: i64,
+    mut per_quarter_entries: BTreeMap<(i32, u8), Vec<PitSymbolTierEntry>>,
+    config: PitQuarterConfig,
+) -> PitQuarterlyUniverseTable {
+    if min_ts >= max_ts || min_ts == i64::MAX {
+        return PitQuarterlyUniverseTable {
+            config,
+            snapshots: Vec::new(),
+        };
+    }
+    let (start_year, start_month, _) = civil_from_days(min_ts.div_euclid(86_400));
+    let (end_year, end_month, _) = civil_from_days(max_ts.div_euclid(86_400));
+    let start_q = ((start_month.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+    let end_q = ((end_month.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+
+    let mut snapshots = Vec::new();
+    let mut cur_y = start_year;
+    let mut cur_q = start_q;
+    while (cur_y, cur_q) <= (end_year, end_q) {
+        if let Some(mut raw_entries) = per_quarter_entries.remove(&(cur_y, cur_q))
+            && !raw_entries.is_empty()
+        {
+            let q_month = u32::from((cur_q - 1) * 3 + 1);
+            let q_start_ts = days_from_civil(cur_y, q_month, 1) * 86_400;
+
+            let mut eligible_indices: Vec<usize> = raw_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.raw_close_vnd >= config.min_nominal_price_vnd
+                        && !e.is_bo_cung
+                        && e.avg_vol_60 >= config.min_avg_volume_shares
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            eligible_indices.sort_by(|&a, &b| {
+                raw_entries[b]
+                    .adtv_60_vnd
+                    .total_cmp(&raw_entries[a].adtv_60_vnd)
+                    .then_with(|| raw_entries[a].symbol.cmp(&raw_entries[b].symbol))
+            });
+
+            let mut dt1_symbols = Vec::new();
+            let mut dt2_symbols = Vec::new();
+            for (zero_rank, idx) in eligible_indices.into_iter().enumerate() {
+                let rank_1based = zero_rank + 1;
+                raw_entries[idx].liquidity_rank = Some(rank_1based);
+                if rank_1based <= config.dt1_top_n {
+                    raw_entries[idx].money_tier = QmvMoneyTier::Dt1;
+                    dt1_symbols.push(raw_entries[idx].symbol.clone());
+                } else if rank_1based <= config.dt2_max_rank {
+                    raw_entries[idx].money_tier = QmvMoneyTier::Dt2;
+                    dt2_symbols.push(raw_entries[idx].symbol.clone());
+                } else {
+                    raw_entries[idx].money_tier = QmvMoneyTier::Dt3;
+                }
+            }
+            dt1_symbols.shrink_to_fit();
+            dt2_symbols.shrink_to_fit();
+
+            let active_symbol_count = raw_entries.len();
+            let dt3_count =
+                active_symbol_count.saturating_sub(dt1_symbols.len() + dt2_symbols.len());
+            raw_entries.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+            raw_entries.shrink_to_fit();
+
+            snapshots.push(PitQuarterlyTierSnapshot {
+                year: cur_y,
+                quarter: cur_q,
+                quarter_label: format!("{cur_y}-Q{cur_q}"),
+                effective_from_ts: q_start_ts,
+                active_symbol_count,
+                dt1_symbols,
+                dt2_symbols,
+                dt3_count,
+                entries: raw_entries,
+            });
+        }
+
+        if cur_q == 4 {
+            cur_y += 1;
+            cur_q = 1;
+        } else {
+            cur_q += 1;
+        }
+    }
+    snapshots.shrink_to_fit();
+    PitQuarterlyUniverseTable { config, snapshots }
+}
+
+fn extract_compact_live_eval_for_cutoff(
+    sym_up: &str,
+    sector_group: QmvSectorGroup,
+    adjusted_candles: &[Candle],
+    raw_unadjusted_candles: Option<&[Candle]>,
+    cutoff_timestamp: Option<i64>,
+    live_max_ts: &mut i64,
+    session_ts_set: &mut BTreeSet<i64>,
+) -> Option<CompactLiveEvalInput> {
+    let adj_slice = match cutoff_timestamp {
+        Some(cut) => {
+            let k =
+                adjusted_candles.partition_point(|b| normalize_candle_ts_sec(b.timestamp) <= cut);
+            &adjusted_candles[..k]
+        }
+        None => adjusted_candles,
+    };
+    if let Some(last) = adj_slice.last() {
+        *live_max_ts = (*live_max_ts).max(normalize_candle_ts_sec(last.timestamp));
+    }
+    for b in adj_slice.iter().rev().take(18) {
+        session_ts_set.insert(normalize_candle_ts_sec(b.timestamp));
+    }
+    if sector_group == QmvSectorGroup::MarketIndex || adj_slice.is_empty() {
+        return None;
+    }
+
+    let raw_last_vnd = raw_unadjusted_candles
+        .and_then(|rc| {
+            let k = match cutoff_timestamp {
+                Some(cut) => rc.partition_point(|b| normalize_candle_ts_sec(b.timestamp) <= cut),
+                None => rc.len(),
+            };
+            if k > 0 {
+                Some(normalize_nominal_vnd(rc[k - 1].close))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| normalize_nominal_vnd(adj_slice.last().unwrap().close));
+    let last_adj_close = adj_slice.last().unwrap().close.max(1e-6);
+    let prefix_dropped_len = adj_slice.len().saturating_sub(U4_TAIL_MAX_BARS);
+    let tail: Box<[CompactU4TailBar]> = adj_slice[prefix_dropped_len..]
+        .iter()
+        .map(|b| CompactU4TailBar {
+            ts_sec: normalize_candle_ts_sec(b.timestamp),
+            close: b.close,
+            vol: b.volume.max(0.0),
+        })
+        .collect();
+
+    Some(CompactLiveEvalInput {
+        sym_up: sym_up.to_owned(),
+        raw_last_vnd,
+        last_adj_close,
+        prefix_dropped_len,
+        tail,
+    })
+}
+
+fn finalize_live_tiers_from_compact(
+    pit_table: &PitQuarterlyUniverseTable,
+    live_max_ts: i64,
+    session_ts_set: &BTreeSet<i64>,
+    evals: Vec<CompactLiveEvalInput>,
+) -> LiveTierMap {
+    let mut out = HashMap::with_capacity(evals.len());
+    if evals.is_empty() || live_max_ts <= 0 {
+        return out;
+    }
+
+    let snap = pit_table.snapshot_at(live_max_ts);
+    let recent_sessions: Vec<i64> = session_ts_set
+        .iter()
+        .rev()
+        .take(15)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    let mut base_meta: Vec<(QmvMoneyTier, bool)> = Vec::with_capacity(evals.len());
+    for ev in &evals {
+        let pit_entry = snap.and_then(|s| s.lookup(&ev.sym_up));
+        let mut base_tier = pit_entry.map_or(QmvMoneyTier::Dt3, |e| e.money_tier);
+        if ev.raw_last_vnd > 0.0 && ev.raw_last_vnd < 10_000.0 {
+            base_tier = QmvMoneyTier::Dt3;
+        }
+        let pit_bo_cung = pit_entry.is_some_and(|e| e.is_bo_cung);
+        base_meta.push((base_tier, pit_bo_cung));
+    }
+
+    let mut streak = vec![0usize; evals.len()];
+    if evals.len() >= 20 && recent_sessions.len() >= 15 {
+        let mut day_adtvs = Vec::with_capacity(evals.len());
+        let mut per_sym_adtv = vec![(0.0_f64, 0.0_f64, 0.0_f64); evals.len()];
+        for &sess_ts in &recent_sessions {
+            day_adtvs.clear();
+            per_sym_adtv.fill((0.0, 0.0, 0.0));
+            for (idx, ev) in evals.iter().enumerate() {
+                let tail_pos = ev.tail.partition_point(|b| b.ts_sec <= sess_ts);
+                let orig_pos = ev.prefix_dropped_len + tail_pos;
+                if orig_pos < 25 || tail_pos == 0 {
+                    continue;
+                }
+                let bi = tail_pos - 1;
+                if ev.tail[bi].ts_sec != sess_ts {
+                    continue;
+                }
+                let est_raw_px = ev.raw_last_vnd * (ev.tail[bi].close / ev.last_adj_close);
+                let win20 = &ev.tail[bi.saturating_sub(19)..=bi];
+                let adtv20: f64 = win20
+                    .iter()
+                    .map(|b| (ev.raw_last_vnd * (b.close / ev.last_adj_close)) * b.vol)
+                    .sum::<f64>()
+                    / (win20.len() as f64);
+                let win25 = &ev.tail[bi.saturating_sub(24)..=bi];
+                let v_mean = win25.iter().map(|b| b.vol).sum::<f64>() / 25.0;
+                let v_cv = if v_mean > 1.0 {
+                    let var = win25
+                        .iter()
+                        .map(|b| {
+                            let d = b.vol - v_mean;
+                            d * d
+                        })
+                        .sum::<f64>()
+                        / 25.0;
+                    var.sqrt() / v_mean
+                } else {
+                    0.0
+                };
+                per_sym_adtv[idx] = (adtv20, est_raw_px, v_cv);
+                if est_raw_px >= 10_000.0 && v_cv > 0.17 && adtv20 > 0.0 {
+                    day_adtvs.push(adtv20);
+                }
+            }
+            if day_adtvs.len() < 15 {
+                continue;
+            }
+            let rank_k = 39.min(day_adtvs.len() / 2);
+            day_adtvs.select_nth_unstable_by(rank_k, |a, b| b.total_cmp(a));
+            let top40_cutoff = day_adtvs[rank_k];
+            for (idx, &(_, pit_bo_cung)) in base_meta.iter().enumerate() {
+                let (adtv20, est_raw_px, v_cv) = per_sym_adtv[idx];
+                if !pit_bo_cung && v_cv > 0.22 && est_raw_px >= 15_000.0 && adtv20 >= top40_cutoff {
+                    streak[idx] += 1;
+                } else {
+                    streak[idx] = 0;
+                }
+            }
+        }
+    }
+
+    for (idx, ev) in evals.into_iter().enumerate() {
+        let (base_tier, _) = base_meta[idx];
+        let promoted = base_tier == QmvMoneyTier::Dt3 && streak[idx] >= 15;
+        let eff_tier = if promoted {
+            QmvMoneyTier::Dt2
+        } else {
+            base_tier
+        };
+        out.insert(ev.sym_up, (eff_tier, promoted));
+    }
+    out
 }
 
 pub type LiveTierMap = HashMap<String, (QmvMoneyTier, bool)>;
@@ -117,12 +556,32 @@ pub struct PitUniverseTierCache {
 
 static GLOBAL_PIT_TIER_CACHE: OnceLock<Arc<PitUniverseTierCache>> = OnceLock::new();
 
+/// Evicts all cached Point-in-Time universe tier tables and sector snapshots from [`GLOBAL_PIT_TIER_CACHE`],
+/// returning backing hash-table pages before full-market 16-year simulations (`[P0-08]`).
+pub fn clear_global_pit_tier_cache() {
+    if let Some(cache) = GLOBAL_PIT_TIER_CACHE.get() {
+        cache.clear();
+    }
+}
+
 impl PitUniverseTierCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
             by_db: RwLock::new(HashMap::new()),
             by_mem: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Clears and shrinks all per-database and in-memory PIT tier snapshots.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.by_db.write() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+        if let Ok(mut guard) = self.by_mem.write() {
+            guard.clear();
+            guard.shrink_to_fit();
         }
     }
 
@@ -262,41 +721,9 @@ impl PitUniverseTierCache {
         fresh
     }
 
-    fn load_quarter_equity_series(
+    fn collect_eligible_vn_equity_keys(
         store: &SqliteMarketStore,
-        q_key: Option<(i32, u8)>,
-    ) -> Vec<CachedEquitySeries> {
-        let qmode = match q_key {
-            Some((yr, q)) => BarQueryMode::Forward {
-                before_ms: Self::quarter_end_before_ms(yr, q),
-            },
-            None => BarQueryMode::Init,
-        };
-        let cutoff_ms_opt = match qmode {
-            BarQueryMode::Forward { before_ms } => Some(before_ms.saturating_sub(1)),
-            _ => None,
-        };
-        let unadj_close_map = store
-            .load_vn_unadjusted_close_map(cutoff_ms_opt)
-            .unwrap_or_default();
-
-        let anchor_ms = store
-            .d1_candles_watermark_as_of(cutoff_ms_opt)
-            .ok()
-            .and_then(|wm| wm.split(':').next().and_then(|s| s.parse::<i64>().ok()))
-            .unwrap_or(0);
-        let eff_anchor_ms = match (cutoff_ms_opt, (anchor_ms > 0).then_some(anchor_ms)) {
-            (Some(c), Some(a)) => c.min(a),
-            (Some(c), None) => c,
-            (None, Some(a)) => a,
-            (None, None) => 0,
-        };
-        let min_batch_ts_ms = if eff_anchor_ms > 0 {
-            eff_anchor_ms.saturating_sub(560 * 86_400_000)
-        } else {
-            0
-        };
-
+    ) -> Vec<(SymbolKey, String, String)> {
         let all_syms = store
             .search_local_symbols("", None, 3_000)
             .unwrap_or_default();
@@ -318,124 +745,120 @@ impl PitUniverseTierCache {
                 eligible_keys.push((key, s.ticker, s.symbol));
             }
         }
+        eligible_keys
+    }
 
-        // Load & drop `splits_batch` BEFORE loading `unadj_batch` so both full-universe OHLCV maps
-        // never overlap on the heap (`[P0-08]`).
-        let mut splits_batch = store
-            .load_vn_d1_recent_bars_batch(min_batch_ts_ms, cutoff_ms_opt)
+    fn compute_day_live_tiers_streaming(
+        store: &SqliteMarketStore,
+        q_key: Option<(i32, u8)>,
+        pit_table: &PitQuarterlyUniverseTable,
+        cutoff_end_of_day: Option<i64>,
+    ) -> LiveTierMap {
+        let cutoff_ms_opt =
+            q_key.map(|(yr, q)| Self::quarter_end_before_ms(yr, q).saturating_sub(1));
+        let unadj_close_map = store
+            .load_vn_unadjusted_close_map(cutoff_ms_opt)
             .unwrap_or_default();
-        let mut staged_splits: Vec<(SymbolKey, String, String, Vec<Candle>)> =
-            Vec::with_capacity(eligible_keys.len());
-        for (key, ticker, symbol) in eligible_keys {
-            let tk_key = key.ticker();
-            let splits_bars = match splits_batch.remove(&tk_key) {
-                Some(b) if b.len() >= QUARTER_WINDOW_BARS || min_batch_ts_ms == 0 => b,
-                Some(b)
-                    if store
-                        .series_meta(&SeriesKey::new(&key, Interval::D1, Adjustment::Splits))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
-                {
-                    b
-                }
-                _ => match store.query_bars(
-                    &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
-                    qmode,
+        let eligible_keys = Self::collect_eligible_vn_equity_keys(store);
+
+        let mut live_max_ts = 0_i64;
+        let mut session_ts_set = BTreeSet::new();
+        let mut evals = Vec::with_capacity(eligible_keys.len());
+        let mut chunk_keys = Vec::with_capacity(PIT_TIER_SYMBOL_CHUNK_SIZE);
+
+        for chunk in eligible_keys.chunks(PIT_TIER_SYMBOL_CHUNK_SIZE) {
+            chunk_keys.clear();
+            for (k, _, _) in chunk {
+                chunk_keys.push(k.clone());
+            }
+            let mut splits_batch = store
+                .load_d1_bars_for_keys_chunk(
+                    &chunk_keys,
+                    Adjustment::Splits,
+                    cutoff_ms_opt,
                     QUARTER_WINDOW_BARS,
-                ) {
-                    Ok(p) => p.bars,
-                    Err(_) => continue,
-                },
-            };
-            let splits_slice = if splits_bars.len() > QUARTER_WINDOW_BARS {
-                &splits_bars[splits_bars.len() - QUARTER_WINDOW_BARS..]
-            } else {
-                splits_bars.as_slice()
-            };
-            if splits_slice.len() < 20 {
-                continue;
-            }
-            let candles: Vec<Candle> = splits_slice
-                .iter()
-                .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
-                .collect();
-            staged_splits.push((key, ticker, symbol, candles));
-        }
-        drop(splits_batch);
-
-        let mut unadj_batch = store
-            .load_vn_d1_recent_bars_batch_for_adjustment(
-                min_batch_ts_ms,
-                cutoff_ms_opt,
-                Adjustment::Unadjusted,
-            )
-            .unwrap_or_default();
-        let mut series = Vec::with_capacity(staged_splits.len());
-        for (key, ticker, symbol, candles) in staged_splits {
-            let tk_key = key.ticker();
-            let unadj_bars = match unadj_batch.remove(&tk_key) {
-                Some(b) if b.len() >= QUARTER_WINDOW_BARS || min_batch_ts_ms == 0 => b,
-                Some(b)
-                    if store
-                        .series_meta(&SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|m| m.earliest_ms >= min_batch_ts_ms) =>
-                {
-                    b
-                }
-                _ => store
-                    .query_bars(
-                        &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
-                        qmode,
-                        QUARTER_WINDOW_BARS,
-                    )
-                    .map(|p| p.bars)
-                    .unwrap_or_default(),
-            };
-            let unadj_slice = if unadj_bars.len() > QUARTER_WINDOW_BARS {
-                &unadj_bars[unadj_bars.len() - QUARTER_WINDOW_BARS..]
-            } else {
-                unadj_bars.as_slice()
-            };
-            let mut raw_candles: Vec<Candle> = unadj_slice
-                .iter()
-                .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
-                .collect();
-            let sym_up = symbol.to_ascii_uppercase();
-            if raw_candles.is_empty()
-                && let (Some(&rpx), Some(last_c)) = (
-                    unadj_close_map
-                        .get(&ticker)
-                        .or_else(|| unadj_close_map.get(&*sym_up)),
-                    candles.last(),
                 )
-                && rpx > 0.0
-            {
-                raw_candles.push(Candle {
-                    open: rpx,
-                    high: rpx,
-                    low: rpx,
-                    close: rpx,
-                    ..last_c.clone()
-                });
+                .unwrap_or_default();
+            let mut unadj_batch = store
+                .load_d1_bars_for_keys_chunk(
+                    &chunk_keys,
+                    Adjustment::Unadjusted,
+                    cutoff_ms_opt,
+                    QUARTER_WINDOW_BARS,
+                )
+                .unwrap_or_default();
+
+            for (key, ticker, symbol) in chunk {
+                let tk_key = key.ticker();
+                let Some(splits_bars) = splits_batch.remove(&tk_key) else {
+                    continue;
+                };
+                if splits_bars.len() < 20 {
+                    continue;
+                }
+                let candles: Vec<Candle> = splits_bars
+                    .iter()
+                    .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
+                    .collect();
+                let mut raw_candles: Vec<Candle> = unadj_batch
+                    .remove(&tk_key)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
+                    .collect();
+                let sym_up = symbol.to_ascii_uppercase();
+                if raw_candles.is_empty()
+                    && let (Some(&rpx), Some(last_c)) = (
+                        unadj_close_map
+                            .get(ticker)
+                            .or_else(|| unadj_close_map.get(&*sym_up)),
+                        candles.last(),
+                    )
+                    && rpx > 0.0
+                {
+                    raw_candles.push(Candle {
+                        open: rpx,
+                        high: rpx,
+                        low: rpx,
+                        close: rpx,
+                        ..last_c.clone()
+                    });
+                }
+                let (sector_group, _) = resolve_vn_sector_and_group(&sym_up);
+                if let Some(ev) = extract_compact_live_eval_for_cutoff(
+                    &sym_up,
+                    sector_group,
+                    &candles,
+                    (!raw_candles.is_empty()).then_some(raw_candles.as_slice()),
+                    cutoff_end_of_day,
+                    &mut live_max_ts,
+                    &mut session_ts_set,
+                ) {
+                    evals.push(ev);
+                }
             }
-            series.push(CachedEquitySeries {
-                symbol: sym_up,
-                candles,
-                raw_candles,
-            });
+
+            drop(splits_batch);
+            drop(unadj_batch);
+            store.shrink_sqlite_memory();
+            crate::release_unused_allocator_pages();
         }
-        drop(unadj_batch);
         drop(unadj_close_map);
-        series
+        drop(eligible_keys);
+
+        let mut map =
+            finalize_live_tiers_from_compact(pit_table, live_max_ts, &session_ts_set, evals);
+        store.shrink_sqlite_memory();
+        crate::release_unused_allocator_pages();
+        map.shrink_to_fit();
+        map
     }
 
     fn get_or_build_quarter_bucket(
         state: &DbMtimeState,
         store: &SqliteMarketStore,
         q_key: Option<(i32, u8)>,
+        requested_day_key: Option<Option<i64>>,
     ) -> Arc<QuarterBucketEntry> {
         if let Ok(guard) = state.quarter_buckets.read()
             && let Some(hit) = guard.get(&q_key)
@@ -443,77 +866,235 @@ impl PitUniverseTierCache {
             return Arc::clone(hit);
         }
 
-        let series = Self::load_quarter_equity_series(store, q_key);
-        let equity_count = series.len();
+        let cutoff_ms_opt =
+            q_key.map(|(yr, q)| Self::quarter_end_before_ms(yr, q).saturating_sub(1));
+        let unadj_close_map = store
+            .load_vn_unadjusted_close_map(cutoff_ms_opt)
+            .unwrap_or_default();
+        let eligible_keys = Self::collect_eligible_vn_equity_keys(store);
+
+        let config = PitQuarterConfig::default();
+        let want_none_live_map = q_key.is_none();
+        let extra_day_key: Option<i64> = match requested_day_key {
+            Some(Some(d)) => Some(d),
+            _ => None,
+        };
+        let extra_day_cutoff = extra_day_key.map(|d| d * 86_400 + 86_399);
+
+        let mut equity_count = 0_usize;
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+        let mut per_quarter_entries: BTreeMap<(i32, u8), Vec<PitSymbolTierEntry>> = BTreeMap::new();
+
+        let mut live_none_max_ts = 0_i64;
+        let mut live_none_sessions = BTreeSet::new();
+        let mut live_none_evals = Vec::new();
+        let mut live_post_pass = Vec::new();
+
+        let mut extra_day_max_ts = 0_i64;
+        let mut extra_day_sessions = BTreeSet::new();
+        let mut extra_day_evals = Vec::new();
+
+        let mut chunk_keys = Vec::with_capacity(PIT_TIER_SYMBOL_CHUNK_SIZE);
+
+        // Stream symbols in bounded 32-symbol chunks so full-market `Vec<Candle>`s never coexist
+        // in RAM (`< 4 MB` transient working set vs `~425 MB` full-universe batch, `[P0-08]`)!
+        for chunk in eligible_keys.chunks(PIT_TIER_SYMBOL_CHUNK_SIZE) {
+            chunk_keys.clear();
+            for (k, _, _) in chunk {
+                chunk_keys.push(k.clone());
+            }
+            let mut splits_batch = store
+                .load_d1_bars_for_keys_chunk(
+                    &chunk_keys,
+                    Adjustment::Splits,
+                    cutoff_ms_opt,
+                    QUARTER_WINDOW_BARS,
+                )
+                .unwrap_or_default();
+            let mut unadj_batch = store
+                .load_d1_bars_for_keys_chunk(
+                    &chunk_keys,
+                    Adjustment::Unadjusted,
+                    cutoff_ms_opt,
+                    QUARTER_WINDOW_BARS,
+                )
+                .unwrap_or_default();
+
+            for (key, ticker, symbol) in chunk {
+                let tk_key = key.ticker();
+                let Some(splits_bars) = splits_batch.remove(&tk_key) else {
+                    continue;
+                };
+                if splits_bars.len() < 20 {
+                    continue;
+                }
+                let candles: Vec<Candle> = splits_bars
+                    .iter()
+                    .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
+                    .collect();
+                let mut raw_candles: Vec<Candle> = unadj_batch
+                    .remove(&tk_key)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
+                    .collect();
+                let sym_up = symbol.to_ascii_uppercase();
+                if raw_candles.is_empty()
+                    && let (Some(&rpx), Some(last_c)) = (
+                        unadj_close_map
+                            .get(ticker)
+                            .or_else(|| unadj_close_map.get(&*sym_up)),
+                        candles.last(),
+                    )
+                    && rpx > 0.0
+                {
+                    raw_candles.push(Candle {
+                        open: rpx,
+                        high: rpx,
+                        low: rpx,
+                        close: rpx,
+                        ..last_c.clone()
+                    });
+                }
+
+                equity_count += 1;
+                let first_ts = normalize_candle_ts_sec(candles[0].timestamp);
+                let last_ts = normalize_candle_ts_sec(candles[candles.len() - 1].timestamp);
+                min_ts = min_ts.min(first_ts);
+                max_ts = max_ts.max(last_ts);
+
+                let (sector_group, sector) = resolve_vn_sector_and_group(&sym_up);
+                let raw_opt = (!raw_candles.is_empty()).then_some(raw_candles.as_slice());
+
+                // Extract compact `PitSymbolTierEntry` across only the ~5-7 candidate quarters
+                // spanned by this symbol's `<= 280`-bar window (+ 95-day staleness horizon).
+                if sector_group != QmvSectorGroup::MarketIndex {
+                    let (sy, sm, _) = civil_from_days(first_ts.div_euclid(86_400));
+                    let (ey, em, _) =
+                        civil_from_days((last_ts + 95_i64 * 86_400).div_euclid(86_400));
+                    let mut cy = sy;
+                    let mut cq = ((sm.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+                    let eq = ((em.saturating_sub(1)) / 3 + 1).clamp(1, 4) as u8;
+                    while (cy, cq) <= (ey, eq) {
+                        let q_month = u32::from((cq - 1) * 3 + 1);
+                        let q_start_ts = days_from_civil(cy, q_month, 1) * 86_400;
+                        if let Some(entry) = extract_pit_symbol_quarter_entry(
+                            &sym_up,
+                            sector_group,
+                            sector,
+                            &candles,
+                            raw_opt,
+                            q_start_ts,
+                            config,
+                        ) {
+                            per_quarter_entries.entry((cy, cq)).or_default().push(entry);
+                        }
+                        if cq == 4 {
+                            cy += 1;
+                            cq = 1;
+                        } else {
+                            cq += 1;
+                        }
+                    }
+                }
+
+                if want_none_live_map {
+                    if let Some(ev) = extract_compact_live_eval_for_cutoff(
+                        &sym_up,
+                        sector_group,
+                        &candles,
+                        raw_opt,
+                        None,
+                        &mut live_none_max_ts,
+                        &mut live_none_sessions,
+                    ) {
+                        live_none_evals.push(ev);
+                    }
+                    let live_raw_px = raw_candles
+                        .last()
+                        .or_else(|| candles.last())
+                        .map_or(0.0, |c| normalize_nominal_vnd(c.close));
+                    let tail20 = &candles[candles.len().saturating_sub(20)..];
+                    let live_avg_vol20 = if tail20.is_empty() {
+                        0.0
+                    } else {
+                        tail20.iter().map(|b| b.volume.max(0.0)).sum::<f64>()
+                            / (tail20.len() as f64)
+                    };
+                    let live_bo_cung = detect_bo_cung_manipulation(&candles).is_bo_cung;
+                    live_post_pass.push(CompactLivePostPassInput {
+                        sym_up: sym_up.clone(),
+                        live_raw_px,
+                        live_avg_vol20,
+                        live_bo_cung,
+                    });
+                }
+
+                if extra_day_key.is_some()
+                    && let Some(ev) = extract_compact_live_eval_for_cutoff(
+                        &sym_up,
+                        sector_group,
+                        &candles,
+                        raw_opt,
+                        extra_day_cutoff,
+                        &mut extra_day_max_ts,
+                        &mut extra_day_sessions,
+                    )
+                {
+                    extra_day_evals.push(ev);
+                }
+            }
+
+            drop(splits_batch);
+            drop(unadj_batch);
+            store.shrink_sqlite_memory();
+            crate::release_unused_allocator_pages();
+        }
+        drop(unadj_close_map);
+        drop(eligible_keys);
+
         let pit_table = if equity_count >= MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING {
-            let feeds: Vec<PitUniverseFeedInput<'_>> = series
-                .iter()
-                .map(|item| PitUniverseFeedInput {
-                    symbol: item.symbol.as_str(),
-                    adjusted_candles: item.candles.as_slice(),
-                    raw_unadjusted_candles: (!item.raw_candles.is_empty())
-                        .then_some(item.raw_candles.as_slice()),
-                })
-                .collect();
-            Arc::new(PitQuarterlyUniverseTable::build(
-                &feeds,
-                PitQuarterConfig::default(),
+            Arc::new(finalize_pit_quarterly_table(
+                min_ts,
+                max_ts,
+                per_quarter_entries,
+                config,
             ))
         } else {
+            drop(per_quarter_entries);
             Arc::new(PitQuarterlyUniverseTable::default())
         };
 
         let mut initial_day_map = HashMap::new();
-        if q_key.is_none() && equity_count >= MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING {
-            let feeds: Vec<PitUniverseFeedInput<'_>> = series
-                .iter()
-                .map(|item| PitUniverseFeedInput {
-                    symbol: item.symbol.as_str(),
-                    adjusted_candles: item.candles.as_slice(),
-                    raw_unadjusted_candles: (!item.raw_candles.is_empty())
-                        .then_some(item.raw_candles.as_slice()),
-                })
-                .collect();
-            let mut live_map = resolve_live_pit_dt1_dt2_tiers(&feeds, None);
-            drop(feeds);
+        if want_none_live_map && equity_count >= MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING {
+            let mut live_map = finalize_live_tiers_from_compact(
+                &pit_table,
+                live_none_max_ts,
+                &live_none_sessions,
+                live_none_evals,
+            );
+            drop(live_none_sessions);
             // Enforce live mid-quarter `< 10,000 VND` / `bo_cung` demotion AND preserve curated
             // institutional `DT1/DT2` pillars (e.g. low-float `GAS`, `REE`) on `None` live queries
             // ONLY when both quarter-rebalance AND current live tail bars remain physically healthy.
-            for item in &series {
-                let live_raw_px = item
-                    .raw_candles
-                    .last()
-                    .or_else(|| item.candles.last())
-                    .map_or(0.0, |c| {
-                        if c.close > 0.0 && c.close < 500.0 {
-                            c.close * 1_000.0
-                        } else {
-                            c.close
-                        }
-                    });
-                let tail20 = &item.candles[item.candles.len().saturating_sub(20)..];
-                let live_avg_vol20 = if tail20.is_empty() {
-                    0.0
-                } else {
-                    tail20.iter().map(|b| b.volume.max(0.0)).sum::<f64>() / (tail20.len() as f64)
-                };
-                let live_bo_cung = detect_bo_cung_manipulation(&item.candles).is_bo_cung;
-                if (live_raw_px > 0.0 && live_raw_px < 10_000.0) || live_bo_cung {
-                    live_map.insert(item.symbol.clone(), (QmvMoneyTier::Dt3, false));
+            for item in live_post_pass {
+                if (item.live_raw_px > 0.0 && item.live_raw_px < 10_000.0) || item.live_bo_cung {
+                    live_map.insert(item.sym_up, (QmvMoneyTier::Dt3, false));
                     continue;
                 }
-                if let Some(prof) = lookup_qmv_profile(&item.symbol)
+                if let Some(prof) = lookup_qmv_profile(&item.sym_up)
                     && matches!(prof.money_tier, QmvMoneyTier::Dt1 | QmvMoneyTier::Dt2)
-                    && live_raw_px >= 10_000.0
-                    && live_avg_vol20 >= 15_000.0
+                    && item.live_raw_px >= 10_000.0
+                    && item.live_avg_vol20 >= 15_000.0
                     && pit_table
-                        .entry_at(&item.symbol, i64::MAX / 4)
+                        .entry_at(&item.sym_up, i64::MAX / 4)
                         .is_some_and(|e| {
                             !e.is_bo_cung && e.avg_vol_60 >= 15_000.0 && e.raw_close_vnd >= 10_000.0
                         })
                 {
                     let (cur_t, cur_prom) = live_map
-                        .get(&item.symbol)
+                        .get(&item.sym_up)
                         .copied()
                         .unwrap_or((QmvMoneyTier::Dt3, false));
                     let next_t = if prof.money_tier == QmvMoneyTier::Dt1 {
@@ -524,16 +1105,35 @@ impl PitUniverseTierCache {
                         cur_t
                     };
                     live_map.insert(
-                        item.symbol.clone(),
+                        item.sym_up,
                         (next_t, cur_prom && next_t == QmvMoneyTier::Dt2),
                     );
                 }
             }
             live_map.shrink_to_fit();
             initial_day_map.insert(None, Arc::new(live_map));
+        } else {
+            drop(live_none_evals);
+            drop(live_none_sessions);
+            drop(live_post_pass);
         }
-        // Explicitly release all `1,500 × 280 × 2` intermediate Candle vectors BEFORE caching DTOs (`[P0-08]`)!
-        drop(series);
+
+        if let Some(d_key) = extra_day_key {
+            if equity_count >= MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING {
+                let mut day_map = finalize_live_tiers_from_compact(
+                    &pit_table,
+                    extra_day_max_ts,
+                    &extra_day_sessions,
+                    extra_day_evals,
+                );
+                day_map.shrink_to_fit();
+                initial_day_map.insert(Some(d_key), Arc::new(day_map));
+            } else {
+                drop(extra_day_evals);
+            }
+        }
+        drop(extra_day_sessions);
+
         store.shrink_sqlite_memory();
         crate::release_unused_allocator_pages();
         initial_day_map.shrink_to_fit();
@@ -572,7 +1172,7 @@ impl PitUniverseTierCache {
         let day_key = norm_cut.map(|s| s.div_euclid(86_400));
 
         let db_state = self.get_or_init_db_state(store);
-        let bucket = Self::get_or_build_quarter_bucket(&db_state, store, q_key);
+        let bucket = Self::get_or_build_quarter_bucket(&db_state, store, q_key, Some(day_key));
         if bucket.equity_count < MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING {
             return None;
         }
@@ -584,21 +1184,12 @@ impl PitUniverseTierCache {
         }
 
         let cutoff_end_of_day = day_key.map(|d| d * 86_400 + 86_399);
-        let series = Self::load_quarter_equity_series(store, q_key);
-        let mut computed_map = {
-            let feeds: Vec<PitUniverseFeedInput<'_>> = series
-                .iter()
-                .map(|item| PitUniverseFeedInput {
-                    symbol: item.symbol.as_str(),
-                    adjusted_candles: item.candles.as_slice(),
-                    raw_unadjusted_candles: (!item.raw_candles.is_empty())
-                        .then_some(item.raw_candles.as_slice()),
-                })
-                .collect();
-            resolve_live_pit_dt1_dt2_tiers(&feeds, cutoff_end_of_day)
-        };
-        drop(series);
-        computed_map.shrink_to_fit();
+        let computed_map = Self::compute_day_live_tiers_streaming(
+            store,
+            q_key,
+            &bucket.pit_table,
+            cutoff_end_of_day,
+        );
         let computed = Arc::new(computed_map);
 
         if let Ok(mut guard) = bucket.live_tiers_by_day.write() {
@@ -642,7 +1233,12 @@ impl PitUniverseTierCache {
             let q_key = Self::quarter_key_for_cutoff(norm_cut);
             let day_key = norm_cut.map(|s| s.div_euclid(86_400));
             let db_state = self.get_or_init_db_state(st);
-            let bucket = Self::get_or_build_quarter_bucket(&db_state, st, q_key);
+            let bucket = Self::get_or_build_quarter_bucket(
+                &db_state,
+                st,
+                q_key,
+                q_key.is_none().then_some(None),
+            );
             if bucket.equity_count >= MIN_UNIVERSE_EQUITIES_FOR_PIT_RANKING {
                 let clamp_penny = |mut t: QmvMoneyTier, prom: bool| -> (QmvMoneyTier, bool) {
                     if raw_close_vnd.is_some_and(|p| p > 0.0 && p < 10_000.0) {
@@ -745,8 +1341,10 @@ pub const fn sector_group_for_sector(sec: QmvSector) -> QmvSectorGroup {
 mod tests {
     use std::time::Instant;
 
+    use sumi_core::scanner::{PitUniverseFeedInput, resolve_live_pit_dt1_dt2_tiers};
+
     use super::*;
-    use crate::types::OhlcvBar;
+    use crate::types::{Interval, OhlcvBar, SeriesKey};
 
     #[test]
     fn pit_universe_tier_cache_resolves_under_50us_and_enforces_penny_and_icb_rules() {
@@ -951,6 +1549,158 @@ mod tests {
             cache.resolve_pit_tier_fast(Some(&store), "HOSE:VNM", None, None, None);
         assert_eq!(vnm_live_fast, QmvMoneyTier::Dt3);
         assert_eq!(bulk_live.get("VNM").map(|x| x.0), Some(QmvMoneyTier::Dt3));
+    }
+
+    #[test]
+    fn streaming_32sym_chunks_match_core_pit_table_and_u4_live_tiers_bit_for_bit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("tier_cache_streaming_parity.db");
+        let store = SqliteMarketStore::open(&db_path).unwrap();
+
+        let base_day = days_from_civil(2025, 1, 2);
+        let mut ref_series: Vec<(String, Vec<Candle>, Vec<Candle>)> = Vec::new();
+        let mut mid_q3_cutoff_sec = 0_i64;
+        let mut late_q3_cutoff_sec = 0_i64;
+
+        // 132 symbols (> 4 chunks of 32), spanning Q1..Q3 2025 (~195 sessions), including:
+        // - split adjustment ratio (`unadjusted` 2.0x vs `splits`)
+        // - missing `unadjusted` series (fallback to `splits`)
+        // - U4 15-session Top-40 ADTV_20 breakout promotion (`idx == 105`)
+        for idx in 0..132_usize {
+            let sym = format!("C{idx:03}");
+            store
+                .upsert_symbol(&ResolvedSymbol::from_cafef_vn_ticker("HOSE", &sym, false))
+                .unwrap();
+            let mut adj_bars = Vec::with_capacity(195);
+            let mut raw_bars = Vec::with_capacity(195);
+            let mut d = base_day;
+            for step in 0..195_usize {
+                while (d + 3).rem_euclid(7) >= 5 {
+                    d += 1;
+                }
+                let ts_ms = d * 86_400_000;
+                if step == 155 {
+                    mid_q3_cutoff_sec = ts_ms / 1_000;
+                }
+                if step == 185 {
+                    late_q3_cutoff_sec = ts_ms / 1_000;
+                }
+                let p_jit = 1.0 + ((step % 9) as f64 - 4.0) * 0.008;
+                let v_jit = 0.50 + ((step % 6) as f64) * 0.28;
+                let base_px = if idx == 131 {
+                    8_100.0
+                } else {
+                    22_000.0 + (idx as f64) * 250.0
+                };
+                let base_vol = if idx == 105 && step >= 150 {
+                    // Sudden institutional volume surge in Q3 -> triggers U4 15-session DT3 -> DT2 promotion!
+                    9_500_000.0
+                } else {
+                    3_200_000.0 - (idx as f64) * 22_000.0
+                }
+                .max(18_000.0);
+                let c_adj = base_px * p_jit;
+                let split_mult = if idx % 7 == 0 && step < 90 { 1.6 } else { 1.0 };
+                let c_raw = c_adj * split_mult;
+                adj_bars.push(OhlcvBar::new(
+                    ts_ms,
+                    c_adj * 0.992,
+                    c_adj * 1.014,
+                    c_adj * 0.986,
+                    c_adj,
+                    base_vol * v_jit,
+                ));
+                raw_bars.push(OhlcvBar::new(
+                    ts_ms,
+                    c_raw * 0.992,
+                    c_raw * 1.014,
+                    c_raw * 0.986,
+                    c_raw,
+                    base_vol * v_jit,
+                ));
+                d += 1;
+            }
+            let key = SymbolKey::new("HOSE", &sym).unwrap();
+            store
+                .upsert_bars(
+                    &SeriesKey::new(&key, Interval::D1, Adjustment::Splits),
+                    &adj_bars,
+                    "tradingview",
+                    Some(true),
+                )
+                .unwrap();
+            let raw_candles_ref = if idx % 11 == 0 {
+                // Missing Unadjusted series -> exercises fallback path
+                vec![Candle {
+                    open: adj_bars.last().unwrap().close,
+                    high: adj_bars.last().unwrap().close,
+                    low: adj_bars.last().unwrap().close,
+                    close: adj_bars.last().unwrap().close,
+                    ..adj_bars.last().unwrap().to_core_candle_unlabeled()
+                }]
+            } else {
+                store
+                    .upsert_bars(
+                        &SeriesKey::new(&key, Interval::D1, Adjustment::Unadjusted),
+                        &raw_bars,
+                        "tradingview",
+                        Some(true),
+                    )
+                    .unwrap();
+                raw_bars
+                    .iter()
+                    .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
+                    .collect()
+            };
+            let adj_candles_ref: Vec<Candle> = adj_bars
+                .iter()
+                .map(crate::types::OhlcvBar::to_core_candle_unlabeled)
+                .collect();
+            ref_series.push((sym, adj_candles_ref, raw_candles_ref));
+        }
+
+        let feeds: Vec<PitUniverseFeedInput<'_>> = ref_series
+            .iter()
+            .map(|(sym, adj, raw)| PitUniverseFeedInput {
+                symbol: sym.as_str(),
+                adjusted_candles: adj.as_slice(),
+                raw_unadjusted_candles: Some(raw.as_slice()),
+            })
+            .collect();
+        let expected_table = PitQuarterlyUniverseTable::build(&feeds, PitQuarterConfig::default());
+        let expected_live_none = resolve_live_pit_dt1_dt2_tiers(&feeds, None);
+        let expected_mid_q3 = resolve_live_pit_dt1_dt2_tiers(
+            &feeds,
+            Some((mid_q3_cutoff_sec / 86_400) * 86_400 + 86_399),
+        );
+        let expected_late_q3 = resolve_live_pit_dt1_dt2_tiers(
+            &feeds,
+            Some((late_q3_cutoff_sec / 86_400) * 86_400 + 86_399),
+        );
+
+        let cache = PitUniverseTierCache::new();
+        let db_state = cache.get_or_init_db_state(&store);
+        let bucket_none =
+            PitUniverseTierCache::get_or_build_quarter_bucket(&db_state, &store, None, Some(None));
+        assert_eq!(*bucket_none.pit_table, expected_table);
+
+        let actual_live_none = cache.resolve_live_tiers_at(&store, None).unwrap();
+        assert_eq!(*actual_live_none, expected_live_none);
+
+        // Cold historical quarter bucket + single-pass day map (`mid_q3`), then second day map (`late_q3`) in same bucket
+        let actual_mid_q3 = cache
+            .resolve_live_tiers_at(&store, Some(mid_q3_cutoff_sec))
+            .unwrap();
+        let actual_late_q3 = cache
+            .resolve_live_tiers_at(&store, Some(late_q3_cutoff_sec))
+            .unwrap();
+        assert_eq!(*actual_mid_q3, expected_mid_q3);
+        assert_eq!(*actual_late_q3, expected_late_q3);
+        assert_eq!(
+            actual_late_q3.get("C105"),
+            Some(&(QmvMoneyTier::Dt2, true)),
+            "U4 15-session Top-40 ADTV_20 promotion must remain 100% bit-exact in 32-symbol streaming mode"
+        );
     }
 }
 

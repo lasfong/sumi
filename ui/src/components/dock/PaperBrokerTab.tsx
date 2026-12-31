@@ -112,6 +112,7 @@ export const PaperBrokerTab: React.FC = () => {
   const realPortfolioOverview = useWorkspaceStore((s) => s.realPortfolioOverview)
   const routineStatus = useWorkspaceStore((s) => s.companionRoutineStatus)
   const replay = useWorkspaceStore((s) => s.replay)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const pushToast = useWorkspaceStore((s) => s.pushToast)
 
@@ -222,13 +223,23 @@ export const PaperBrokerTab: React.FC = () => {
 
   useEffect(() => {
     if (subTab !== 'dom' || isFormulaTicker) return
+    if (replay?.active && replayPlaying) return
     setDomLoading(true)
     void api
       .computeDomLadder(activePane.ticker, activePane.interval, 8, 100)
       .then(setDomSnap)
       .catch(() => setDomSnap(null))
       .finally(() => setDomLoading(false))
-  }, [subTab, isFormulaTicker, activePane.ticker, activePane.interval, broker?.markTimestampMs, broker?.orders.length])
+  }, [
+    subTab,
+    isFormulaTicker,
+    activePane.ticker,
+    activePane.interval,
+    broker?.markTimestampMs,
+    broker?.orders.length,
+    replay?.active,
+    replayPlaying,
+  ])
 
   useEffect(() => {
     if (subTab !== 'journal' || isFormulaTicker) return
@@ -244,6 +255,7 @@ export const PaperBrokerTab: React.FC = () => {
       setDejaVuVerdict(null)
       return
     }
+    if (replay?.active && replayPlaying) return
     const qNum = Number(qty)
     const pNum = vnOrderType === 'LO' || vnOrderType === 'STOP' ? Number(price) : (broker?.markPrice ?? 0)
     const slNum = stopLoss.trim() ? Number(stopLoss) : null
@@ -282,6 +294,7 @@ export const PaperBrokerTab: React.FC = () => {
     broker?.replayLinked,
     broker?.markPrice,
     replay?.active,
+    replayPlaying,
     replay?.cutoffTimestampMs,
     activePane.ticker,
     vnOrderType,

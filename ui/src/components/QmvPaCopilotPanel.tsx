@@ -75,6 +75,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
   const panes = useWorkspaceStore((s) => s.panes)
   const activeSlotId = useWorkspaceStore((s) => s.activeSlotId)
   const replay = useWorkspaceStore((s) => s.replay)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
   const yumekoAsOf = useWorkspaceStore((s) => s.yumekoAsOf)
   const addIndicatorToActivePane = useWorkspaceStore((s) => s.addIndicatorToActivePane)
   const removeIndicatorFromActivePane = useWorkspaceStore((s) => s.removeIndicatorFromActivePane)
@@ -176,8 +177,9 @@ export const QmvPaCopilotPanel: React.FC = () => {
   }, [activePane?.ticker, activePane?.interval])
 
   useEffect(() => {
+    if (replay?.active && replayPlaying) return
     void refresh()
-  }, [refresh, replay?.cursorIndex, replay?.blindDrill?.revealed, eodSyncCompletedNonce, unadjSyncedNonce])
+  }, [refresh, replay?.cursorIndex, replayPlaying, replay?.blindDrill?.revealed, eodSyncCompletedNonce, unadjSyncedNonce])
 
   useEffect(() => {
     if (replay?.active || !activePane?.ticker) return
@@ -236,6 +238,9 @@ export const QmvPaCopilotPanel: React.FC = () => {
       setPretradeGuard(null)
       return
     }
+    if (replay?.active && replayPlaying) {
+      return
+    }
     const effAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
     const macroOverrides = api.resolvePretradeRoutineMacroOverrides(companionRoutineStatus, effAsOf)
     let cancelled = false
@@ -261,6 +266,7 @@ export const QmvPaCopilotPanel: React.FC = () => {
     isBlind,
     yumekoAsOf,
     replay?.active,
+    replayPlaying,
     replay?.cutoffTimestampMs,
     companionRoutineStatus,
     eodSyncCompletedNonce,
@@ -273,7 +279,10 @@ export const QmvPaCopilotPanel: React.FC = () => {
       return
     }
     try {
-      const effAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
+      if (replay?.active && replayPlaying) {
+      return
+    }
+    const effAsOf = api.resolveReplayClampedCompanionAsOf(yumekoAsOf, replay)
       const rep = await api.companionGetForensicsReport({ asOf: effAsOf })
       const found = rep.campaigns.find((c) => c.campaignId === loss.campaignId)
       if (found) {

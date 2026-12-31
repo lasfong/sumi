@@ -34,6 +34,7 @@ pub struct ActiveQuoteStream {
 }
 
 static RRG_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
+static INSPECTOR_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Bumps the shared RRG cache generation epoch from `state` or sibling command modules without
 /// creating an upward `state -> commands::analytics` or cyclic `market <-> analytics` import.
@@ -44,6 +45,39 @@ pub fn bump_rrg_cache_epoch() -> u64 {
 #[must_use]
 pub fn current_rrg_cache_epoch() -> u64 {
     RRG_CACHE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Bumps the shared Autonomous Inspector live-bundle cache epoch without coupling sibling
+/// command modules (`market`, `scanner`) to `commands::autonomous_inspector`.
+pub fn bump_inspector_cache_epoch() -> u64 {
+    INSPECTOR_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+#[must_use]
+pub fn current_inspector_cache_epoch() -> u64 {
+    INSPECTOR_CACHE_EPOCH.load(Ordering::SeqCst)
+}
+
+fn eod_synced_store_paths_registry() -> &'static std::sync::Mutex<HashSet<String>> {
+    static PATHS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    PATHS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+/// Marks `db_path` as freshly synchronized via `"Đồng Bộ Chốt Phiên 15:05"` and bumps
+/// `INSPECTOR_CACHE_EPOCH` so `autonomous_inspector` recomputes `"Tờ Lệnh Sáng T+1"` live.
+pub fn mark_eod_sync_completed_for_store(db_path: &Path) {
+    bump_inspector_cache_epoch();
+    if let Ok(mut guard) = eod_synced_store_paths_registry().lock() {
+        guard.insert(db_path.display().to_string());
+    }
+}
+
+#[must_use]
+pub fn is_eod_synced_store_path(db_path_key: &str) -> bool {
+    eod_synced_store_paths_registry()
+        .lock()
+        .is_ok_and(|g| g.contains(db_path_key))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -650,6 +684,18 @@ impl AppState {
             guard.clear();
         }
         bump_rrg_cache_epoch();
+    }
+
+    /// Returns a type-erased closure clearing `screener_cache` without coupling sibling command
+    /// modules (such as `autonomous_inspector`) to `commands::scanner::ScreenerRuntimeCache`.
+    #[must_use]
+    pub fn screener_cache_clearer(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let sc = Arc::clone(&self.screener_cache);
+        Arc::new(move || {
+            if let Ok(mut g) = sc.write() {
+                g.clear();
+            }
+        })
     }
 
     pub fn active_market_service(&self) -> MarketDataService<TradingViewFeed> {

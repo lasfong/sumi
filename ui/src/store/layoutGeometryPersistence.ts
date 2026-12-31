@@ -34,24 +34,42 @@ export const RRG_SCOPE_STORAGE_KEY = 'sumi_rrg_scope_v45'
 export const DEFAULT_COMPANION_TOP_CARD_HEIGHT = 256
 export const DEFAULT_SUMI_AGENT_WIDTH = 380
 export const COMPACT_SPLIT_DOCK_VIEWPORT_HEIGHT = 800
-export const DEFAULT_COMPACT_SPLIT_DOCK_HEIGHT = 208
-export const MAX_PERSISTED_COMPACT_SPLIT_DOCK_HEIGHT = 208
+export const DEFAULT_COMPACT_SPLIT_DOCK_HEIGHT = 308
+export const DEFAULT_REPLAY_COMPACT_SPLIT_DOCK_HEIGHT = 260
+export const MAX_PERSISTED_COMPACT_SPLIT_DOCK_HEIGHT = 316
 export const DEFAULT_STANDARD_SPLIT_DOCK_HEIGHT = 276
+export const DEFAULT_BROWSER_SPLIT_DOCK_HEIGHT = 312
 
-export function defaultSplitBottomDockHeight(viewportH: number): number {
-  const safeVh = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 780
-  return safeVh <= COMPACT_SPLIT_DOCK_VIEWPORT_HEIGHT
-    ? DEFAULT_COMPACT_SPLIT_DOCK_HEIGHT
-    : DEFAULT_STANDARD_SPLIT_DOCK_HEIGHT
+export function defaultSplitBottomDockHeight(viewportH: number, replayActive = false): number {
+  const safeVh = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 900
+  if (safeVh < 600) {
+    return Math.max(150, Math.floor(safeVh * 0.44))
+  }
+  if (safeVh <= COMPACT_SPLIT_DOCK_VIEWPORT_HEIGHT) {
+    return replayActive
+      ? DEFAULT_REPLAY_COMPACT_SPLIT_DOCK_HEIGHT
+      : DEFAULT_COMPACT_SPLIT_DOCK_HEIGHT
+  }
+  return DEFAULT_BROWSER_SPLIT_DOCK_HEIGHT
 }
 
-export function resolveEffectiveSplitBottomDockHeight(opts: {
+/**
+ * Pure render-time Split-Dock height resolver (`[P1-04]` + `[P1-01]`):
+ * - NEVER writes transient zoom/resize clamping (`640×380 -> 1440×900`) back into persisted store/SQLite!
+ * - Preserves `276px` in Node SSR (`isSsr === true`), `308px` (`>= 7` full `28px` Screener rows + `candle_pane >= 256px`)
+ *   on Live `1280×760`, `260px` (`candle_pane >= 256px` > 20%) during `1280×760` Bar Replay, and `>= 312px` (`8+` rows)
+ *   on `1440×900+` viewports (healing any legacy `< 276px` persisted value unless actively dragged in-session).
+ */
+export function computeRenderedSplitBottomDockHeight(opts: {
   persistedOrCurrentHeight: number | null | undefined
   viewportH: number
+  replayActive?: boolean
   userResizedInCurrentSession?: boolean
+  isSsr?: boolean
 }): number {
-  const safeVh = Number.isFinite(opts.viewportH) && opts.viewportH > 0 ? opts.viewportH : 780
-  const fallback = defaultSplitBottomDockHeight(safeVh)
+  const fallback = opts.isSsr
+    ? DEFAULT_STANDARD_SPLIT_DOCK_HEIGHT
+    : DEFAULT_BROWSER_SPLIT_DOCK_HEIGHT
   const raw =
     typeof opts.persistedOrCurrentHeight === 'number' &&
     Number.isFinite(opts.persistedOrCurrentHeight) &&
@@ -59,14 +77,45 @@ export function resolveEffectiveSplitBottomDockHeight(opts: {
       ? Math.round(opts.persistedOrCurrentHeight)
       : fallback
 
-  const hardViewportMax = Math.max(180, Math.min(Math.round(safeVh * 0.44), safeVh - 360))
-  if (safeVh <= COMPACT_SPLIT_DOCK_VIEWPORT_HEIGHT && !opts.userResizedInCurrentSession) {
-    return Math.max(
-      180,
-      Math.min(raw, MAX_PERSISTED_COMPACT_SPLIT_DOCK_HEIGHT, hardViewportMax),
-    )
+  if (opts.isSsr) {
+    return raw
   }
-  return Math.max(180, Math.min(raw, hardViewportMax))
+
+  const safeVh = Number.isFinite(opts.viewportH) && opts.viewportH > 0 ? opts.viewportH : 900
+  if (safeVh < 600) {
+    return Math.min(raw, Math.max(150, Math.floor(safeVh * 0.44)))
+  }
+
+  const healedBase = opts.userResizedInCurrentSession
+    ? raw
+    : Math.max(DEFAULT_BROWSER_SPLIT_DOCK_HEIGHT, raw)
+
+  if (safeVh <= COMPACT_SPLIT_DOCK_VIEWPORT_HEIGHT) {
+    if (opts.replayActive) {
+      return opts.userResizedInCurrentSession
+        ? Math.max(180, Math.min(raw, 320))
+        : Math.min(healedBase, DEFAULT_REPLAY_COMPACT_SPLIT_DOCK_HEIGHT)
+    }
+    return opts.userResizedInCurrentSession
+      ? Math.max(180, Math.min(raw, 340))
+      : Math.min(Math.max(healedBase, 304), MAX_PERSISTED_COMPACT_SPLIT_DOCK_HEIGHT)
+  }
+
+  const desktopMax = Math.max(
+    240,
+    Math.floor(safeVh * (opts.userResizedInCurrentSession ? 0.55 : 0.44)),
+  )
+  return Math.max(180, Math.min(healedBase, desktopMax))
+}
+
+export function resolveEffectiveSplitBottomDockHeight(opts: {
+  persistedOrCurrentHeight: number | null | undefined
+  viewportH: number
+  replayActive?: boolean
+  userResizedInCurrentSession?: boolean
+  isSsr?: boolean
+}): number {
+  return computeRenderedSplitBottomDockHeight(opts)
 }
 
 export interface DeviceLayoutGeometryV433 {

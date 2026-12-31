@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react'
 import * as api from '../../api/tauri'
+import { computeRenderedSplitBottomDockHeight } from '../../store/layoutGeometryPersistence'
 import { useWorkspaceStore } from '../../store/workspaceStore'
 import { normalizeViSearch } from '../../utils/vnMarket'
 import type {
@@ -53,12 +54,25 @@ export type SumiV4QuickPresetMode =
 
 export const SCREENER_LAST_FILTER_STORAGE_KEY = 'sumi_screener_last_filter_v45'
 
-export const SCREENER_ROW_HEIGHT_PX = 32
+export const SCREENER_ROW_HEIGHT_PX = 28
 export const SCREENER_OVERSCAN_ROWS = 10
 export const SCREENER_DEFAULT_VIEWPORT_HEIGHT_PX = 384
 export const SCREENER_COMPACT_VIEWPORT_HEIGHT_CUTOFF_PX = 860
+export const SCREENER_MIN_DOCK_HEIGHT_FOR_AUTO_MACRO_DRAWER_PX = 350
 
-export function resolveDefaultScreenerMacroDrawerOpen(viewportHeightPx?: number): boolean {
+export function resolveDefaultScreenerMacroDrawerOpen(
+  viewportHeightPx?: number,
+  renderedDockHeightPx?: number,
+  isDockMaximized = false,
+): boolean {
+  if (
+    !isDockMaximized &&
+    typeof renderedDockHeightPx === 'number' &&
+    Number.isFinite(renderedDockHeightPx) &&
+    renderedDockHeightPx < SCREENER_MIN_DOCK_HEIGHT_FOR_AUTO_MACRO_DRAWER_PX
+  ) {
+    return false
+  }
   if (typeof viewportHeightPx === 'number' && Number.isFinite(viewportHeightPx)) {
     return viewportHeightPx >= SCREENER_COMPACT_VIEWPORT_HEIGHT_CUTOFF_PX
   }
@@ -518,6 +532,12 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
   const createWatchlistWithSymbols = useWorkspaceStore((s) => s.createWatchlistWithSymbols)
   const storeScreenerLastFilter = useWorkspaceStore((s) => s.screenerLastFilter)
   const setStoreScreenerLastFilter = useWorkspaceStore((s) => s.setScreenerLastFilter)
+  const bottomDockHeight = useWorkspaceStore((s) => s.bottomDockHeight)
+  const bottomDockMaximized = useWorkspaceStore((s) => s.bottomDockMaximized)
+  const bottomDockFullTableMode = useWorkspaceStore((s) => s.bottomDockFullTableMode)
+  const bottomDockResizedInSession = useWorkspaceStore((s) => s.bottomDockResizedInSession)
+  const replay = useWorkspaceStore((s) => s.replay)
+  const replayPlaying = useWorkspaceStore((s) => s.replayPlaying)
 
   const initialPersisted = useMemo(
     () =>
@@ -533,16 +553,54 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
     initialPersisted.v4PresetMode,
   )
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
+  const isDockMaximized = bottomDockMaximized || bottomDockFullTableMode
+  const initWinH =
+    typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900
+  const effectiveRenderedDockHeightPx = computeRenderedSplitBottomDockHeight({
+    persistedOrCurrentHeight: bottomDockHeight,
+    viewportH: initWinH,
+    replayActive: Boolean(replay?.active),
+    userResizedInCurrentSession: bottomDockResizedInSession,
+    isSsr: typeof window === 'undefined',
+  })
   const [showMacroFilterDrawer, setShowMacroFilterDrawer] = useState<boolean>(() =>
-    resolveDefaultScreenerMacroDrawerOpen(),
+    resolveDefaultScreenerMacroDrawerOpen(
+      initWinH,
+      effectiveRenderedDockHeightPx,
+      isDockMaximized,
+    ),
   )
   const macroDrawerManualRef = useRef<boolean>(false)
+
+  useEffect(() => {
+    if (!macroDrawerManualRef.current) {
+      setShowMacroFilterDrawer(
+        resolveDefaultScreenerMacroDrawerOpen(
+          typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 900,
+          effectiveRenderedDockHeightPx,
+          isDockMaximized,
+        ),
+      )
+    }
+  }, [effectiveRenderedDockHeightPx, isDockMaximized])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onResize = () => {
       if (macroDrawerManualRef.current) return
-      setShowMacroFilterDrawer(resolveDefaultScreenerMacroDrawerOpen(window.innerHeight))
+      const curDockH = computeRenderedSplitBottomDockHeight({
+        persistedOrCurrentHeight: useWorkspaceStore.getState().bottomDockHeight,
+        viewportH: window.innerHeight,
+        replayActive: Boolean(useWorkspaceStore.getState().replay?.active),
+        userResizedInCurrentSession: useWorkspaceStore.getState().bottomDockResizedInSession,
+        isSsr: false,
+      })
+      const curMax =
+        useWorkspaceStore.getState().bottomDockMaximized ||
+        useWorkspaceStore.getState().bottomDockFullTableMode
+      setShowMacroFilterDrawer(
+        resolveDefaultScreenerMacroDrawerOpen(window.innerHeight, curDockH, curMax),
+      )
     }
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
@@ -570,7 +628,6 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
     initialPersisted.onlyU3LeaderPass,
   )
   const [showNineBallRadar, setShowNineBallRadar] = useState<boolean>(true)
-  const replay = useWorkspaceStore((s) => s.replay)
 
   // Multi-Signal `AND` Builder
   const [categoryFilter, setCategoryFilter] = useState<string>(initialPersisted.categoryFilter)
@@ -1108,6 +1165,15 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
     }
   }
 
+  const latchedScreenerReplayCursorRef = useRef<number | null>(replay?.cursorIndex ?? null)
+  if (!replay?.active || !replayPlaying || latchedScreenerReplayCursorRef.current === null) {
+    latchedScreenerReplayCursorRef.current = replay?.cursorIndex ?? null
+  }
+  const effectiveScreenerReplayCursor =
+    replay?.active && replayPlaying
+      ? latchedScreenerReplayCursorRef.current
+      : (replay?.cursorIndex ?? null)
+
   const nonPhase4DepsKey = JSON.stringify([
     exchangeFilter,
     sectorGroupFilter,
@@ -1129,7 +1195,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
     onlyMoneyInToday,
     eodSyncCompletedNonce,
     replay?.active ?? false,
-    replay?.cursorIndex ?? null,
+    effectiveScreenerReplayCursor,
     replay?.blindDrill?.revealed ?? null,
   ])
 
@@ -1463,10 +1529,10 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
 
   return (
     <div className="relative flex flex-col h-full min-h-0 overflow-hidden">
-      {/* Single 36px Primary Daily Screener Toolbar (`[P1-04]` — frees ~140px vertical space so 1280×760 displays 6–7 stock rows!) */}
+      {/* Single 32px Primary Daily Screener Toolbar (`[P1-04]` — frees ~144px vertical space so 1280×760 Split-Dock displays >= 7 full stock rows!) */}
       <div
         data-testid="screener-primary-bar"
-        className="h-[36px] flex items-center gap-1.5 px-2.5 shrink-0 flex-nowrap overflow-x-auto no-scrollbar text-[11px]"
+        className="h-[32px] flex items-center gap-1.5 px-2.5 shrink-0 flex-nowrap overflow-x-auto no-scrollbar text-[11px]"
         style={{ borderBottom: '1px solid var(--tv-border)', backgroundColor: 'var(--tv-bg-elevated)' }}
       >
         <input
@@ -2300,12 +2366,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           <div
             className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border shrink-0 whitespace-nowrap"
             style={{
-              backgroundColor:
-                (result.recommendedMaxSlots ?? 0) === 0
-                  ? 'rgba(242, 54, 69, 0.14)'
-                  : (result.recommendedMaxSlots ?? 0) >= 6
-                    ? 'rgba(8, 153, 129, 0.14)'
-                    : 'var(--tv-bg-elevated)',
+              backgroundColor: 'var(--tv-bg-elevated)',
               borderColor:
                 (result.recommendedMaxSlots ?? 0) === 0
                   ? 'rgba(242, 54, 69, 0.5)'
@@ -2758,7 +2819,7 @@ export const StockScreenerTab: React.FC<{ initialResult?: StockScreenerResponse 
           </div>
         ) : (
         <table
-          className="tv-table tabular-nums min-w-[940px]"
+          className="tv-table tv-screener-compact-table tabular-nums min-w-[940px]"
           style={{ borderCollapse: 'separate', borderSpacing: 0 }}
         >
           <caption id="screener-table-caption" className="sr-only-live">
