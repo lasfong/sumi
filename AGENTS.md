@@ -20,14 +20,14 @@
 
 ## Crate Architecture & Twin-Workstation Contracts
 
-- `crates/sumi-core`: Pure-Rust quantitative engine (OHLCV, CafeF split normalization, 37+ QMV/Medio/Nukida indicators, 136 scanner signals, `9-Ball` Top-Down Radar, `Fox DNA`, Analog Forecast Cone, `S1..S11` WFO + Ablation + `Six-Part Inventory` + Monte Carlo backtest, `T+2` paper broker, Nukida Quarantine Journal & Dojo).
+- `crates/sumi-core`: Pure-Rust quantitative engine (OHLCV, CafeF split normalization, `41` QMV/Medio/Nukida/PIT-BCTC indicators, `142` `SIGNAL_CATALOG` scanner signals, `9-Ball` Top-Down Radar, `Fox DNA`, Analog Forecast Cone, `19` strategy presets [`SumiV4PaFlipzoneVp` + `S1..S11` + `7` baselines] WFO + Ablation + `Six-Part Inventory` + Monte Carlo backtest, `T+2` paper broker, Nukida Quarantine Journal & Dojo).
 - `crates/sumi-data`: SQLite WAL `WITHOUT ROWID` market store (`sumi_market.db`, `59`-column `symbol_pit_quarterly_fundamentals` via `8`-Shard `VNDirect Finfo v4 + Vietcap IQ` with `MIN` authentic `published_at_ms` & `27`-bank `CASA/NPL/LLR/NIM` notes, full `L2–L4` ICB taxonomy from `/v4/industry_classification`, `< 40s` `sync-eod` via `vietnam/scan` `"time"` preflight + `10`-bar corporate-action overlap delta), `tradingview-rs` (`rustls-tls`), CafeF importer, intraday pre-warm, and cross-platform path resolution (`SUMI_CONFIG_DIR`, `SUMI_DATA_DIR`, `YUMEKO_CONFIG_DIR`, `YUMEKO_DATA_DIR`).
 - `crates/sumi-yumeko-bridge`: Read-only Top-Down context, standalone `59`-column Corporate Safety & `1:1` Forensic Kernel (`Beneish M + Dechow F + Altman Z''`, Fail-Honest `"insufficient_data"`, `L2–L4` ICB `exempt_financial`), unified read-only PIT portfolio resolver, QMV Blackbox series reader (`sourceProvenance: "qmv_real" | "local_proxy"`), `KT01GateVerdictV1` evaluator, and one-way `<SUMI_DATA_DIR>/kt01_verdicts/` SHA-256 `manifest.json` exporter.
-- `crates/sumi-agent-memory` & `crates/sumi-agent-acp` (`+ agent_pack/`): `Sumi Agent` brain (`agent_brain.sqlite`, 14 Canonical `SKILL.md` skills, `WFO 5-Fold + Plateau >= 65%` dual-gate learned skills with SHA-256 rollback, Advisory-Only `Kill-Line 2x OOS DD` health telemetry) and pooled `agy acp` / Blind-Drill sandbox / deterministic offline advisor runtime.
-- `crates/sumi-cli`: Headless `sumi` binary including the 24-tool JSON-RPC 2.0 stdio server (`sumi mcp` bounded `<= 6 KB` per tool response), autonomous Dojo sparring, twin-track Arena, `sumi sync-eod` + `sumi sync-pit-bctc`, and `sumi sync`.
+- `crates/sumi-agent-memory` & `crates/sumi-agent-acp` (`+ agent_pack/`): `Sumi Agent` brain (`agent_brain/sumi_agent_memory.sqlite`, 14 Canonical `SKILL.md` skills, `WFO 5-Fold + Plateau >= 65%` dual-gate learned skills with SHA-256 rollback, Advisory-Only `Kill-Line 2x OOS DD` health telemetry) and pooled `agy acp` / Blind-Drill sandbox / deterministic offline advisor runtime.
+- `crates/sumi-cli`: Headless `sumi` binary including the JSON-RPC 2.0 stdio server (`sumi mcp`: `24` Operator tools / `18` Read-Only tools under `SUMI_MCP_READONLY=1`, `< 25 KB` standalone / `< 45 KB` combined with `Yumeko --chat-mode`, bounded `<= 6,000 B` payload / `<= 6,144 B` envelope per tool response), autonomous Dojo sparring, twin-track Arena, `sumi sync-eod` + `sumi sync-pit-bctc`, and `sumi sync`.
 - `crates/sumi-lab`: Standalone On-Demand Headless Quant Lab CLI (`sumi-lab`, `0` reverse dependency from `sumi-desktop`/`sumi-cli`, Rayon parallel `LabDataVault` `0-byte` SQLite mutation, `sumi-lab bakeoff` peer-to-peer benchmark arena with dual `TradeLevelMetrics + 1B VND 8-Slot Capped Portfolio` & `Canonical Single-Lot vs Native Playbook Exit`, 7-gate anti-overfitting funnel, `Burn-on-Read` `2025–2026` holdout seal, `research_ledger.jsonl` SHA-256 hash-chain, and `PromotionBundleV1`).
 - `crates/sumi-desktop` & `ui/`: Tauri v2 desktop app (`~/Applications/Sumi.app` on macOS via `scripts/build-macos-app.sh` and `%LOCALAPPDATA%\Programs\Sumi\sumi-desktop.exe` on Windows 10/11 PC via `scripts/build-windows-app.ps1` — both actively used and synced via `Doraemi /sync/v1/*`; **100% in-app on-demand EOD/BCTC sync — never auto-install `vn.qmv.sumi.eod-sync.plist` into `~/Library/LaunchAgents/`**) + React 19 / TypeScript / KLineChart v10 frontend:
-  - **`0-Login` Shared `VaultEnvelopeV1` (`vault.rs` & `sync.rs`):** Binary-compatible with `yumeko-contracts::vault` (`yumeko_vault_v: 1`, `AES-256-GCM`, `URL_SAFE_NO_PAD`, `AAD = "doraemi_sync"`, `.vault_master_v1.key` `0600` on macOS, `vault_master_v1.dpapi` + entropy `vn.qmv.yumeko.vault.v1` on Windows) with single-flight token refresh (`tokio::sync::Mutex`) and standalone `vn.qmv.sumi.desktop` Google SSO fallback for `Doraemi /sync/v1/{status,push,pull}` (`sumi_workspace_bundle`, `sumi_kt01_verdict`).
+  - **`0-Login` Shared `VaultEnvelopeV1` (`vault.rs` & `sync.rs`):** Binary-compatible with `yumeko-contracts::vault` (`yumeko_vault_v: 1`, `AES-256-GCM`, `URL_SAFE_NO_PAD`, `AAD = "doraemi_sync"`, `.vault_master_v1.key` `0600` on macOS, `vault_master_v1.dpapi` + entropy `vn.qmv.yumeko.vault.v1` on Windows) with single-flight token refresh (`tokio::sync::Mutex`) and standalone `vn.qmv.sumi.desktop` Google SSO fallback for `0-Click` 4-Shard `< 450 KB` `Doraemi /sync/v1/{status,push,pull}` (`sumi_workspace_bundle` across `workspace:{ai_memory, scorecard_recent, replay, core}`, `sumi_kt01_verdict`, and `weekly_scenario_plan` pull).
   - **Bidirectional Companion Bridge (`deeplink.rs` & `commands/yumeko.rs`):** Inbound `sumi://inspect?...` + `<SUMI_DATA_DIR>/runtime.lock` (`X-Sumi-Nonce` constant-time check); outbound *"Hỏi Yumeko AI"* (`yumeko://ask?...` + `<YUMEKO_DATA_DIR>/runtime.lock` `X-Yumeko-Nonce` + one-way `<SUMI_DATA_DIR>/kt01_verdicts/`).
 
 ## Local Verification & Packaging
@@ -35,13 +35,8 @@
 ```bash
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 
-npm --prefix ui run typecheck
-npm --prefix ui run test
-npm --prefix ui run build
-
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+# Full 8/8 repository quality, FTS5/Guide-to-UI parity & Rust/UI gates
+./scripts/verify-gates.sh
 
 # Package & sign ~/Applications/Sumi.app (macOS)
 ./scripts/build-macos-app.sh
